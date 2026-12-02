@@ -32,6 +32,7 @@
 
 use crate::gadgets::*;
 use crate::{DECODED, Gadget, Gen, fuse};
+use asbestos_crypto::slow;
 use std::ffi::c_int;
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
@@ -449,6 +450,37 @@ fn two_source(g: &mut Gen, insn: u32) -> c_int {
         }
     }
 
+    // Every CRC32 form fixes its width. The byte, halfword and word ones take
+    // a 32-bit source and are **only** allocated with `sf = 0`; the doubleword
+    // ones take a 64-bit source and only with `sf = 1`.
+    //
+    // Half of that rule was written and half was not, so `crc32b` with
+    // `sf = 1` ran the 32-bit gadget where a real kernel answers `SIGILL`.
+    // Six encodings, and the giveaway is that the comment below already stated
+    // the rule for the other direction — the twin is where this tree's width
+    // defects keep being: `SHADD` and `SRHADD` had no 64-bit form while their
+    // unsigned halves accepted one.
+    //
+    // CRC32 is an optional ARMv8.0 extension absent on the Apple A9 host floor
+    // (introduced on A10), so all eight forms run in Rust via `slow_call`.
+    if (0x10..=0x17).contains(&opcode) {
+        let size_log2 = (opcode & 3) as u64;
+        let castagnoli = ((opcode >> 2) & 1) as u64;
+        let valid_sf = if size_log2 == 3 { sf != 0 } else { sf == 0 };
+        if !valid_sf {
+            return g.undefined();
+        }
+        g.slow_call(
+            slow::slow_crc32,
+            rd as u64
+                | ((rn as u64) << 8)
+                | ((rm as u64) << 16)
+                | (size_log2 << 24)
+                | (castagnoli << 26),
+        );
+        return DECODED;
+    }
+
     let gadget = match opcode {
         0x02 => gadget_udiv,
         0x03 => gadget_sdiv,
@@ -456,24 +488,6 @@ fn two_source(g: &mut Gen, insn: u32) -> c_int {
         0x09 => gadget_lsrv,
         0x0a => gadget_asrv,
         0x0b => gadget_rorv,
-        // Every CRC32 form fixes its width. The byte, halfword and word ones
-        // take a 32-bit source and are **only** allocated with `sf = 0`; the
-        // doubleword ones take a 64-bit source and only with `sf = 1`.
-        //
-        // Half of that rule was written and half was not, so `crc32b` with
-        // `sf = 1` ran the 32-bit gadget where a real kernel answers `SIGILL`.
-        // Six encodings, and the giveaway is that the comment below already
-        // stated the rule for the other direction — the twin is where this
-        // tree's width defects keep being: `SHADD` and `SRHADD` had no 64-bit
-        // form while their unsigned halves accepted one.
-        0x10 if sf == 0 => gadget_crc32b,
-        0x11 if sf == 0 => gadget_crc32h,
-        0x12 if sf == 0 => gadget_crc32w,
-        0x13 if sf != 0 => gadget_crc32x,
-        0x14 if sf == 0 => gadget_crc32cb,
-        0x15 if sf == 0 => gadget_crc32ch,
-        0x16 if sf == 0 => gadget_crc32cw,
-        0x17 if sf != 0 => gadget_crc32cx,
         _ => return g.undefined(),
     };
     g.gadget(gadget);

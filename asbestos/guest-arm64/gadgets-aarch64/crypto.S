@@ -1,10 +1,14 @@
 /*
  * ARM64 Cryptographic Extension Gadgets
  *
- * AES, SHA1, SHA256, and SHA512 gadgets use native .inst instructions
- * for near-native performance. Other crypto gadgets (EOR3, SM3, SM4,
- * PMULL, TBL/TBX, SVE) still use C helper functions.
+ * AES, SHA1, and SHA256 are part of the ARMv8.0-A crypto extension present on
+ * the Apple A9 host floor (`armv8-a+crypto`), so they execute natively using
+ * real mnemonics (never `.inst`, which bypasses the assembler's ISA check).
+ * SHA512 (FEAT_SHA512, ARMv8.2, Apple A13+), SHA3, SM3, SM4, PMULL, TBL/TBX,
+ * and CRC32 run via `slow_call` in `crates/asbestos/crypto`.
  */
+
+.arch armv8-a+crypto
 
 #include "gadgets.h"
 
@@ -31,7 +35,7 @@
     ldr q1, [x12, x14]      // q1 = Vn (round key)
 
     // Native AESE: v0 = SubBytes(ShiftRows(v0 XOR v1))
-    .inst 0x4e284820         // aese v0.16b, v1.16b
+    aese v0.16b, v1.16b
 
     str q0, [x12, x13]
 
@@ -56,7 +60,7 @@
     ldr q1, [x12, x14]      // q1 = Vn
 
     // Native AESD: v0 = InvSubBytes(InvShiftRows(v0 XOR v1))
-    .inst 0x4e285820         // aesd v0.16b, v1.16b
+    aesd v0.16b, v1.16b
 
     str q0, [x12, x13]
 
@@ -79,7 +83,7 @@
     ldr q0, [x12, x14]      // q0 = Vn
 
     // Native AESMC: v0 = MixColumns(v0)
-    .inst 0x4e286800         // aesmc v0.16b, v0.16b
+    aesmc v0.16b, v0.16b
 
     str q0, [x12, x13]      // store to Vd
 
@@ -102,14 +106,14 @@
     ldr q0, [x12, x14]      // q0 = Vn
 
     // Native AESIMC: v0 = InvMixColumns(v0)
-    .inst 0x4e287800         // aesimc v0.16b, v0.16b
+    aesimc v0.16b, v0.16b
 
     str q0, [x12, x13]      // store to Vd
 
     gret
 
 /*
- * SHA1 instructions - native .inst implementations
+ * SHA1 instructions - ARMv8.0-A crypto extension
  */
 
 // SHA1H Sd, Sn - SHA1 fixed rotate
@@ -125,10 +129,7 @@
     lsl x14, x10, #4
     ldr s0, [x12, x14]      // s0 = Sn (32-bit scalar)
 
-    // Native SHA1H: s0 = FixedRotate(s1)
-    // Encoding: SHA1H Sd, Sn = 0101_1110_0010_1000_0000_10nn_nnnd_dddd
-    // sha1h s0, s0 → 0x5e280800
-    .inst 0x5e280800         // sha1h s0, s0
+    sha1h s0, s0
 
     // Store s0 to Sd and clear upper bits
     lsl x13, x9, #4
@@ -157,7 +158,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm.4S
 
-    .inst 0x5e020020         // sha1c q0, s1, v2.4s
+    sha1c q0, s1, v2.4s
 
     str q0, [x12, x13]      // store result to Qd
 
@@ -180,7 +181,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm.4S
 
-    .inst 0x5e022020         // sha1m q0, s1, v2.4s
+    sha1m q0, s1, v2.4s
 
     str q0, [x12, x13]
 
@@ -203,7 +204,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm.4S
 
-    .inst 0x5e021020         // sha1p q0, s1, v2.4s
+    sha1p q0, s1, v2.4s
 
     str q0, [x12, x13]
 
@@ -226,7 +227,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm
 
-    .inst 0x5e023020         // sha1su0 v0.4s, v1.4s, v2.4s
+    sha1su0 v0.4s, v1.4s, v2.4s
 
     str q0, [x12, x13]
 
@@ -246,7 +247,7 @@
     lsl x14, x10, #4
     ldr q1, [x12, x14]      // q1 = Vn
 
-    .inst 0x5e281820         // sha1su1 v0.4s, v1.4s
+    sha1su1 v0.4s, v1.4s
 
     str q0, [x12, x13]
 
@@ -273,7 +274,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm.4S
 
-    .inst 0x5e024020         // sha256h q0, q1, v2.4s
+    sha256h q0, q1, v2.4s
 
     str q0, [x12, x13]
 
@@ -296,7 +297,7 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm.4S
 
-    .inst 0x5e025020         // sha256h2 q0, q1, v2.4s
+    sha256h2 q0, q1, v2.4s
 
     str q0, [x12, x13]
 
@@ -316,7 +317,7 @@
     lsl x14, x10, #4
     ldr q1, [x12, x14]      // q1 = Vn
 
-    .inst 0x5e282820         // sha256su0 v0.4s, v1.4s
+    sha256su0 v0.4s, v1.4s
 
     str q0, [x12, x13]
 
@@ -339,134 +340,17 @@
     lsl x15, x11, #4
     ldr q2, [x12, x15]      // q2 = Vm
 
-    .inst 0x5e026020         // sha256su1 v0.4s, v1.4s, v2.4s
+    sha256su1 v0.4s, v1.4s, v2.4s
 
     str q0, [x12, x13]
 
     gret
 
 /*
- * SHA512SU0 Vd.2D, Vn.2D
- * Code stream: [gadget addr][rd | rn<<8]
- */
-.gadget sha512su0
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-
-    add x12, _cpu, #CPU_fp
-
-    // Load Vd, Vn from emulated register file
-    lsl x13, x9, #4
-    ldr q0, [x12, x13]      // q0 = Vd
-    lsl x14, x10, #4
-    ldr q1, [x12, x14]      // q1 = Vn
-
-    // Execute native SHA512SU0 instruction
-    // SHA512SU0 V0.2D, V1.2D
-    .inst 0xcec08020         // sha512su0 v0.2d, v1.2d
-
-    // Store result back to Vd
-    str q0, [x12, x13]
-
-    gret
-
-/*
- * SHA512SU1 Vd.2D, Vn.2D, Vm.2D
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16]
- */
-.gadget sha512su1
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #5   // rm
-
-    add x12, _cpu, #CPU_fp
-
-    // Load Vd, Vn, Vm from emulated register file
-    lsl x13, x9, #4
-    ldr q0, [x12, x13]      // q0 = Vd
-    lsl x14, x10, #4
-    ldr q1, [x12, x14]      // q1 = Vn
-    lsl x15, x11, #4
-    ldr q2, [x12, x15]      // q2 = Vm
-
-    // Execute native SHA512SU1 instruction
-    // SHA512SU1 V0.2D, V1.2D, V2.2D
-    .inst 0xce628820         // sha512su1 v0.2d, v1.2d, v2.2d
-
-    // Store result back to Vd
-    str q0, [x12, x13]
-
-    gret
-
-/*
- * SHA512H Qd, Qn, Vm.2D
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16]
- */
-.gadget sha512h
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #5   // rm
-
-    add x12, _cpu, #CPU_fp
-
-    // Load Vd, Vn, Vm from emulated register file
-    lsl x13, x9, #4
-    ldr q0, [x12, x13]      // q0 = Vd
-    lsl x14, x10, #4
-    ldr q1, [x12, x14]      // q1 = Vn
-    lsl x15, x11, #4
-    ldr q2, [x12, x15]      // q2 = Vm
-
-    // Execute native SHA512H instruction
-    // SHA512H Qd, Qn, Vm.2D -> SHA512H Q0, Q1, V2.2D
-    .inst 0xce628020         // sha512h q0, q1, v2.2d
-
-    // Store result back to Vd
-    str q0, [x12, x13]
-
-    gret
-
-/*
- * SHA512H2 Qd, Qn, Vm.2D
- * Code stream: [gadget addr][rd | rn<<8 | rm<<16]
- */
-.gadget sha512h2
-    ldr x8, [_pc]
-    add _pc, _pc, #8
-
-    and x9, x8, #0x1f       // rd
-    ubfx x10, x8, #8, #5    // rn
-    ubfx x11, x8, #16, #5   // rm
-
-    add x12, _cpu, #CPU_fp
-
-    // Load Vd, Vn, Vm from emulated register file
-    lsl x13, x9, #4
-    ldr q0, [x12, x13]      // q0 = Vd
-    lsl x14, x10, #4
-    ldr q1, [x12, x14]      // q1 = Vn
-    lsl x15, x11, #4
-    ldr q2, [x12, x15]      // q2 = Vm
-
-    // Execute native SHA512H2 instruction
-    // SHA512H2 Q0, Q1, V2.2D
-    .inst 0xce628420         // sha512h2 q0, q1, v2.2d
-
-    // Store result back to Vd
-    str q0, [x12, x13]
-
-    gret
-
-/*
+ * SHA512H, SHA512H2, SHA512SU0, SHA512SU1 are `slow_call`s into
+ * `asbestos_crypto::slow` because FEAT_SHA512 is ARMv8.2 (Apple A13+) and
+ * faults with SIGILL on A9-A12 hosts.
+ *
  * EOR3, BCAX, RAX1, SM3PARTW1, SM4E, SVE EOR, XAR, PMULL, TBL and TBX are
  * `slow_call`s into `asbestos_crypto::slow` since 2026-10-17. Each was a
  * gadget here that saved x19-x28 and the link register, computed register

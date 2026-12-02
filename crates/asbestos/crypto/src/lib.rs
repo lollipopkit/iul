@@ -1,9 +1,11 @@
-//! The AArch64 cryptographic and permute instructions, in software.
+//! The AArch64 cryptographic, CRC32 and permute instructions, in software.
 //!
-//! The gadgets in `asbestos/guest-arm64/gadgets-aarch64/crypto.S` and
-//! `math.S` call these by name, one per instruction, with pointers into the
-//! guest's `struct cpu_state` FP register file. Each takes the registers the
-//! instruction names and leaves the result in the destination.
+//! The `slow_call` entries in [`slow`] read guest registers from `cpu_state`,
+//! compute the instruction in pure Rust (or base ARMv8.0+AES intrinsics for
+//! `PMULL`/`TBL`), and write the destination back. Everything above the iOS 13
+//! Apple A9 host floor (`armv8-a+crypto`, which has AES/PMULL/SHA-1/SHA-256
+//! and lacks CRC32, SHA-3 and SHA-512) lives here so a guest using an
+//! advertised HWCAP never executes an unsupported host instruction.
 //!
 //! # Why these are worth having at all
 //!
@@ -80,6 +82,119 @@ pub mod sha3 {
     pub fn xar(n: [u64; 2], m: [u64; 2], imm: u32) -> [u64; 2] {
         let r = imm & 63;
         [(n[0] ^ m[0]).rotate_right(r), (n[1] ^ m[1]).rotate_right(r)]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SHA-512 (FEAT_SHA512, ARMv8.2 — Apple A13+ only, absent on A9-A12)
+// ---------------------------------------------------------------------------
+
+pub mod sha512 {
+    #[inline(always)]
+    fn sigma0(x: u64) -> u64 {
+        x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7)
+    }
+
+    #[inline(always)]
+    fn sigma1(x: u64) -> u64 {
+        x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6)
+    }
+
+    #[inline(always)]
+    fn big_sigma0(x: u64) -> u64 {
+        x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
+    }
+
+    #[inline(always)]
+    fn big_sigma1(x: u64) -> u64 {
+        x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
+    }
+
+    #[inline(always)]
+    fn ch(x: u64, y: u64, z: u64) -> u64 {
+        (x & y) ^ (!x & z)
+    }
+
+    #[inline(always)]
+    fn maj(x: u64, y: u64, z: u64) -> u64 {
+        (x & y) | ((x | y) & z)
+    }
+
+    /// `SHA512H Qd, Qn, Vm.2D`.
+    pub fn h(d: [u64; 2], n: [u64; 2], m: [u64; 2]) -> [u64; 2] {
+        let hi = ch(m[1], n[0], n[1])
+            .wrapping_add(big_sigma1(m[1]))
+            .wrapping_add(d[1]);
+        let tmp = hi.wrapping_add(m[0]);
+        let lo = ch(tmp, m[1], n[0])
+            .wrapping_add(big_sigma1(tmp))
+            .wrapping_add(d[0]);
+        [lo, hi]
+    }
+
+    /// `SHA512H2 Qd, Qn, Vm.2D`.
+    pub fn h2(d: [u64; 2], n: [u64; 2], m: [u64; 2]) -> [u64; 2] {
+        let hi = maj(m[1], n[0], m[0])
+            .wrapping_add(big_sigma0(m[0]))
+            .wrapping_add(d[1]);
+        let lo = maj(hi, m[0], m[1])
+            .wrapping_add(big_sigma0(hi))
+            .wrapping_add(d[0]);
+        [lo, hi]
+    }
+
+    /// `SHA512SU0 Vd.2D, Vn.2D`.
+    pub fn su0(d: [u64; 2], n: [u64; 2]) -> [u64; 2] {
+        [
+            d[0].wrapping_add(sigma0(d[1])),
+            d[1].wrapping_add(sigma0(n[0])),
+        ]
+    }
+
+    /// `SHA512SU1 Vd.2D, Vn.2D, Vm.2D`.
+    pub fn su1(d: [u64; 2], n: [u64; 2], m: [u64; 2]) -> [u64; 2] {
+        [
+            d[0].wrapping_add(sigma1(n[0])).wrapping_add(m[0]),
+            d[1].wrapping_add(sigma1(n[1])).wrapping_add(m[1]),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC32 / CRC32C (FEAT_CRC32, optional ARMv8.0 — Apple A10+ only, absent on A9)
+// ---------------------------------------------------------------------------
+
+pub mod crc32 {
+    const fn make_table(poly: u32) -> [u32; 256] {
+        let mut t = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut b = 0;
+            while b < 8 {
+                c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
+                b += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    }
+
+    /// IEEE 802.3 (CRC-32, reversed polynomial 0xEDB88320).
+    static IEEE: [u32; 256] = make_table(0xedb8_8320);
+    /// Castagnoli (CRC-32C, reversed polynomial 0x82F63B78).
+    static CASTAGNOLI: [u32; 256] = make_table(0x82f6_3b78);
+
+    /// Update `acc` with the low `bytes` (1, 2, 4 or 8) of `val`, LSB first.
+    #[inline]
+    pub fn update(mut acc: u32, mut val: u64, bytes: usize, castagnoli: bool) -> u32 {
+        let table = if castagnoli { &CASTAGNOLI } else { &IEEE };
+        for _ in 0..bytes {
+            acc = (acc >> 8) ^ table[((acc ^ val as u32) & 0xff) as usize];
+            val >>= 8;
+        }
+        acc
     }
 }
 

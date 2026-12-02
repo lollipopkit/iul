@@ -1,8 +1,9 @@
-//! The cryptographic, table and vector immediate-shift instructions as
+//! The cryptographic, CRC32, table and vector immediate-shift instructions as
 //! `slow_call`s.
 //!
-//! Each reads the vector registers its operand word names out of the running
-//! frame's register file and writes its destination there. Until 2026-10-17
+//! The vector entries read the registers their operand word names out of the
+//! running frame's FP register file and write the destination back; [`slow_crc32`]
+//! does the same over the general-purpose register file. Until 2026-10-17
 //! every one of these was a forty-line gadget in `crypto.S` -- save x19-x28 and
 //! the link register, `save_c`, compute four register addresses, `bl` an
 //! `extern "C"` helper here that took raw pointers into the register file, and
@@ -14,7 +15,7 @@
 //! with a fourth field at bit 24 where an instruction has one.
 
 use crate::simd::{Shift, shift_imm};
-use crate::{pmull, sha3, sm};
+use crate::{crc32, pmull, sha3, sha512, sm};
 use emu_abi::{SLOW_OK, arm64_vreg, cpu_state, tlb};
 use std::ffi::c_int;
 
@@ -79,6 +80,30 @@ slow! {
         f[d].d = sha3::xar(f[n].d, f[m].d, (arg >> 24) as u32 & 0xff);
     }
 
+    /// `SHA512H Qd, Qn, Vm.2D`.
+    fn slow_sha512h(f, arg) {
+        let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
+        f[d].d = sha512::h(f[d].d, f[n].d, f[m].d);
+    }
+
+    /// `SHA512H2 Qd, Qn, Vm.2D`.
+    fn slow_sha512h2(f, arg) {
+        let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
+        f[d].d = sha512::h2(f[d].d, f[n].d, f[m].d);
+    }
+
+    /// `SHA512SU0 Vd.2D, Vn.2D`.
+    fn slow_sha512su0(f, arg) {
+        let (d, n) = (field(arg, 0), field(arg, 8));
+        f[d].d = sha512::su0(f[d].d, f[n].d);
+    }
+
+    /// `SHA512SU1 Vd.2D, Vn.2D, Vm.2D`.
+    fn slow_sha512su1(f, arg) {
+        let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
+        f[d].d = sha512::su1(f[d].d, f[n].d, f[m].d);
+    }
+
     /// SVE `EOR Zd.D, Zn.D, Zm.D`, over the 128 bits this emulator has.
     fn slow_sve_eor(f, arg) {
         let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
@@ -124,6 +149,35 @@ slow! {
     fn slow_tbx(f, arg) {
         f[field(arg, 0)] = arm64_vreg::from_bytes(table_lookup(f, arg, true));
     }
+}
+
+/// `CRC32{B,H,W,X}` and `CRC32C{B,H,W,X}`.
+///
+/// Operand word: `rd | rn << 8 | rm << 16 | size_log2 << 24 | castagnoli << 26`,
+/// where `size_log2` is 0..=3 (1, 2, 4 or 8 bytes). Register 31 reads as zero
+/// (`WZR`/`XZR`) and drops writes.
+///
+/// # Safety
+/// The `slow_call` gadget's: `cpu` is the running frame's, and nothing else
+/// holds a reference to its general-purpose registers.
+pub unsafe extern "C" fn slow_crc32(
+    cpu: *mut cpu_state,
+    _tlb: *mut tlb,
+    _addr: u64,
+    arg: u64,
+) -> c_int {
+    // SAFETY: the caller's contract. Only `regs` is borrowed.
+    let regs = unsafe { &mut (*cpu).regs };
+    let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
+    let bytes = 1usize << ((arg >> 24) & 3);
+    let castagnoli = (arg >> 26) & 1 != 0;
+    let acc = if n == 31 { 0 } else { regs[n] as u32 };
+    let val = if m == 31 { 0 } else { regs[m] };
+    let out = crc32::update(acc, val, bytes, castagnoli);
+    if d != 31 {
+        regs[d] = u64::from(out);
+    }
+    SLOW_OK
 }
 
 /// The immediate shifts: operand `rd | rn << 8 | shift << 16 | esize << 24 |

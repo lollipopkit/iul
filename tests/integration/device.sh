@@ -30,6 +30,7 @@ echo "device: $UDID"
 if [ "$NO_BUILD" = 0 ]; then
     tools/build-libs.sh build-ios --release --target aarch64-apple-ios
     tools/ios-symbol-floor.sh build-ios/libiul.a
+    tools/ios-isa-floor.sh build-ios/libiul.a
 fi
 [ -f build-ios/libiul.a ] || { echo "device.sh: missing build-ios/libiul.a" >&2; exit 2; }
 

@@ -21,6 +21,7 @@ jobs:
           tools/build-libs.sh build-ios    --release --target aarch64-apple-ios
           tools/build-libs.sh build-iossim --release --target aarch64-apple-ios-sim
           tools/ios-symbol-floor.sh build-ios/libiul.a
+          tools/ios-isa-floor.sh build-ios/libiul.a
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

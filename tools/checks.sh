@@ -134,6 +134,9 @@ CHECKS=(
     # aarch64-apple-darwin, where lse is set. aarch64-apple-ios is where it is
     # not.
     "cas128_no_lse|tools/cas128-no-lse.sh $root"
+    # Gadget assembly must stay within the Apple A9 (armv8-a+crypto) host floor
+    # and never bypass `-march=armv8-a+crypto` with `.inst` or `.arch_extension`.
+    "gadget_isa_floor|python3 tools/gadget-isa-floor.py"
 )
 
 # A `tools/*.py` that is deliberately not in the suite, and why. The list is

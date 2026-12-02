@@ -18,28 +18,24 @@ use asbestos_crypto::slow;
 use emu_tlb::access::SlowFn;
 use std::ffi::c_int;
 
-/// Two vector registers in, one out, and nothing else in the encoding: the
-/// mask is exact and the operand word is `rd | rn<<8 | rm<<16`.
-static THREE_REG: &[(u32, u32, Gadget)] = &[
-    // SHA-512, SM3 and RAX1 share the `011` group, so each needs the full
-    // mask — the three SHA-512 instructions differ from `RAX1` only in bits
-    // 11:10.
-    (0xffe0_fc00, 0xce60_8000, gadget_sha512h),
-    (0xffe0_fc00, 0xce60_8400, gadget_sha512h2),
-    (0xffe0_fc00, 0xce60_8800, gadget_sha512su1),
-];
-
-/// The same shapes, run in Rust through `slow_call` (see
-/// `asbestos_crypto::slow`): `RAX1`, `SM3PARTW1` and the one-register `SM4E`,
-/// whose operand words are the gadgets' unchanged.
-static THREE_REG_SLOW: &[(u32, u32, SlowFn)] = &[
+/// Fixed-pattern crypto instructions run in Rust through `slow_call` (see
+/// `asbestos_crypto::slow`): the four SHA-512 instructions, `RAX1`,
+/// `SM3PARTW1` and `SM4E`.
+///
+/// SHA-512, SM3 and `RAX1` share the `011` group, so each needs the full mask
+/// — the three-register SHA-512 instructions differ from `RAX1` only in bits
+/// 11:10. SHA-512 runs in software because `FEAT_SHA512` is ARMv8.2 (Apple
+/// A13+), above the iOS 13 Apple A9 host floor (`armv8-a+crypto`). Two-register
+/// entries (`SHA512SU0`, `SM4E`) ignore the `rm` field in their `slow_call`.
+static SLOW_OPS: &[(u32, u32, SlowFn)] = &[
+    (0xffe0_fc00, 0xce60_8000, slow::slow_sha512h),
+    (0xffe0_fc00, 0xce60_8400, slow::slow_sha512h2),
+    (0xffe0_fc00, 0xce60_8800, slow::slow_sha512su1),
     (0xffe0_fc00, 0xce60_8c00, slow::slow_rax1),
     (0xffe0_fc00, 0xce60_c000, slow::slow_sm3partw1),
+    (0xffff_fc00, 0xcec0_8000, slow::slow_sha512su0),
     (0xffff_fc00, 0xcec0_8400, slow::slow_sm4e),
 ];
-
-/// One register in, one out.
-static TWO_REG: &[(u32, Gadget)] = &[(0xcec0_8000, gadget_sha512su0)];
 
 /// The SHA-1 and SHA-256 three-register instructions, by the opcode at 13:12.
 /// Bit 14 separates the two families.
@@ -130,19 +126,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
         }
     }
 
-    if let Some(&(_, gadget)) = TWO_REG.iter().find(|(v, _)| *v == insn & 0xffff_fc00) {
-        g.gadget(gadget);
-        g.emit(rd | (rn << 8));
-        return Some(DECODED);
-    }
-
-    if let Some(&(_, _, gadget)) = THREE_REG.iter().find(|(mask, v, _)| *v == insn & *mask) {
-        g.gadget(gadget);
-        g.emit(rd | (rn << 8) | (rm << 16));
-        return Some(DECODED);
-    }
-
-    if let Some(&(_, _, f)) = THREE_REG_SLOW.iter().find(|(mask, v, _)| *v == insn & *mask) {
+    if let Some(&(_, _, f)) = SLOW_OPS.iter().find(|(mask, v, _)| *v == insn & *mask) {
         g.slow_call(f, rd | (rn << 8) | (rm << 16));
         return Some(DECODED);
     }
@@ -212,11 +196,8 @@ mod tests {
     /// Every exact-match entry has to survive its own mask.
     #[test]
     fn every_entry_survives_its_own_mask() {
-        for (mask, v) in THREE_REG.iter().map(|(m, v, _)| (m, v)).chain(THREE_REG_SLOW.iter().map(|(m, v, _)| (m, v))) {
+        for (mask, v, _) in SLOW_OPS {
             assert_eq!(v & mask, *v, "{v:#010x}");
-        }
-        for (v, _) in TWO_REG {
-            assert_eq!(v & 0xffff_fc00, *v, "{v:#010x}");
         }
     }
 
@@ -225,12 +206,9 @@ mod tests {
     /// that the four are distinguishable at all.
     #[test]
     fn rax1_and_the_sha512_group_need_the_low_bits() {
-        // Across both tables: RAX1 and SM3PARTW1 run through `slow_call`, and
-        // the decoder tries the gadget table first.
-        let group: Vec<u32> = THREE_REG
+        let group: Vec<u32> = SLOW_OPS
             .iter()
             .map(|(_, v, _)| *v)
-            .chain(THREE_REG_SLOW.iter().map(|(_, v, _)| *v))
             .filter(|v| v & 0xffe0_0000 == 0xce60_0000)
             .collect();
         assert_eq!(group.len(), 5, "four SHA-512/RAX1 and SM3PARTW1");

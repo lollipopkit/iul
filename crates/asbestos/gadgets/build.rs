@@ -55,6 +55,12 @@ fn main() {
         // does not understand would fail the build rather than be ignored.
         build.flag(&arg);
     }
+    // Pin every gadget object to the iOS 13 Apple A9 ISA floor (ARMv8.0-A +
+    // AdvSIMD + AES/SHA1/SHA256; no CRC32, LSE, SHA3 or SHA512). Passed after
+    // `clang_args` so no caller flag can widen the ISA. Without this, Apple
+    // clang on a Mac host defaults to Apple Silicon's newer ISA and silently
+    // accepts instructions that SIGILL on A9-A12 phones and iPads.
+    build.flag("-march=armv8-a+crypto");
     for g in GADGETS {
         let f = dir.join(format!("{g}.S"));
         println!("cargo:rerun-if-changed={}", f.display());
