@@ -21,6 +21,12 @@ use crate::space::ReadHeld;
 /// has just marked, for ever. That is a hang, and it is what the first version
 /// of this did.
 ///
+/// And of those only for a page that may be written, because it is a translation
+/// to store through that has to go, and there is none for any other. Code is nearly
+/// always in the others: each page of a program and its libraries that ran for the
+/// first time emptied every thread's TLB until 2026-12-26, five hundred times while
+/// python starts.
+///
 /// # Safety
 /// `mmu` belongs to a live address space whose read lock this thread holds --
 /// which a guest thread in the dispatch loop does for its whole quantum.
@@ -34,22 +40,10 @@ pub unsafe fn mmu_mark_code_page(mmu: *mut ffi::mmu, page: u64) -> c_int {
     if old & ffi::P_CODE != 0 {
         return 0;
     }
-    held.changed();
+    if old & ffi::P_WRITE != 0 {
+        held.changed();
+    }
     1
-}
-
-/// Is the mark [`mmu_mark_code_page`] placed still there — has nothing written
-/// to the page since? A store that raced with compilation went through
-/// `mem_ptr` and cleared it.
-///
-/// # Safety
-/// As [`mmu_mark_code_page`].
-pub unsafe fn mmu_code_page_intact(mmu: *mut ffi::mmu, page: u64) -> bool {
-    // SAFETY: the caller's contract.
-    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
-    held.space()
-        .pt(page)
-        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0)
 }
 
 /// The `struct mem` a `struct mmu` is embedded in.

@@ -59,7 +59,7 @@ pub mod anonbudget;
 mod copies;
 mod discard;
 mod eof;
-pub use eof::file_shrunk;
+pub use eof::{file_shrunk, give_back};
 pub mod fault;
 
 mod entry;
@@ -75,7 +75,7 @@ mod lifecycle;
 pub use lifecycle::{mem_destroy, mem_init};
 
 mod mmu;
-pub use mmu::{mmu_code_page_intact, mmu_mark_code_page};
+pub use mmu::mmu_mark_code_page;
 
 mod mapping;
 

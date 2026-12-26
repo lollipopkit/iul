@@ -31,7 +31,6 @@ use std::ffi::c_int;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-pub mod compile;
 mod prebuilt;
 mod run;
 pub use prebuilt::{interrupt_hook_installed, prebuilt_call, set_interrupt_hook};
@@ -82,7 +81,7 @@ unsafe extern "C" {
 // was one cargo could not see.
 use asbestos_diag::{
     S_DISPATCH_ITERATIONS, ST_BLOCK_CACHE_MISS, ST_BLOCK_COMPILE, ST_CHAIN_ATTEMPTS, ST_INT_CYCLE,
-    ST_INT_POKE, ST_INT_POKE_FOREIGN, ST_POKE_CALLS, ST_WX_GIVEUPS, ST_WX_MARKS, ST_WX_RETRIES,
+    ST_INT_POKE, ST_INT_POKE_FOREIGN, ST_POKE_CALLS, ST_WX_MARKS,
 };
 
 /// `emu/mmu.h`. A guest page is 4 KB here whatever the host's is.
@@ -126,7 +125,8 @@ pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
     interrupt
 }
 
-/// Make a thread leave the JIT at its next block boundary.
+/// Make a thread leave the JIT soon: within a thousand blocks, or some tens of
+/// microseconds.
 ///
 /// # Safety
 /// `cpu` is live and its `poked_ptr` points at a live flag.

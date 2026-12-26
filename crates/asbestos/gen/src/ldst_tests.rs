@@ -2,6 +2,7 @@
 
 use super::addressed::{literal, pair, reg_offset, unscaled_or_indexed, unsigned_imm};
 use super::simd_access::struct_regs;
+use crate::gadgets::*;
 use crate::harness::Decoder;
 
 /// `CASP` has to be matched before `CAS`, and the `sz` bit has to be in
@@ -58,20 +59,179 @@ fn the_structure_opcodes_separate_count_from_interleaving() {
     assert_eq!(struct_regs(0xf), None);
 }
 
-/// A post-indexed load into its own base register is CONSTRAINED
-/// UNPREDICTABLE: the writeback and the loaded value both want the
-/// register. It takes the generic chain rather than a fast gadget that
-/// would pick an order.
+/// The words `insn` compiles to.
+fn words(f: fn(&mut crate::Gen<'_, '_>, u32) -> std::ffi::c_int, insn: u32) -> Vec<u64> {
+    let mut b = crate::Builder::start(0, &crate::harness::EMPTY);
+    f(&mut b.decoder(), insn);
+    b.code().to_vec()
+}
+
+fn at(g: crate::Gadget) -> u64 {
+    g as usize as u64
+}
+
+/// Register 31 is the stack pointer as a base, zero as something stored or as
+/// an index, and nowhere as something loaded. A gadget is told where, so telling
+/// it wrong is a store of the stack pointer or a load over it.
 #[test]
-fn an_indexed_load_into_its_own_base_is_not_fused() {
-    let fusable = |rn: u32, rt: u32, opc: u32| rt != 31 && rn != rt && opc & 2 == 0;
-    assert!(fusable(1, 2, 1), "different registers");
-    assert!(!fusable(1, 1, 1), "the same register");
-    assert!(!fusable(1, 31, 1), "into XZR");
-    assert!(
-        !fusable(1, 2, 2),
-        "and a sign-extending load has no fused form"
-    );
+fn register_31_is_told_apart_by_what_it_is_for() {
+    use crate::ffi::{cpu_state, fiber_frame};
+    use crate::slot::ops;
+    use std::mem::offset_of;
+    let (sp, zero, sink) =
+        (offset_of!(cpu_state, sp) as u64, offset_of!(fiber_frame, zero) as u64, offset_of!(fiber_frame, sink) as u64);
+    let x = |n: u64| offset_of!(cpu_state, regs) as u64 + 8 * n;
+    // str xzr, [sp, #8]; ldr xzr, [sp, #8]; ldr x3, [x4, #8]
+    assert_eq!(words(unsigned_imm, 0xf900_07ff), [at(gadget_str64_imm), ops(zero, 0, sp, 8)]);
+    assert_eq!(words(unsigned_imm, 0xf940_07ff), [at(gadget_ldr64_imm), ops(sp, 0, sink, 8)]);
+    assert_eq!(words(unsigned_imm, 0xf940_0483), [at(gadget_ldr64_imm), ops(x(4), 0, x(3), 8)]);
+    // ldur w3, [x4, #-4]; strb w3, [x4, #-1]!; ldrb w3, [x4], #1
+    assert_eq!(words(unscaled_or_indexed, 0xb85f_c083), [at(gadget_ldr32_imm), ops(x(4), 0, x(3), -4i16 as u16)]);
+    assert_eq!(words(unscaled_or_indexed, 0x381f_fc83), [at(gadget_str8_pre), ops(x(3), 0, x(4), -1i16 as u16)]);
+    assert_eq!(words(unscaled_or_indexed, 0x3840_1483), [at(gadget_ldr8_post), ops(x(4), 0, x(3), 1)]);
+    // ldr x3, [x4, x5, lsl #3]; ldr w3, [sp, w5, uxtw #2]; str x3, [x4, w5, sxtw]; ldrb w3, [x4, xzr]
+    // An index that is a word is loaded as one, and its place is in fours.
+    assert_eq!(words(reg_offset, 0xf865_7883), [at(gadget_ldr64_lsl_scaled), ops(x(4), x(5), x(3), 0)]);
+    assert_eq!(words(reg_offset, 0xb865_5be3), [at(gadget_ldr32_uxtw_scaled), ops(sp, 2 * x(5), x(3), 0)]);
+    assert_eq!(words(reg_offset, 0xf825_c883), [at(gadget_str64_sxtw), ops(x(3), 2 * x(5), x(4), 0)]);
+    assert_eq!(words(reg_offset, 0x387f_6883), [at(gadget_ldr8_lsl), ops(x(4), zero, x(3), 0)]);
+    // stp x29, x30, [sp, #-16]!; ldp x29, x30, [sp], #16; stp xzr, xzr, [x4, #-8]; ldpsw x3, xzr, [x4]
+    assert_eq!(words(pair, 0xa9bf_7bfd), [at(gadget_stp64_pre), ops(sp, x(30), x(29), -16i16 as u16)]);
+    assert_eq!(words(pair, 0xa8c1_7bfd), [at(gadget_ldp64_post), ops(sp, x(30), x(29), 16)]);
+    assert_eq!(words(pair, 0xa93f_fc9f), [at(gadget_stp64_imm), ops(x(4), zero, zero, -8i16 as u16)]);
+    assert_eq!(words(pair, 0x6940_7c83), [at(gadget_ldpsw_imm), ops(x(4), sink, x(3), 0)]);
+    // ldr q31, [x4, #16]; stp q31, q0, [x4, #-32]!: a vector's place is in sixteens.
+    let q = |n: u64| (offset_of!(cpu_state, fp) as u64 + 16 * n) / 2;
+    assert_eq!(words(unsigned_imm, 0x3dc0_049f), [at(gadget_ldr_q_imm), ops(x(4), 0, q(31), 16)]);
+    assert_eq!(words(pair, 0xadbf_009f), [at(gadget_stp_q_pre), ops(x(4), q(0), q(31), -32i16 as u16)]);
+}
+
+/// Which gadgets of a run of instructions are entered after the load of their first
+/// source, which is so where `_value` is that source: see `Gen::start`.
+fn entered(insns: &[u32]) -> Vec<bool> {
+    let page = crate::harness::page(0x1000, insns);
+    let mut b = crate::Builder::start(0x1000, &page);
+    insns
+        .iter()
+        .map(|_| {
+            let mut alone = crate::Builder::start(b.ip(), &page);
+            crate::step::gen_step(&mut alone);
+            let at = b.code().len();
+            crate::step::gen_step(&mut b);
+            let (entry, gadget) = (b.code()[at], alone.code()[0]);
+            assert!(entry == gadget || entry == gadget + crate::INSTRUCTION, "the same gadget");
+            entry != gadget
+        })
+        .collect()
+}
+
+/// The value one instruction makes is given to the next, and only that, and only if
+/// the next one has it for its first source.
+#[test]
+fn a_value_goes_from_one_instruction_to_the_next() {
+    // ldr x3, [x4, #8]; then
+    const LDR: u32 = 0xf940_0483;
+    for (next, there, what) in [
+        (0xf940_0065, true, "ldr x5, [x3]"),
+        (0xf940_0085, false, "ldr x5, [x4]"),
+        (0xf865_6883, false, "ldr x3, [x4, x5]"),
+        (0xf863_68a5, true, "ldr x5, [x5, x3]: the index might as well be the base"),
+        (0xf863_78a5, false, "ldr x5, [x5, x3, lsl #3]: and not where it is scaled"),
+        (0xf863_48a5, false, "ldr x5, [x5, w3, uxtw]"),
+        (0xf900_0083, true, "str x3, [x4]: what is stored"),
+        (0xf900_0065, false, "str x5, [x3]"),
+        (0x9100_0465, true, "add x5, x3, #1"),
+        (0x8b05_0065, true, "add x5, x3, x5"),
+        (0x8b03_00a5, true, "add x5, x5, x3: the other way round"),
+        (0xcb03_00a5, false, "sub x5, x5, x3"),
+        (0x8a03_00a5, true, "and x5, x5, x3"),
+        (0x8a23_00a5, false, "bic x5, x5, x3"),
+        (0xca23_00a5, true, "eon x5, x5, x3"),
+        (0x9b03_18a5, true, "madd x5, x5, x3, x6"),
+        (0x9a83_00a5, false, "csel x5, x5, x3, eq"),
+        (0xb400_0043, true, "cbz x3, .+8"),
+        (0x3700_0043, true, "tbnz w3, #0, .+8"),
+        (0xd61f_0060, true, "br x3"),
+        (0xa940_1865, true, "ldp x5, x6, [x3]"),
+        (0x3dc0_0060, true, "ldr q0, [x3]"),
+        (0x9e67_0060, true, "fmov d0, x3"),
+        (0xd51b_d043, true, "msr tpidr_el0, x3"),
+    ] {
+        assert_eq!(entered(&[LDR, next]), [false, there], "{what}");
+    }
+}
+
+/// And what an instruction leaves there.
+#[test]
+fn what_is_left_in_the_value() {
+    // cbz x3, .+8 or cbz x4, .+8, after each
+    const CBZ: u32 = 0xb400_0040;
+    let left = |insn: u32| [3, 4].map(|r| entered(&[insn, CBZ | r])[1]);
+    for (insn, expected, what) in [
+        (0xf900_0083, [true, false], "str x3, [x4]"),
+        (0xf800_8c83, [true, false], "str x3, [x4, #8]!"),
+        (0xf800_8484, [false, false], "str x4, [x4], #8: the base is another by now"),
+        (0xf840_8484, [false, false], "ldr x4, [x4], #8: and has the last word"),
+        (0xf840_8483, [true, false], "ldr x3, [x4], #8"),
+        (0x3dc0_0080, [false, true], "ldr q0, [x4]"),
+        (0x3cc1_0480, [false, false], "ldr q0, [x4], #16"),
+        (0xa940_1083, [false, true], "ldp x3, x4, [x4]: the second"),
+        (0xa8c1_1005, [false, true], "ldp x5, x4, [x0], #16"),
+        (0xa8c1_1085, [false, false], "ldp x5, x4, [x4], #16"),
+        (0xa900_1c85, [false, true], "stp x5, x7, [x4]"),
+        (0xa9bf_1c85, [false, false], "stp x5, x7, [x4, #-16]!"),
+        (0x9a83_0083, [true, false], "csel x3, x4, x3, eq"),
+        (0xfa40_0883, [false, true], "ccmp x4, #0, #3, eq"),
+        (0xeb03_009f, [false, false], "cmp x4, x3"),
+        (0xd280_0023, [true, false], "mov x3, #1"),
+        (0xc85f_7c83, [true, false], "ldxr x3, [x4]"),
+        (0xc803_7c85, [true, false], "stxr w3, x5, [x4]"),
+        (0xf823_0083, [false, false], "ldadd x3, x3, [x4]: a call"),
+        (0x4e08_1c60, [false, false], "mov v0.d[0], x3"),
+        (0x4e08_3c03, [true, false], "mov x3, v0.d[0]"),
+        (0x1e26_0003, [true, false], "fmov w3, s0"),
+        (0x1e20_4000, [false, false], "fmov s0, s0"),
+    ] {
+        assert_eq!(left(insn), expected, "{what}");
+    }
+}
+
+/// Every form of every access is one gadget and its operand word.
+#[test]
+fn an_access_is_one_gadget() {
+    for v in 0..2u32 {
+        for (size, opc) in (0..4u32).flat_map(|size| (0..4u32).map(move |opc| (size, opc))) {
+            let base = size << 30 | v << 26 | opc << 22 | 4 << 5 | 3;
+            if !super::register_form_allocated(size, v, opc, false) {
+                continue;
+            }
+            assert_eq!(words(unsigned_imm, 0x3900_0000 | base).len(), 2, "unsigned {size} {v} {opc}");
+            for mode in [0, 1, 3] {
+                assert_eq!(words(unscaled_or_indexed, 0x3800_0000 | mode << 10 | base).len(), 2, "{mode} {size} {v} {opc}");
+            }
+            let mut gadgets = std::collections::BTreeSet::new();
+            for (option, s) in [2, 3, 6, 7].into_iter().flat_map(|option| [(option, 0), (option, 1)]) {
+                let reg = words(reg_offset, 0x3820_0800 | 5 << 16 | option << 13 | s << 12 | base);
+                assert_eq!(reg.len(), 2, "register {size} {v} {opc} {option} {s}");
+                gadgets.insert(reg[0]);
+            }
+            // Three extends, times two but for a byte, whose scale is nothing.
+            let byte = size == 0 && !(v == 1 && opc >= 2);
+            assert_eq!(gadgets.len(), if byte { 3 } else { 6 }, "{size} {v} {opc}");
+        }
+    }
+}
+
+/// The offset of a quadword goes to 65520, which the operand word does not hold.
+#[test]
+fn an_offset_that_does_not_fit_is_added_first() {
+    // ldr q0, [x4, #32752] and [x4, #32768]
+    let ldr = |units: u32| words(unsigned_imm, 0x3dc0_0080 | units << 10);
+    assert_eq!(ldr(2047).len(), 2);
+    let far = ldr(2048);
+    // The base is then what the addition leaves in `_value`.
+    let entered = at(gadget_ldr_q_imm) + crate::INSTRUCTION;
+    assert_eq!((far.len(), far[0], far[2], far[3]), (5, at(gadget_add_word_64), 32768, entered));
 }
 
 /// The lane number of a single-element access is assembled from three
@@ -257,4 +417,32 @@ fn a_literal_prefetch_is_a_hint_and_not_an_error() {
     assert!(d.decodes(literal, lit(3, 0)), "PRFM literal");
     // The SIMD side still has no fourth.
     assert!(!d.decodes(literal, lit(3, 1)));
+}
+
+/// Encodings next to one that exists, with a field that has to be zero or even. They ran
+/// as that one until 2026-12-26, where a CPU raises an illegal instruction.
+#[test]
+fn an_encoding_that_is_not_allocated_is_refused() {
+    let undefined = words(|g, _| g.undefined(), 0);
+    let refused = |insn| words(super::decode, insn) == undefined;
+    // LD1 {v8.b}[14], [x23] and the same with something in bits 20:16; post-indexed they
+    // are a register.
+    for (insn, reserved) in [
+        (0x0d40_7ae8, false),
+        (0x0d7a_efe8, true),
+        (0x0dda_7ae8, false),
+        // CASP x4, x5, x0, x1, [x31], and pairs that begin at an odd register.
+        (0x4824_7fe0, false),
+        (0x4825_7fe0, true),
+        (0x4824_7fe1, true),
+        (0x0824_7ff1, true),
+        // CAS, and that without its ones in bits 14:10.
+        (0xc8ac_ffef, false),
+        (0xc8ac_8fef, true),
+        // LDAR and STLR, which are beside it.
+        (0xc8df_fc20, false),
+        (0xc89f_fc20, false),
+    ] {
+        assert_eq!(refused(insn), reserved, "{insn:#010x}");
+    }
 }

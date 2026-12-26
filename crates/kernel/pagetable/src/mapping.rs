@@ -35,6 +35,9 @@ impl SpaceMut<'_> {
         debug_assert!(
             (memory as usize).is_multiple_of(memlock::host_page_size()) || memory == vdso_data()
         );
+        // A guest page is at a multiple of its size in the host too, which is what
+        // lets a TLB entry be the page and the gadgets put the rest in it.
+        debug_assert!(offset.is_multiple_of(ffi::PAGE_SIZE as usize));
 
         // A `Box`, not `libc::calloc`, since 2026-09-12. The zeroes `calloc`
         // produced were the null `fd`, the null `name` and `shared: false`, and
@@ -83,7 +86,8 @@ impl SpaceMut<'_> {
         if let Some(name) = self.space().pt(page).and_then(|entry| entry.data()?.name()) {
             data.set_name(name);
         }
-        self.invalidate(page);
+        let was = self.space().pt(page).map_or(0, |entry| entry.flags());
+        self.invalidate(page, was);
         drop(self.put(page, data, 0, flags));
         self.changed();
     }
@@ -138,12 +142,16 @@ impl SpaceMut<'_> {
         }
         self.remove_reservations(start, pages);
 
+        let mut any = false;
         let mut page = start;
         while page < start + pages {
-            self.clear_page(page);
+            any |= self.clear_page(page);
             self.space().next_page(&mut page);
         }
-        self.changed();
+        // An `mmap` unmaps where it is going to map, and there is mostly nothing.
+        if any {
+            self.changed();
+        }
     }
 
     /// `first..=last` has been given back to the address space: the search for
@@ -167,7 +175,7 @@ impl SpaceMut<'_> {
         let Some(flags) = self.space().pt(page).map(|entry| entry.flags()) else {
             return false;
         };
-        self.invalidate(page);
+        self.invalidate(page, flags);
         // Per page, for an anonymous mapping. That is what makes a partial
         // unmap right: the mapping's reference count does not reach zero, but
         // the guest page is gone.
@@ -335,7 +343,13 @@ impl SpaceMut<'_> {
                 page += 1;
 
                 let old = entry.flags();
-                let new = flags | (old & P_META);
+                let mut new = flags | (old & P_META);
+                // What was compiled from the page goes with the right to read it, or a
+                // branch to it runs on where Linux has a fault.
+                if new & ffi::P_NOACCESS != 0 {
+                    self.invalidate(at, old);
+                    new &= !ffi::P_CODE;
+                }
                 entry.set_flags(new);
                 // An mprotect that makes an anonymous page reachable charges for it and
                 // one that takes it away gives it back. Without this a page mapped
@@ -536,8 +550,9 @@ impl SpaceMut<'_> {
         };
         let data = Arc::clone(data);
         // Not P_CODE: the copy's compiled blocks go with it.
-        let flags = (entry.flags() | ffi::P_COW) & !ffi::P_CODE;
-        self.invalidate(page);
+        let was = entry.flags();
+        let flags = (was | ffi::P_COW) & !ffi::P_CODE;
+        self.invalidate(page, was);
         drop(self.put(page, data, offset, flags));
         self.changed();
         true

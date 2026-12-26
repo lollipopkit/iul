@@ -171,13 +171,13 @@ fn xar_by_zero_is_a_plain_xor() {
 
 #[test]
 fn sm3_and_sm4_match_the_hardware() {
-    // Measured on the emulator rather than the CPU: Apple Silicon implements
-    // neither FEAT_SM3 nor FEAT_SM4, so `crypto_probe` prints "no FEAT_SM3"
-    // there. These pin what the C did, so the port is checked even though the
-    // behaviour itself is not.
+    // Apple Silicon implements neither FEAT_SM3 nor FEAT_SM4, so `crypto_probe`
+    // prints "no FEAT_SM3" there. SM3's is the definition worked out by hand, and
+    // what qemu answers; it pinned what the C did until 2026-12-26, which was wrong
+    // in the last word. SM4's is what the C did, and qemu agrees with that one.
     assert_eq!(
         sm::sm3partw1(ABCD, [5, 6, 7, 8], [9, 10, 11, 12]),
-        [0xf4f1b0b5, 0x3df8387e, 0x8a0c4ec9, 0xdd5fbf35]
+        [0xf4f1b0b5, 0x3df8387e, 0x8a0c4ec9, 0x9c0ffe65]
     );
     assert_eq!(
         sm::sm4e(ABCD, [5, 6, 7, 8]),
@@ -185,22 +185,6 @@ fn sm3_and_sm4_match_the_hardware() {
     );
 }
 
-#[test]
-fn pmull_matches_the_hardware() {
-    assert_eq!(
-        pmull::mul64(0x0123_4567_89ab_cdef, 1),
-        0x0123_4567_89ab_cdef
-    );
-    // x^3+x+1 squared in GF(2)[x] is x^6+x^2+1: the bits spread out.
-    assert_eq!(pmull::mul64(0b1011, 0b1011), 0b1000101);
-    assert_eq!(
-        pmull::mul64(u64::MAX, u64::MAX),
-        0x5555_5555_5555_5555_5555_5555_5555_5555
-    );
-}
-
-/// The `slow_call` entries do nothing but read, call and write back — which
-/// is exactly what makes them worth one test rather than one each.
 #[test]
 fn the_c_entry_points_read_and_write_the_registers_they_name() {
     // `RAX1 V3, V1, V2` through the register file, as the `slow_call` gadget

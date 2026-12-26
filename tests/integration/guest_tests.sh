@@ -365,9 +365,11 @@ run "mmap and mremap semantics" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -f /tmp/mremap-probe; /tmp/mmap_semantics /tmp'
 run "self-modifying code" "$IUL" -r "$ROOTFS" /bin/sh -c '/tmp/self_modifying'
 run "fault pc" "$IUL" -r "$ROOTFS" /tmp/fault_pc
+run "accesses at the edges of pages" "$IUL" -r "$ROOTFS" /tmp/page_edges
 run "repeated and declined faults" "$IUL" -r "$ROOTFS" /tmp/fault_repeat
 run "a signal against a thread about to block" "$IUL" -r "$ROOTFS" /tmp/signal_wake_race
 run "instruction semantics" "$IUL" -r "$ROOTFS" /tmp/insn_semantics
+run "every integer load and store form, on random operands" "$IUL" -r "$ROOTFS" /tmp/ldst_forms
 run "a load-exclusive touches its own bytes only" "$IUL" -r "$ROOTFS" /tmp/exclusive_bounds
 run "TIOCSPGRP argument rules" "$IUL" -r "$ROOTFS" /tmp/tty_pgrp
 run "terminal hangup" "$IUL" -r "$ROOTFS" /tmp/tty_hangup
@@ -839,6 +841,7 @@ run "memory ordering litmus" "$IUL" -r "$ROOTFS" /tmp/ordering_litmus
 run "DIT and the persistence cache operations" "$IUL" -r "$ROOTFS" /tmp/dit_dcpop
 run "RNDR is an illegal instruction without FEAT_RNG" "$IUL" -r "$ROOTFS" /tmp/rndr_undefined
 run "a pc or address above the address space faults there" "$IUL" -r "$ROOTFS" /tmp/bad_pc_addr
+run "code that a SIGSEGV handler puts there" "$IUL" -r "$ROOTFS" /tmp/lazy_code
 run "the shebang line and the end of the kernel's buffer" "$IUL" -r "$ROOTFS" /tmp/shebang_abi
 
 # A terminal that reports itself writable has to accept a write. tty_poll set
@@ -1147,6 +1150,8 @@ run "clone3's extensible argument struct" "$IUL" -r "$ROOTFS" /tmp/clone3_abi
 run "pidfds: PIDFD_THREAD, PIDFD_NONBLOCK, pidfd_getfd, PIDFD_GET_INFO" "$IUL" -r "$ROOTFS" /tmp/pidfd_semantics
 run "kcmp, sched_setattr, unshare, seccomp and the LSM list" "$IUL" -r "$ROOTFS" /tmp/procsec_semantics
 run "a multithreaded process exits promptly" "$IUL" -r "$ROOTFS" /tmp/exit_latency
+# A thread that never leaves the interpreter cannot be killed.
+run "a loop of nothing but branches or returns ends when it is killed" "$IUL" -r "$ROOTFS" /tmp/unstoppable
 run "mprotect over a mixed range" "$IUL" -r "$ROOTFS" /tmp/mprotect_runs
 run "mseal, guard pages, fork dispositions and process_madvise" "$IUL" -r "$ROOTFS" /tmp/mm_seal_guard
 run "mprotect does not cost per page" "$IUL" -r "$ROOTFS" /tmp/mprotect_scaling

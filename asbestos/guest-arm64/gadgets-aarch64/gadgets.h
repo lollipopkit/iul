@@ -2,11 +2,9 @@
 #include "cpu-offsets.h"
 
 // === DEBUG ISOLATION SWITCHES ===
-// Uncomment to disable specific JIT optimizations for debugging:
-// #define DISABLE_RET_CACHE       1    // RET always returns to main loop
-// #define DISABLE_BLOCK_CHAINING  1    // All branches return to main loop
-// Enable via TMPFS_RS_CLANG_ARGS='-DENABLE_WRITE_WATCHPOINT=1' (so both the
-// gadgets and asbestos-diag's build.rs see it; arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2)
+// Check every store against watched pages, for about four instructions a store. Enable
+// via TMPFS_RS_CLANG_ARGS='-DENABLE_WRITE_WATCHPOINT=1' (so both the gadgets and
+// asbestos-diag's build.rs see it; arm via IUL_WATCH_PAGE/IUL_WATCH_PAGE2)
 // =================================
 
 // The interrupt numbers, from the one header that defines them. They were
@@ -28,12 +26,6 @@
  *   x16-x17  - IP0/IP1, linker scratch
  *   x18      - Platform register (reserved on some platforms)
  *   x19-x28  - Callee-saved (we use these for guest state)
- *
- *   x19 is also how a cross-page access passes its size: the `crosspage_load`
- *   and `crosspage_store` paths set it before the `bl`, so a gadget's x19 does
- *   not survive a memory access that straddles a page. No gadget holds a value
- *   in x19 across its own `read_prep`/`write_prep` (scanned 2026-09-30); one
- *   that needs to must use another register.
  *   x29      - Frame pointer
  *   x30      - Link register
  *   sp       - Stack pointer
@@ -47,13 +39,137 @@
 _cpu    .req x1
 _tlb    .req x2
 
-// Current instruction pointer (guest PC)
+/*
+ * The code stream, and what a gadget has when it starts
+ *
+ * A gadget is a word of the stream, its address, and at least one word of operands
+ * after that. Both are loaded by the gadget before (`gret`): so _ops is the operand
+ * word, and _pc is past it, at a second word of operands or at the next gadget.
+ *
+ * And _value is what the gadget before put in a general register, or stored, if it
+ * did either (`Gen::left_in_value`). A gadget that begins with the load of its first
+ * source into _value can then be entered *after* that load, and is, by the decoder,
+ * when that source is that register: a third of all instructions use what the one
+ * before them made. It is one load fewer, and more than that, the value does not go
+ * through memory between the two, which takes longer than either.
+ */
 _pc     .req x28
+_ops    .req x22
+_value  .req x10
 
-// Temporary registers for gadget use
-_tmp    .req x0
-_tmp2   .req x8
-_addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low registers
+// Where the address space's generation is (`mmu->changes`), which every TLB
+// lookup compares. fiber_enter sets it, and no gadget may use it: callee-saved,
+// so the C functions gadgets call leave it alone.
+_changes .req x27
+
+// How many more blocks may run one into the next before the dispatch loop looks
+// for a poke and at the clock. Counts down in `chain` (control.S) from what
+// fiber_enter sets, and no gadget may use it: callee-saved, as _changes is.
+_left   .req x26
+#define BLOCKS_PER_ENTRY 1024
+
+_addr   .req x7     // the guest's, and stays that through a lookup
+_host   .req x11    // out of one, where the page is in the host,
+_offset .req x8     // and how far into it
+
+/*
+ * The TLB lookup: _addr is the guest address, and it is at _offset from _host in the
+ * host. Clobbers x9, x16, x17 and the flags.
+ *
+ * - One comparison is for the page and for the end of the access: how far _addr is
+ *   from the page the entry has is less than a page, by the size of the access. So an
+ *   access that straddles two pages misses, and the miss sees that it straddles.
+ * - A tagged pointer is far from every page, so it misses, and the miss ignores its
+ *   top byte, as the CPU does on a data access (TBI). It takes that long each time.
+ *   Bits 55:48 are not ignored: no page has any, and the page table refuses them, as
+ *   a real kernel faults on them (tests/guest bad_pc_addr).
+ * - An entry that must not be stored through has, for the page that may be, one that
+ *   nothing which hashes to the entry is in: see `not_writable` in crates/emu/tlb.
+ * - The entry's generation is compared because another thread may have changed
+ *   the mapping since it was filled: the host pointer is then to memory the
+ *   page no longer has. (JavaScriptCore read a stale Structure that way.)
+ *
+ * The index is `crates/emu/tlb`'s `index` and must stay the same formula.
+ */
+.macro tlb_lookup type, bits, id
+    eor x9, _addr, _addr, lsr #13
+    ubfx x9, x9, #12, #13           // PAGE_BITS and TLB_BITS
+    add x9, _tlb, x9, lsl #5        // 32 bytes an entry
+    .ifc \type,load
+        ldp _host, x16, [x9, #TLB_ENTRY_page]  // page, gen
+    .else
+        ldp x16, _host, [x9, #TLB_ENTRY_gen]   // gen, page_if_writable
+    .endif
+    ldr x17, [_changes]
+    sub _offset, _addr, _host
+    cmp _offset, #(0x1000 - \bits/8)
+    ccmp x16, x17, #0, ls
+    b.ne miss_\id
+    ldr _host, [x9, #TLB_ENTRY_host]
+.endm
+
+/*
+ * Around an access of \bits, in memory.S:
+ *
+ *     load_prep 64, name           store_prep 64, name
+ *     ldr x10, [_host, _offset]    str x10, [_host, _offset]
+ *     ...                          store_done 64, name
+ *     jump                         ...
+ *     load_slow 64, name           jump
+ *                                  store_slow 64, name
+ */
+.macro load_prep bits, id
+    tlb_lookup load, \bits, \id
+found_\id:
+.endm
+// For an instruction that has no address with an offset in a register.
+.macro whole_host
+    add _host, _host, _offset
+.endm
+.macro load_slow bits, id
+miss_\id:
+    bl load_miss_\bits
+    b found_\id
+.endm
+
+.macro store_prep bits, id
+#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
+    adrp x8, NAME(g_watch_pages)@PAGE
+    add x8, x8, NAME(g_watch_pages)@PAGEOFF
+    ldp x8, x9, [x8]                  // watched pages 1 and 2, 0 for none
+    cbz x8, 9f
+    and x11, _addr, #0x00fffffffffff000
+    cmp x11, x8
+    b.eq 8f
+    cbz x9, 9f
+    cmp x11, x9
+    b.ne 9f
+8:  bl watched_store
+9:
+#endif
+    tlb_lookup store, \bits, \id
+found_\id:
+.endm
+// After the store itself: one that straddles two pages went to a buffer, and goes
+// on from there. x16 tells, from store_prep on, so nothing in between may use it: 0
+// for the buffer, and otherwise the generation the lookup compared, which is never 0
+// (`emu_tlb::next_generation`).
+.macro store_done bits, id
+    .if \bits > 8
+        cbz x16, rest_\id
+stored_\id:
+    .endif
+.endm
+.macro store_slow bits, id
+miss_\id:
+    bl store_miss_\bits
+    b found_\id
+    .if \bits > 8
+rest_\id:
+    bl store_rest_\bits
+    b stored_\id
+    .endif
+.endm
 
 // For compatibility, we use memory-based access for most guest registers
 // Only a few hot registers are cached in host registers
@@ -66,262 +182,54 @@ _addr   .req x7    // Changed from x3/x4 to x7 to avoid conflict with guest low 
     NAME(gadget_\()\name) :
 .endm
 
-.macro gret pop=0
-.if \pop == 0
-    ldr x8, [_pc], #8
-.else
-    ldr x8, [_pc, \pop*8]!
-    add _pc, _pc, 8
-.endif
+// On to the gadget at \next.
+.macro jump next
 #ifdef IUL_GADGET_PROFILE
     // Profile: append next-gadget pointer to a ring buffer indexed by g_profile_idx.
     // The index and the ring are shared by every guest thread and updated
     // without an atomic, so with more than one thread running samples are lost
     // or overwritten -- a diagnostic that is approximate by design, not a
-    // count. Caller must ensure x9-x12 free (gret runs in callee-saved frame
-    // state at gadget boundary).
-    adrp x9, NAME(g_profile_idx)@PAGE
-    ldr  x10, [x9, NAME(g_profile_idx)@PAGEOFF]
-    adrp x11, NAME(g_profile_buf)@PAGE
-    add  x11, x11, NAME(g_profile_buf)@PAGEOFF
-    and  x12, x10, #0xffff           // ring index = idx & 65535
-    str  x8, [x11, x12, lsl #3]
-    add  x10, x10, #1
-    str  x10, [x9, NAME(g_profile_idx)@PAGEOFF]
+    // count. x11-x14 are free here, and x9 is \next.
+    adrp x11, NAME(g_profile_idx)@PAGE
+    ldr  x12, [x11, NAME(g_profile_idx)@PAGEOFF]
+    adrp x13, NAME(g_profile_buf)@PAGE
+    add  x13, x13, NAME(g_profile_buf)@PAGEOFF
+    and  x14, x12, #0xffff           // ring index = idx & 65535
+    str  \next, [x13, x14, lsl #3]
+    add  x12, x12, #1
+    str  x12, [x11, NAME(g_profile_idx)@PAGEOFF]
 #endif
-    br x8
+    br \next
+.endm
+
+// On to the gadget the code stream has next: _ops is its operands from `step` on.
+.macro step
+    ldp x9, _ops, [_pc], #16
+.endm
+.macro gret
+    step
+    jump x9
 .endm
 
 /*
- * Memory Access Helpers
+ * The operand word. Its layout is at the top of control.S.
  *
- * These macros handle TLB lookups and memory access for the guest.
+ * A gadget that begins with `first` can be entered after it: see _value. It is found
+ * by its first instruction (`Gen::start`), so it has to be the first.
  */
-.irp type, read,write
-
-.macro \type\()_prep size, id
-#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
-    .ifc \type,write
-    // Write watchpoint: compare guest page against watched page
-    // x7 = guest address at this point (before TLB translation)
-    // g_watch_page_val is loaded from a nearby literal pool
-    adrp x8, NAME(g_watch_pages)@PAGE
-    add x8, x8, NAME(g_watch_pages)@PAGEOFF
-    ldp x8, x9, [x8]                  // watched pages 1 and 2
-    cbz x8, 9f                        // skip if no watchpoint set
-    and x10, x7, #0xfffffffffffff000  // guest page
-    cmp x10, x8
-    b.eq watch_hit_\id
-    cbz x9, 9f
-    cmp x10, x9
-    b.eq watch_hit_\id
-9:
-    .endif
-#endif
-    // Cross-page check: if page offset > (0x1000 - access_size), need special handling
-    and w8, w7, #0xfff
-    cmp x8, #(0x1000-(\size/8))
-    .ifc \type,read
-        b.hi crosspage_load_\id
-    .else
-        b.hi crosspage_write_prep_\id
-    .endif
-
-    // Extract page-aligned address (48-bit address space, clear low 12 bits)
-    and x8, x7, #0xfffffffffffff000
-    .ifc \type,write
-        str x8, [_tlb, #(-TLB_entries+TLB_dirty_page)]
-    .endif
-
-    // TLB index calculation: (addr >> 12) ^ (addr >> 25) masked to TLB_SIZE-1,
-    // which is `crates/emu/tlb`'s `index` and must stay the same formula
-    ubfx x9, x7, #12, #13       // (addr >> 12) & 0x1fff (TLB_BITS=13)
-    eor x9, x9, x7, lsr #25    // XOR with (addr >> 25) = (addr >> (12+13))
-    and w9, w9, #0x1fff          // mask to TLB_SIZE-1
-    lsl x9, x9, #5
-    add x9, x9, _tlb
-
-    .ifc \type,read
-        ldr x10, [x9, #TLB_ENTRY_page]
-    .else
-        ldr x10, [x9, #TLB_ENTRY_page_if_writable]
-    .endif
-
-    cmp x8, x10
-    b.ne handle_miss_\id
-
-    // Coherence check: this cached entry's host pointer is only valid while
-    // mmu->changes still equals the generation captured when it was filled.
-    // If another thread remapped the page (CoW/mmap/munmap) mmu->changes has
-    // advanced and data_minus_addr points at the stale host backing — treat
-    // it as a miss and re-translate. Fixes JSC reading a null methodTable /
-    // stale Structure after a concurrent GC/allocator remap.
-    ldr x10, [x9, #TLB_ENTRY_gen]
-    ldr x8, [_tlb, #(-TLB_entries+TLB_mmu)]
-    ldr x8, [x8, #MMU_changes]
-    cmp x10, x8
-    b.ne handle_miss_\id
-
-    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
-
-    // NOTE: segfault_addr is NOT stored here for performance.
-    // On JIT crash (stale TLB SIGSEGV), crash_handler reconstructs
-    // guest_addr = (x7 - x10) & 0xffffffffffff from ucontext registers.
-    add x7, x10, x7                // host_addr = data_minus_addr + guest_addr
-back_\id:
+.macro first
+    ldr _value, [_cpu, w22, uxtw]
 .endm
-
-.endr
-
-// The one way out of a gadget whose access faulted: every path that answers
-// INT_GPF for a guest access comes through here, the inline miss above and
-// every gadget with a slow path of its own -- cross-page, the LSE atomics, the
-// exclusives, LD2-4/ST2-4.
-//
-// Three things are recorded, and each was missing somewhere before this was
-// one macro:
-//
-//   - the address, from `tlb->segfault_addr`, which the miss handler and the
-//     C helpers leave for exactly this -- *where* in the access it faulted, so
-//     the second page of a cross-page access, not the base the gadget had. An
-//     alignment fault records its address there too.
-//   - whether it was a write.
-//   - the threaded-code cursor, which is the only record of *where in the
-//     block* the fault happened: `cpu->pc` holds the block's start address and
-//     nothing updates it mid-block. `name_the_faulting_instruction` turns it
-//     back into the faulting instruction's pc. Ten exits did not store it, so
-//     the pc fell back to the block's start and a handler that repaired the
-//     page and returned re-ran every instruction before the fault -- stores
-//     included. `tests/guest/src/bin/fault_pc.rs` is the check.
-//
-// It used to go in `LOCAL_value`, which is the crosspage scratch buffer: any
-// access that straddles a page overwrites it.
-.macro segfault_exit was_write
-    ldr x8, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
-    str x8, [_cpu, #CPU_segfault_addr]
-    mov w9, #\was_write
-    strb w9, [_cpu, #CPU_segfault_was_write]
-    str _pc, [_cpu, #CPU_fault_code_pc]
-    mov w0, #INT_GPF
-    b fiber_exit
+.macro second r
+    ubfx x11, _ops, #32, #8
+    ldr \r, [_cpu, x11, lsl #3]
 .endm
-
-.irp type, read,write
-.macro \type\()_bullshit size, id
-handle_miss_\id :
-    bl NAME(handle_\type\()_miss)
-    cbz x0, segfault_\type\()_\id
-    mov _addr, x0
-    b back_\id
-segfault_\type\()_\id :
-    .ifc \type,read
-        segfault_exit 0
-    .else
-        segfault_exit 1
-    .endif
-crosspage_load_\id :
-    mov x19, #(\size/8)
-    bl NAME(crosspage_load)
-    b back_\id
-.ifc \type,write
-crosspage_write_prep_\id :
-    str x7, [_cpu, #LOCAL_value_addr]
-    add _addr, _cpu, #LOCAL_value
-    b back_\id
-crosspage_store_\id :
-    mov x19, #(\size/8)
-    bl NAME(crosspage_store)
-    b back_write_done_\id
-.endif
-#if defined(ENABLE_WRITE_WATCHPOINT) && ENABLE_WRITE_WATCHPOINT
-.ifc \type,write
-watch_hit_\id :
-    // Write watchpoint hit: guest addr in x7 matches watched page
-    // Save all state and call C handler
-    // x24 = saved guest addr (set by caller before write_prep)
-    // _pc = current position in code stream
-    stp x19, x20, [sp, #-0x60]!
-    stp x21, x22, [sp, #0x10]
-    stp x23, x24, [sp, #0x20]
-    stp x25, x26, [sp, #0x30]
-    stp x27, x28, [sp, #0x40]
-    str lr, [sp, #0x50]
-    save_c
-    mov x0, _cpu               // arg0: cpu_state
-    mov x1, x7                 // arg1: guest store address (still in x7)
-    mov x2, _pc                // arg2: code stream pointer (for PC recovery)
-    bl NAME(jit_watch_write_hit)
-    restore_c
-    ldr lr, [sp, #0x50]
-    ldp x27, x28, [sp, #0x40]
-    ldp x25, x26, [sp, #0x30]
-    ldp x23, x24, [sp, #0x20]
-    ldp x21, x22, [sp, #0x10]
-    ldp x19, x20, [sp], #0x60
-    // Fall through to the normal write_prep path (re-do the cross-page check)
-    and w8, w7, #0xfff
-    cmp x8, #(0x1000-(\size/8))
-    b.hi crosspage_write_prep_\id
-    and x8, x7, #0xfffffffffffff000
-    str x8, [_tlb, #(-TLB_entries+TLB_dirty_page)]
-    ubfx x9, x7, #12, #13
-    eor x9, x9, x7, lsr #25
-    and w9, w9, #0x1fff
-    lsl x9, x9, #5
-    add x9, x9, _tlb
-    ldr x10, [x9, #TLB_ENTRY_page_if_writable]
-    cmp x8, x10
-    b.ne handle_miss_\id
-    // The generation, as the main path checks it: the TLB is not flushed when
-    // the address space changes, so a matching page alone is not a hit.
-    ldr x10, [x9, #TLB_ENTRY_gen]
-    ldr x8, [_tlb, #(-TLB_entries+TLB_mmu)]
-    ldr x8, [x8, #MMU_changes]
-    cmp x10, x8
-    b.ne handle_miss_\id
-    ldr x10, [x9, #TLB_ENTRY_data_minus_addr]
-    add x7, x10, x7
-    b back_\id
-.endif
-#endif
-.endm
-
-.endr
-
-.macro write_done size, id
-    add x8, _cpu, #LOCAL_value
-    cmp x8, x7
-    b.eq crosspage_store_\id
-back_write_done_\id :
-.endm
-
-/*
- * Guest Register Access Macros
- *
- * For ARM64 guest, we access registers directly from the cpu_state structure.
- */
-.macro load_guest_reg host_reg, guest_idx
-    ldr \host_reg, [_cpu, #(CPU_x0 + \guest_idx * 8)]
-.endm
-
-.macro store_guest_reg host_reg, guest_idx
-    str \host_reg, [_cpu, #(CPU_x0 + \guest_idx * 8)]
-.endm
-
-.macro load_guest_sp host_reg
-    ldr \host_reg, [_cpu, #CPU_sp]
-.endm
-
-.macro store_guest_sp host_reg
-    str \host_reg, [_cpu, #CPU_sp]
-.endm
-
-.macro load_guest_pc host_reg
-    ldr \host_reg, [_cpu, #CPU_pc]
-.endm
-
-.macro store_guest_pc host_reg
-    str \host_reg, [_cpu, #CPU_pc]
+// _value to where the word says, and on.
+.macro result
+    ubfx x12, _ops, #40, #8
+    step
+    str _value, [_cpu, x12, lsl #3]
+    jump x9
 .endm
 
 /*
@@ -339,8 +247,21 @@ back_write_done_\id :
 .endm
 
 /*
- * Context save/restore for calling C functions
- * Must save all caller-saved registers (x0-x18) + LR
+ * Around a call from a gadget that has nothing of its own in x0-x18 any more: what all
+ * of them have there is kept in two registers that the function keeps. x30 is free,
+ * since no gadget returns.
+ */
+.macro leave_gadgets
+    mov x19, _cpu
+    mov x20, _tlb
+.endm
+.macro enter_gadgets
+    mov _cpu, x19
+    mov _tlb, x20
+.endm
+
+/*
+ * And from the middle of one: all of x0-x18, and x30 for the way back into it.
  */
 .macro save_c
     stp x0, x1, [sp, -0xa0]!

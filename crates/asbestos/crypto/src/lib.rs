@@ -197,12 +197,13 @@ pub mod sm {
     use crate::tables::SM4_SBOX;
 
     pub fn sm3partw1(vd: [u32; 4], vn: [u32; 4], vm: [u32; 4]) -> [u32; 4] {
+        let p1 = |r: u32| r ^ r.rotate_left(15) ^ r.rotate_left(23);
         let t: [u32; 4] = std::array::from_fn(|i| vd[i] ^ vn[i]);
-        let r0 = t[0] ^ vm[1].rotate_left(15);
-        let r1 = t[1] ^ vm[2].rotate_left(15);
-        let r2 = t[2] ^ vm[3].rotate_left(15);
-        let r3 = t[3] ^ r0.rotate_left(15);
-        [r0, r1, r2, r3].map(|r| r ^ r.rotate_left(15) ^ r.rotate_left(23))
+        let first = p1(t[0] ^ vm[1].rotate_left(15));
+        // The last word is made of the first one finished: it is what comes after
+        // these three in the message. It was made of it before `p1` until 2026-12-26.
+        let last = p1(t[3] ^ first.rotate_left(15));
+        [first, p1(t[1] ^ vm[2].rotate_left(15)), p1(t[2] ^ vm[3].rotate_left(15)), last]
     }
 
     fn sbox_word(x: u32) -> u32 {
@@ -222,92 +223,6 @@ pub mod sm {
             r3 = x;
         }
         [r0, r1, r2, r3]
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Carry-less multiply
-// ---------------------------------------------------------------------------
-
-pub mod pmull {
-    //! Carry-less multiplication, on the host's own `PMULL`.
-    //!
-    //! Every host this builds for has it: the iOS 13 floor is an A9, which has
-    //! the crypto extension, and `aes` and `neon` are on in all three targets'
-    //! default features -- checked below rather than assumed. It was a
-    //! schoolbook loop until 2026-10-17: 54 ns for a 64-bit product against
-    //! 0.4, and `PMULL .8B` 13% slower through `slow_call` than in assembly.
-
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_feature = "aes")))]
-    compile_error!("PMULL needs the host's `aes` and `neon` features");
-
-    /// The instructions, where `#[target_feature]` makes them safe to call.
-    mod hw {
-        use core::arch::aarch64::{vcreate_p8, vgetq_lane_u64, vmull_p8, vmull_p64, vreinterpretq_u64_p16};
-
-        #[target_feature(enable = "neon,aes")]
-        pub(super) fn mul64(a: u64, b: u64) -> u128 {
-            vmull_p64(a, b)
-        }
-
-        /// Eight byte products, each the halfword at the same index.
-        #[target_feature(enable = "neon")]
-        pub(super) fn mul8(a: u64, b: u64) -> [u64; 2] {
-            let q = vreinterpretq_u64_p16(vmull_p8(vcreate_p8(a), vcreate_p8(b)));
-            [vgetq_lane_u64::<0>(q), vgetq_lane_u64::<1>(q)]
-        }
-    }
-
-    /// Multiply in GF(2)[x].
-    #[inline]
-    pub fn mul64(a: u64, b: u64) -> u128 {
-        // SAFETY: the features `hw` needs are on for every target, as the
-        // `compile_error!` above checks.
-        unsafe { hw::mul64(a, b) }
-    }
-
-    /// Eight byte-by-byte products into eight halfwords. `high` picks the
-    /// upper half of each source, which is what `PMULL2` is.
-    #[inline]
-    pub fn mul8x8(n: [u8; 16], m: [u8; 16], high: bool) -> [u8; 16] {
-        let half = |v: [u8; 16]| {
-            let (lo, hi) = v.split_at(8);
-            u64::from_le_bytes((if high { hi } else { lo }).try_into().expect("eight bytes"))
-        };
-        // SAFETY: as in `mul64`.
-        let [lo, hi] = unsafe { hw::mul8(half(n), half(m)) };
-        let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&lo.to_le_bytes());
-        out[8..].copy_from_slice(&hi.to_le_bytes());
-        out
-    }
-
-    #[cfg(test)]
-    mod tests {
-        /// The schoolbook definition, as the reference the instruction is
-        /// checked against.
-        fn reference(a: u64, b: u64) -> u128 {
-            (0..64).filter(|i| b >> i & 1 != 0).fold(0, |r, i| r ^ (a as u128) << i)
-        }
-
-        #[test]
-        fn the_instruction_is_the_definition() {
-            let mut x = 0x9e37_79b9_7f4a_7c15u64;
-            for _ in 0..10_000 {
-                x = x.rotate_left(7) ^ 0x0123_4567;
-                let y = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
-                assert_eq!(super::mul64(x, y), reference(x, y), "{x:#x} * {y:#x}");
-                let (n, m) = ((x as u128 | (y as u128) << 64).to_le_bytes(), (y as u128 | (x as u128) << 64).to_le_bytes());
-                for high in [false, true] {
-                    let got = super::mul8x8(n, m, high);
-                    let off = if high { 8 } else { 0 };
-                    for i in 0..8 {
-                        let want = reference(n[off + i] as u64, m[off + i] as u64) as u16;
-                        assert_eq!(u16::from_le_bytes([got[2 * i], got[2 * i + 1]]), want);
-                    }
-                }
-            }
-        }
     }
 }
 
