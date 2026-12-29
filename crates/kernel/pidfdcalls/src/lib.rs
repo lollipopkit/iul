@@ -299,12 +299,6 @@ pub fn pidfd_get(pidfd_no: c_int, sentinels: bool) -> Result<Target, Errno> {
     })
 }
 
-/// The task a pidfd names, sentinels included: `process_madvise` and
-/// `process_mrelease` use this and look the task up themselves.
-pub fn pidfd_target(pidfd_no: c_int) -> Result<TaskRef, Errno> {
-    pidfd_get(pidfd_no, true).map(|t| t.task)
-}
-
 /// Signal the task a pidfd refers to.
 ///
 /// Opening one worked; this, which is what one is for, answered `ENOSYS`.

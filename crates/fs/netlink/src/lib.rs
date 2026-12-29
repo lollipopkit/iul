@@ -40,36 +40,37 @@ use std::ffi::c_int;
 /// `NETLINK_ROUTE`. The only protocol this answers.
 pub const NETLINK_ROUTE: c_int = 0;
 
-pub const NLMSG_NOOP: u16 = 1;
-pub const NLMSG_ERROR: u16 = 2;
-pub const NLMSG_DONE: u16 = 3;
+pub(crate) const NLMSG_ERROR: u16 = 2;
+pub(crate) const NLMSG_DONE: u16 = 3;
 
 pub mod route;
 
 mod protocol;
-pub(crate) use protocol::ifaddrmsg;
-pub use protocol::{Message, Request, done, error, ifinfomsg, parse};
+pub(crate) use protocol::{Message, done, ifaddrmsg, ifinfomsg};
+pub use protocol::{Request, error, parse};
 
 mod host;
 pub use host::host_ifaces;
 mod ioctl;
+#[cfg(test)]
+use ioctl::{IFNAMSIZ, ifreq_name};
 pub use ioctl::{
-    IFCONF_LEN, IFNAMSIZ, IFREQ_LEN, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR,
-    SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCGIFTXQLEN, ifconf_entries,
-    ifreq_ioctl, ifreq_name,
+    IFCONF_LEN, IFREQ_LEN, SIOCGIFADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX,
+    SIOCGIFMTU, SIOCGIFNAME, SIOCGIFNETMASK, SIOCGIFTXQLEN, ifconf_entries, ifreq_ioctl,
 };
 
-pub const RTM_NEWLINK: u16 = 16;
+pub(crate) const RTM_NEWLINK: u16 = 16;
 pub const RTM_GETLINK: u16 = 18;
-pub const RTM_NEWADDR: u16 = 20;
+pub(crate) const RTM_NEWADDR: u16 = 20;
 pub const RTM_GETADDR: u16 = 22;
-pub const RTM_NEWROUTE: u16 = 24;
+pub(crate) const RTM_NEWROUTE: u16 = 24;
 pub const RTM_GETROUTE: u16 = 26;
-pub const RTM_NEWNEIGH: u16 = 28;
+pub(crate) const RTM_NEWNEIGH: u16 = 28;
 pub const RTM_GETNEIGH: u16 = 30;
 
-pub const NLM_F_REQUEST: u16 = 0x001;
-pub const NLM_F_MULTI: u16 = 0x002;
+#[cfg(test)]
+pub(crate) const NLM_F_REQUEST: u16 = 0x001;
+pub(crate) const NLM_F_MULTI: u16 = 0x002;
 pub const NLM_F_ACK: u16 = 0x004;
 pub const NLM_F_DUMP: u16 = 0x300;
 
@@ -77,32 +78,32 @@ pub const NLM_F_DUMP: u16 = 0x300;
 /// sequence number and a port id.
 pub const NLMSG_HDRLEN: usize = 16;
 /// `struct ifinfomsg`.
-pub const IFINFOMSG_LEN: usize = 16;
+pub(crate) const IFINFOMSG_LEN: usize = 16;
 /// `struct ifaddrmsg`.
-pub const IFADDRMSG_LEN: usize = 8;
+pub(crate) const IFADDRMSG_LEN: usize = 8;
 /// `struct rtattr`: two bytes of length, two of type.
-pub const RTA_HDRLEN: usize = 4;
+pub(crate) const RTA_HDRLEN: usize = 4;
 
-pub const IFLA_ADDRESS: u16 = 1;
-pub const IFLA_IFNAME: u16 = 3;
-pub const IFLA_MTU: u16 = 4;
+pub(crate) const IFLA_ADDRESS: u16 = 1;
+pub(crate) const IFLA_IFNAME: u16 = 3;
+pub(crate) const IFLA_MTU: u16 = 4;
 /// The transmit queue length. Sent because busybox `ip` falls back to
 /// `ioctl(SIOCGIFTXQLEN)` without it and prints a failure per interface;
 /// nothing here has a queue, and 1000 is what Linux defaults to.
-pub const IFLA_TXQLEN: u16 = 13;
+pub(crate) const IFLA_TXQLEN: u16 = 13;
 /// A second name an interface may have, in a request that looks one up. None
 /// has one here, and a name longer than sixteen bytes is asked for this way.
-pub const IFLA_ALT_IFNAME: u16 = 53;
+pub(crate) const IFLA_ALT_IFNAME: u16 = 53;
 /// `IF_OPER_*`, which `ip` prints as `state`: see [`operstate`].
-pub const IFLA_OPERSTATE: u16 = 16;
+pub(crate) const IFLA_OPERSTATE: u16 = 16;
 
-pub const IFA_ADDRESS: u16 = 1;
-pub const IFA_LOCAL: u16 = 2;
-pub const IFA_LABEL: u16 = 3;
+pub(crate) const IFA_ADDRESS: u16 = 1;
+pub(crate) const IFA_LOCAL: u16 = 2;
+pub(crate) const IFA_LABEL: u16 = 3;
 
 /// `ARPHRD_ETHER` and `ARPHRD_LOOPBACK`, which is what `ifi_type` carries.
-pub const ARPHRD_ETHER: u16 = 1;
-pub const ARPHRD_LOOPBACK: u16 = 772;
+pub(crate) const ARPHRD_ETHER: u16 = 1;
+pub(crate) const ARPHRD_LOOPBACK: u16 = 772;
 
 /// Everything is aligned to four bytes, including the payload of an attribute.
 pub const fn align4(n: usize) -> usize {
@@ -147,7 +148,7 @@ const IFF_LOWER_UP: u32 = 0x10000;
 /// over unmapped tells a guest an interface is something else — the same shape
 /// as `guest_to_host_signal`'s pass-through default, which this repository
 /// records delivering `SIGUSR1` as `SIGBUS`.
-pub fn linux_flags(host: u32) -> u32 {
+pub(crate) fn linux_flags(host: u32) -> u32 {
     let mut out = 0;
     for (h, l) in [
         (0x1u32, IFF_UP),
@@ -170,7 +171,7 @@ pub fn linux_flags(host: u32) -> u32 {
 }
 
 /// `rtnetlink.h`'s address scopes.
-pub const RT_SCOPE_UNIVERSE: u8 = 0;
+pub(crate) const RT_SCOPE_UNIVERSE: u8 = 0;
 pub const RT_SCOPE_LINK: u8 = 253;
 pub const RT_SCOPE_HOST: u8 = 254;
 
@@ -211,7 +212,7 @@ pub fn scope_of(family: u8, addr: &[u8]) -> u8 {
 /// mistake as handing over the flag word, one field along, and it went in
 /// even after the comment on [`linux_flags`] was written. A number that means
 /// something on both sides and means something *different* is the shape.
-pub fn linux_family(host: u8) -> u8 {
+pub(crate) fn linux_family(host: u8) -> u8 {
     match host as i32 {
         libc::AF_INET => 2,
         libc::AF_INET6 => 10,
@@ -220,7 +221,7 @@ pub fn linux_family(host: u8) -> u8 {
 }
 
 /// A netmask as the prefix length netlink carries.
-pub fn prefix_len(mask: &[u8]) -> u8 {
+pub(crate) fn prefix_len(mask: &[u8]) -> u8 {
     mask.iter().map(|b| b.count_ones() as u8).sum()
 }
 
@@ -326,23 +327,23 @@ pub fn addrs(ifaces: &[Iface], seq: u32, pid: u32) -> Vec<u8> {
 }
 
 /// `struct rtmsg`, the body of an `RTM_NEWROUTE`. Twelve bytes.
-pub const RTMSG_LEN: usize = 12;
+pub(crate) const RTMSG_LEN: usize = 12;
 
 /// `rtm_table` / `rtm_protocol` / `rtm_scope` / `rtm_type`, of the values a
 /// dump of a real table uses.
-pub const RT_TABLE_MAIN: u8 = 254;
-pub const RTPROT_KERNEL: u8 = 2;
-pub const RTPROT_BOOT: u8 = 3;
-pub const RTN_UNICAST: u8 = 1;
+pub(crate) const RT_TABLE_MAIN: u8 = 254;
+pub(crate) const RTPROT_KERNEL: u8 = 2;
+pub(crate) const RTPROT_BOOT: u8 = 3;
+pub(crate) const RTN_UNICAST: u8 = 1;
 
 /// `rtmsg`'s attributes, of the four a reader wants.
-pub const RTA_DST: u16 = 1;
-pub const RTA_OIF: u16 = 4;
-pub const RTA_GATEWAY: u16 = 5;
-pub const RTA_PRIORITY: u16 = 6;
+pub(crate) const RTA_DST: u16 = 1;
+pub(crate) const RTA_OIF: u16 = 4;
+pub(crate) const RTA_GATEWAY: u16 = 5;
+pub(crate) const RTA_PRIORITY: u16 = 6;
 
 /// One `struct rtmsg`.
-pub fn rtmsg(family: u8, dst_len: u8, scope: u8, protocol: u8) -> [u8; RTMSG_LEN] {
+pub(crate) fn rtmsg(family: u8, dst_len: u8, scope: u8, protocol: u8) -> [u8; RTMSG_LEN] {
     let mut b = [0u8; RTMSG_LEN];
     b[0] = family;
     b[1] = dst_len;
@@ -409,7 +410,7 @@ pub fn routes(routes: &[route::Route], family: u8, seq: u32, pid: u32) -> Vec<u8
 /// write the kernel's. So the rules are the ones a wire format needs: a length
 /// below the header is not a zero-length attribute but a walk that never ends,
 /// and one past the buffer ends the walk rather than reading on.
-pub fn attrs(body: &[u8], after: usize) -> Vec<(u16, &[u8])> {
+pub(crate) fn attrs(body: &[u8], after: usize) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     let mut rest = match body.get(after..) {
         Some(r) => r,
@@ -476,20 +477,20 @@ pub fn route_get(
 }
 
 /// `RTA_PREFSRC`: the source address a route would use.
-pub const RTA_PREFSRC: u16 = 7;
+pub(crate) const RTA_PREFSRC: u16 = 7;
 
 /// `struct ndmsg`, the body of an `RTM_NEWNEIGH`. Twelve bytes.
-pub const NDMSG_LEN: usize = 12;
+pub(crate) const NDMSG_LEN: usize = 12;
 
 /// `ndm_state`, of the two a host's cache distinguishes.
-pub const NUD_INCOMPLETE: u16 = 0x01;
-pub const NUD_REACHABLE: u16 = 0x02;
+pub(crate) const NUD_INCOMPLETE: u16 = 0x01;
+pub(crate) const NUD_REACHABLE: u16 = 0x02;
 
-pub const NDA_DST: u16 = 1;
-pub const NDA_LLADDR: u16 = 2;
+pub(crate) const NDA_DST: u16 = 1;
+pub(crate) const NDA_LLADDR: u16 = 2;
 
 /// One `struct ndmsg`.
-pub fn ndmsg(family: u8, if_index: u32, state: u16) -> [u8; NDMSG_LEN] {
+pub(crate) fn ndmsg(family: u8, if_index: u32, state: u16) -> [u8; NDMSG_LEN] {
     let mut b = [0u8; NDMSG_LEN];
     b[0] = family;
     b[4..8].copy_from_slice(&(if_index as i32).to_le_bytes());

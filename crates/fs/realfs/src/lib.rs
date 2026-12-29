@@ -30,11 +30,11 @@ use std::os::fd::BorrowedFd;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 
 mod dev;
-pub mod dir;
+mod dir;
 mod errno;
 pub mod flags;
 mod io;
-pub mod ioctl;
+mod ioctl;
 pub mod map;
 mod metadata;
 mod ops;
@@ -242,7 +242,7 @@ pub fn realfs_close(fd: &mut ffi::fd) -> c_int {
 /// rather than being a `None` a reader has to chase to a call site. A mount
 /// with nothing of its own to release has nothing to do at `umount`, and there
 /// is no per-inode state for an orphan notification to free.
-pub struct Realfs;
+struct Realfs;
 
 impl ffi::FsOps for Realfs {
     fn name(&self) -> Option<&'static std::ffi::CStr> {

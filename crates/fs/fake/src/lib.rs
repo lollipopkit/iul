@@ -531,7 +531,7 @@ pub fn db_create(dir: &CStr) -> Result<(), c_int> {
 ///
 /// `rmdir`, `mkdir`, `stat` and the rest that are this crate's own go through
 /// the database.
-pub struct Fakefs;
+struct Fakefs;
 
 impl ffi::FsOps for Fakefs {
     fn name(&self) -> Option<&'static CStr> {
