@@ -147,6 +147,98 @@ pub(crate) fn put(
     was
 }
 
+/// Map `[start, start + pages)` to consecutive pages of `data` starting at
+/// `offset`, descending the radix tree once per 64-page leaf. Every slot in
+/// the range must already be empty.
+pub(crate) fn put_range(
+    l0: &mut L0,
+    pgdir_used: &mut c_int,
+    start: u64,
+    pages: u64,
+    data: &Arc<crate::Data>,
+    offset: usize,
+    flags: u32,
+) {
+    if pages == 0 {
+        return;
+    }
+    let end = start + pages;
+    debug_assert!(end <= ffi::MEM_PAGES, "a mapping above the address space: end {end:#x}");
+    let mut page = start;
+    while page < end {
+        let l1 = l0.children[index(page, 0)].get_or_insert_with(|| {
+            *pgdir_used += 1;
+            Interior::new()
+        });
+        let l2 = l1.children[index(page, 1)].get_or_insert_with(Interior::new);
+        let l3 = l2.children[index(page, 2)]
+            .get_or_insert_with(|| Box::new(L3 { leaves: [const { None }; _], mapped: [0; _] }));
+        let at3 = index(page, 3);
+        let leaf = l3.leaves[at3]
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| PtEntry::default())));
+        let from = index(page, LEAF);
+        let len = (LEAF_PAGES - from).min((end - page) as usize);
+        for i in 0..len {
+            let at = ((page + i as u64 - start) << ffi::PAGE_BITS) as usize + offset;
+            let was = leaf[from + i].put(Arc::clone(data), at, flags);
+            debug_assert!(was.is_none(), "cleared above");
+        }
+        l3.mapped[at3] += len as u8;
+        page += len as u64;
+    }
+}
+
+/// Clear every mapped entry in `[start, start + pages)`, walking leaf by leaf
+/// and skipping absent or empty subtrees. Calls `on_entry(page, flags)` before
+/// dropping each removed mapping (for code-cache invalidation and accounting).
+pub(crate) fn clear_range(
+    l0: &mut L0,
+    start: u64,
+    pages: u64,
+    mut on_entry: impl FnMut(u64, u32),
+) -> bool {
+    let end = start.saturating_add(pages).min(ffi::MEM_PAGES);
+    let mut page = start;
+    let mut any = false;
+    while page < end {
+        let Some(l1) = l0.children[index(page, 0)].as_deref_mut() else {
+            page = ((page >> below(0)) + 1) << below(0);
+            continue;
+        };
+        let Some(l2) = l1.children[index(page, 1)].as_deref_mut() else {
+            page = ((page >> below(1)) + 1) << below(1);
+            continue;
+        };
+        let Some(l3) = l2.children[index(page, 2)].as_deref_mut() else {
+            page = ((page >> below(2)) + 1) << below(2);
+            continue;
+        };
+        let at3 = index(page, 3);
+        if l3.mapped[at3] == 0 {
+            page = ((page >> below(3)) + 1) << below(3);
+            continue;
+        }
+        let Some(leaf) = l3.leaves[at3].as_deref_mut() else {
+            page = ((page >> below(3)) + 1) << below(3);
+            continue;
+        };
+        let from = index(page, LEAF);
+        let len = (LEAF_PAGES - from).min((end - page) as usize);
+        for (i, slot) in leaf[from..from + len].iter_mut().enumerate() {
+            if slot.data().is_some() {
+                let flags = slot.flags();
+                on_entry(page + i as u64, flags);
+                let was = slot.take_data();
+                l3.mapped[at3] -= 1;
+                drop(was);
+                any = true;
+            }
+        }
+        page += len as u64;
+    }
+    any
+}
+
 /// Forget the mapping at `page`, leaving the leaf allocated.
 ///
 /// **Answers the reference the entry held**, rather than dropping it here: the

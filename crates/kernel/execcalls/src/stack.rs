@@ -28,6 +28,7 @@ pub(super) fn place_image(
 
     // A reference of the space's own, released with it.
     held.image_mut().exefile = Some(file.share());
+    held.image_mut().exefile_deny = file.share_deny();
 
     let mut load_addr = 0u64;
     let mut load_addr_set = false;

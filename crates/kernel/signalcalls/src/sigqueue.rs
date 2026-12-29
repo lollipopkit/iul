@@ -92,41 +92,97 @@ fn read_siginfo(info_addr: u64) -> Result<RawSigInfo, Errno> {
     Ok(info)
 }
 
-/// `pidfd_send_signal(..., PIDFD_SIGNAL_PROCESS_GROUP)` with a caller's
-/// `siginfo`: every process in group `pgid` gets it.
-///
-/// The si_code rule is `do_sigqueueinfo`'s, with the target never being the
-/// caller's own thread -- Linux's `pidfd_send_signal` refuses a non-negative
-/// code (or `SI_TKILL`) for any scope wider than a thread group.
-/// The same without a siginfo: `kill(-pgid, sig)`, except that `pgid` is
-/// always a process group -- `kill(-1)` is every process, and a group whose
-/// id is 1 must not become that.
-pub fn kill_pgrp(pgid: c_int, sig: c_uint) -> Result<(), Errno> {
-    if sig > MAX_SIG {
-        return Err(Errno::EINVAL);
-    }
-    let guard = kernel_pids::PidsGuard::take();
-    super::kill::kill_group(&guard, pgid, sig, None)
-}
-
-pub fn pgrp_sigqueueinfo(pgid: c_int, sig: c_uint, info_addr: u64) -> Result<(), Errno> {
-    let mut raw = read_siginfo(info_addr)?;
-    if sig > MAX_SIG {
-        return Err(Errno::EINVAL);
-    }
-    let code = i32::from_le_bytes(raw.0[8..12].try_into().unwrap());
-    if code >= 0 || code == SI_TKILL {
-        return Err(Errno::EPERM);
-    }
-    raw.0[..4].copy_from_slice(&(sig as i32).to_le_bytes());
-    let guard = kernel_pids::PidsGuard::take();
-    super::kill::kill_group(&guard, pgid, sig, Some(SigInfo::from_le_bytes(&raw.0)))
-}
-
 pub fn sys_rt_sigqueueinfo(tgid: c_int, sig: c_uint, info_addr: u64) -> Result<(), Errno> {
     strace!("rt_sigqueueinfo({tgid}, {sig}, {info_addr:#x})");
     let info = read_siginfo(info_addr)?;
     do_sigqueueinfo(tgid, tgid, sig, info, false)
+}
+
+/// Target scope for [`send_to_task_ref`] (`pidfd_send_signal`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RefScope {
+    Thread,
+    ThreadGroup,
+    ProcessGroup,
+}
+
+/// Deliver a signal directly to a [`kernel_pids::TaskRef`] under a single
+/// `PidsGuard` hold so PID reuse cannot redirect `pidfd_send_signal` to a
+/// different process.
+pub fn send_to_task_ref(
+    target: kernel_pids::TaskRef,
+    sig: c_uint,
+    scope: RefScope,
+    info_addr: u64,
+) -> Result<(), Errno> {
+    if sig > MAX_SIG {
+        return Err(Errno::EINVAL);
+    }
+    // Read and validate caller-supplied siginfo before taking `pids_lock`.
+    let raw_info = if info_addr != 0 {
+        let mut raw = read_siginfo(info_addr)?;
+        let signo = i32::from_le_bytes(raw.0[..4].try_into().unwrap());
+        if signo as u32 != sig {
+            return Err(Errno::EINVAL);
+        }
+        let code = i32::from_le_bytes(raw.0[8..12].try_into().unwrap());
+        raw.0[..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        Some((raw, code))
+    } else {
+        None
+    };
+
+    let guard = kernel_pids::PidsGuard::take();
+    let Some(task) = guard.find_by_ref(target) else {
+        return Err(Errno::ESRCH);
+    };
+    // A process pidfd remains signalable as a thread group even after the group
+    // leader has called `pthread_exit` (turning zombie) as long as another
+    // thread in the group is still alive.
+    let live_target = match scope {
+        RefScope::Thread => (!task.is_zombie()).then_some(task),
+        RefScope::ThreadGroup => task
+            .group()
+            .and_then(|g| g.threads().find(|t| !t.is_zombie())),
+        RefScope::ProcessGroup => {
+            if !task.is_zombie()
+                || task.group().is_some_and(|g| g.threads().any(|t| !t.is_zombie()))
+            {
+                Some(task)
+            } else {
+                None
+            }
+        }
+    };
+    let Some(live_target) = live_target else {
+        return Err(Errno::ESRCH);
+    };
+    let given = match raw_info {
+        Some((raw, code)) => {
+            let allow_kernel_code = scope != RefScope::ProcessGroup
+                && taskview::current_pid() == task.pid();
+            if (code >= 0 || code == SI_TKILL) && !allow_kernel_code {
+                return Err(Errno::EPERM);
+            }
+            Some(SigInfo::from_le_bytes(&raw.0))
+        }
+        None => None,
+    };
+    match scope {
+        RefScope::Thread => super::kill::done(signaldeliver::signal_kill_task_for_rs(
+            live_target, sig, true, given,
+        )),
+        RefScope::ThreadGroup => super::kill::done(signaldeliver::signal_kill_task_for_rs(
+            live_target, sig, false, given,
+        )),
+        RefScope::ProcessGroup => {
+            let pgid = live_target
+                .group()
+                .map(kernel_pids::Group::pgid)
+                .ok_or(Errno::ESRCH)?;
+            super::kill::kill_group(&guard, pgid, sig, given)
+        }
+    }
 }
 
 pub fn sys_rt_tgsigqueueinfo(

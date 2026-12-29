@@ -7,28 +7,33 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 /// `LDR` from a pc-relative address, which is how a large constant is loaded.
-/// The address is known when the block is compiled.
+/// The address is known when the block is compiled, so a single gadget loads
+/// directly from the address embedded in the code stream.
 pub(super) fn literal(g: &mut Gen, insn: u32) -> c_int {
     let opc = (insn >> 30) & 0x3;
     let v = (insn >> 26) & 1;
     let rt = insn & 0x1f;
 
-    let (access, _) = match (v, opc) {
-        (0, 0) => access(2, 0, 1),
-        (0, 1) => access(3, 0, 1),
-        (0, 2) => access(2, 0, 2),
+    let gadget: Gadget = match (v, opc) {
+        (0, 0) => gadget_literal_32,
+        (0, 1) => gadget_literal_64,
+        (0, 2) => gadget_literal_sw,
         // `PRFM (literal)`. A hint with no effect here, like the other two prefetch
         // forms -- and unlike them it was refused, so a program that prefetched
         // through a literal pool took `SIGILL`.
         (0, _) => return DECODED,
-        (_, 0) => access(2, 1, 1),
-        (_, 1) => access(3, 1, 1),
-        (_, 2) => access(0, 1, 3),
+        (_, 0) => gadget_literal_s,
+        (_, 1) => gadget_literal_d,
+        (_, 2) => gadget_literal_q,
         _ => return g.undefined(),
     };
-    let target = g.orig_ip().wrapping_add(decode::branch_imm19(insn) as u64);
-    g.constant_at(slot::TEMP, target);
-    g.access_at(access, Mode::Offset, slot::TEMP, 0, moved(v, true, rt));
+    let target = g.orig_ip().wrapping_add(decode::branch_imm19(insn) as u64) & 0x00ff_ffff_ffff_ffff;
+    let dest = if v != 0 { slot::vector(rt) / 2 } else { slot::dest(rt) };
+    g.start(gadget, slot::ops(0, 0, dest, 0));
+    g.emit(target);
+    if v == 0 {
+        g.left_in_value(Some(dest));
+    }
     DECODED
 }
 

@@ -328,50 +328,12 @@ pub fn sys_pidfd_send_signal(
     if target.exited {
         return Err(Errno::ESRCH);
     }
-    let pid = target.task.pid;
-    let tgid = {
-        let pids = PidsGuard::take();
-        match pids.find_by_ref(target.task) {
-            Some(t) if !t.is_zombie() => t.tgid(),
-            _ => return Err(Errno::ESRCH),
-        }
+    let ref_scope = match scope {
+        PIDFD_SIGNAL_THREAD => kernel_signalcalls::RefScope::Thread,
+        PIDFD_SIGNAL_THREAD_GROUP => kernel_signalcalls::RefScope::ThreadGroup,
+        _ => kernel_signalcalls::RefScope::ProcessGroup,
     };
-    // A `siginfo_t` the caller filled in, which is what `pidfd_send_signal` is
-    // for beyond avoiding the pid-reuse race: a value carried to the receiver.
-    // Its `si_signo` must be the signal asked for, which `rt_sigqueueinfo`
-    // does not require and this does (`EINVAL` on 7.2). The si_code rule --
-    // a code a kernel would have produced is the caller's own business only --
-    // is the one `rt_sigqueueinfo` applies, so a guest cannot tell another
-    // process a signal came from a fault.
-    if info_addr != 0 {
-        let mut signo = [0u8; 4];
-        if usercopy::GuestMem.read(info_addr, &mut signo) != 0 {
-            return Err(Errno::EFAULT);
-        }
-        if i32::from_le_bytes(signo) as u32 != sig {
-            return Err(Errno::EINVAL);
-        }
-    }
-    match (scope, info_addr != 0) {
-        (PIDFD_SIGNAL_THREAD, false) => kernel_signalcalls::sys_tgkill(tgid, pid, sig),
-        (PIDFD_SIGNAL_THREAD, true) => kernel_signalcalls::sys_rt_tgsigqueueinfo(tgid, pid, sig, info_addr),
-        (PIDFD_SIGNAL_THREAD_GROUP, false) => kernel_signalcalls::sys_kill(tgid, sig),
-        (PIDFD_SIGNAL_THREAD_GROUP, true) => kernel_signalcalls::sys_rt_sigqueueinfo(tgid, sig, info_addr),
-        (_, info) => {
-            let pgid = {
-                let pids = PidsGuard::take();
-                pids.find_by_ref(target.task)
-                    .and_then(|t| t.group())
-                    .map(kernel_pids::Group::pgid)
-                    .ok_or(Errno::ESRCH)?
-            };
-            if info {
-                kernel_signalcalls::pgrp_sigqueueinfo(pgid, sig, info_addr)
-            } else {
-                kernel_signalcalls::kill_pgrp(pgid, sig)
-            }
-        }
-    }
+    kernel_signalcalls::send_to_task_ref(target.task, sig, ref_scope, info_addr)
 }
 
 /// `pidfd_getfd(2)`: a duplicate, in the caller's table, of descriptor

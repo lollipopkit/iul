@@ -276,6 +276,14 @@ impl<'a> WriteGuard<'a> {
         self.0.as_ptr()
     }
 
+    /// `MADV_DONTNEED` over the whole range under the already-held write lock,
+    /// avoiding a read-to-write TOCTOU window against concurrent `mseal`/`mlock`.
+    pub fn discard_all(&mut self, start: u64, pages: u64) -> Result<(), Errno> {
+        // SAFETY: this guard holds the write lock.
+        let mut space = unsafe { crate::space::SpaceMut::from_raw(self.mem()) };
+        space.discard(start, pages)
+    }
+
     /// Run `f` with the write lock released, then acquire it again.
     ///
     /// Guest-memory helpers must not be called while the address-space lock is

@@ -117,24 +117,26 @@ pub(crate) unsafe fn start_poller() {
         let start = std::time::Instant::now();
         let mut last = 0xdead_beefu32;
         loop {
-            // Pid 1's address space. Null before it exists and after it goes,
-            // and this thread outlives neither event by design: it is a
-            // diagnostic and the process is about to end either way.
-            let mut v = 0xdead_0003u32;
-            // Held across the lookup *and* the read, which is `PidsGuard`'s
-            // contract: without it init can exit and be freed between the two.
-            // An ordinary thread, so `take` rather than the handler's
-            // `try_take` above.
-            let pids = kernel_pids::PidsGuard::take();
-            if let Some(init) = pids.find_live(1) {
-                let mem = taskview::mem_of(init.task());
-                if !mem.is_null() {
-                    // SAFETY: init's address space, kept by `pids`; the helper
-                    // reads a guest word through the page table without
-                    // faulting.
-                    v = unsafe { mem_watch_peek32_mem(mem, addr) };
+            // Retain `Arc<mm>` inside the narrow `pids_lock -> general_lock`
+            // critical section, then release both locks before peeking guest
+            // memory or sleeping so `pids_lock` is never held across I/O/sleep
+            // and `execve`/exit cannot free `mm` underneath the read.
+            let mm = {
+                let pids = kernel_pids::PidsGuard::take();
+                pids.find_live(1).and_then(|init| {
+                    let _general = taskcalls::GeneralGuard::of(init.task());
+                    // SAFETY: `_general` holds `init`'s `general_lock`, keeping
+                    // `init.task().mm` alive across the retain.
+                    unsafe { init.task().mm.clone_arc() }
+                })
+            };
+            let v = match mm {
+                Some(mm) => {
+                    // SAFETY: `mm` is kept alive by our `Arc` for this call.
+                    unsafe { mem_watch_peek32_mem((&raw const mm.mem).cast_mut(), addr) }
                 }
-            }
+                None => 0xdead_0003u32,
+            };
             if v != last {
                 eprintln!(
                     "[poll] t={:.4}s [{addr:#x}] = {v:#x} (was {last:#x})",

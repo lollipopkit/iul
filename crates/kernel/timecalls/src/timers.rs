@@ -251,7 +251,15 @@ pub(crate) fn leader_ref() -> Option<TaskRef> {
 /// it **held** when the thread did not exist, so the next thing to want it —
 /// fork, exit, wait, kill — waited for ever.
 pub(crate) fn thread_ref(pid: c_int) -> Option<TaskRef> {
-    PidsGuard::take().refer(pid)
+    let pids = PidsGuard::take();
+    let me_tgid = pids.me()?.tgid();
+    let target = pids.find_live(pid)?;
+    // Linux `good_sigevent`: `SIGEV_THREAD_ID` must target a thread in the
+    // caller's own thread group; otherwise `timer_create` fails with `EINVAL`.
+    if target.tgid() != me_tgid {
+        return None;
+    }
+    pids.refer(pid)
 }
 
 /// Delivery: the one thing the table cannot do, because it needs a task.

@@ -19,7 +19,7 @@
 //! an `open` with `O_CREAT` asks about its own target -- and a miss costs the same round
 //! trip as a hit.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::{IulStat, db::InodeT, subtree_range};
 
@@ -63,9 +63,10 @@ impl Default for Unnamed {
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    /// Which inode a path names, or that it names none. In the order of the paths, so
-    /// that what is below a directory is a range.
-    names: BTreeMap<Vec<u8>, Option<InodeT>>,
+    /// Which inode a path names, or that it names none. O(1) hash lookup by
+    /// borrowed `&[u8]` without allocating; rare subtree invalidations scan the
+    /// bounded cache (<= `CACHE_MAX`).
+    names: HashMap<Box<[u8]>, Option<InodeT>>,
     rows: HashMap<InodeT, IulStat>,
     /// The inodes that may have a row and no name: see `Db::inode_orphaned`.
     unnamed: Unnamed,
@@ -114,7 +115,7 @@ impl Cache {
         if self.names.len() >= CACHE_MAX {
             self.names.clear();
         }
-        self.names.insert(path, inode);
+        self.names.insert(path.into_boxed_slice(), inode);
     }
 
     pub fn apply(&mut self, change: Change) {
@@ -122,10 +123,11 @@ impl Cache {
             Change::Name(path, inode) => self.name(path, inode),
             Change::Subtree(path) => {
                 let (low, high) = subtree_range(&path);
-                let below: Vec<Vec<u8>> = self.names.range(low..high).map(|(name, _)| name.clone()).collect();
-                for name in below.iter().chain([&path]) {
-                    self.names.remove(name);
-                }
+                let (p, lo, hi) = (path.as_slice(), low.as_slice(), high.as_slice());
+                self.names.retain(|k, _| {
+                    let b: &[u8] = k;
+                    b != p && !(b >= lo && b < hi)
+                });
             }
             Change::Row(inode, Some(stat)) => self.learn_row(inode, stat),
             Change::Row(inode, None) => {

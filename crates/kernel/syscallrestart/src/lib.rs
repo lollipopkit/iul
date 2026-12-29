@@ -137,8 +137,22 @@ pub struct Rewind {
 /// [`Restart::Never`] here and `crates/fs/sock` answers the real question
 /// with [`SyscallRestart::reclassify`], where it has the socket in hand.
 pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
+    classify_parts(
+        num.min(u16::MAX as u64) as u16,
+        (args[1] as u32 & !(128 | 256)).min(u16::MAX as u32) as u16,
+        args[1] & 1 != 0,
+        args[3] == 0,
+    )
+}
+
+/// Core of [`classify`], taking only the compact bits of `(x8, x1, x3)` that
+/// any restart rule inspects so [`SyscallRestart::entered`] fits in one 64-byte
+/// cache line and defers classification until a syscall actually returns `EINTR`.
+#[cold]
+#[inline(never)]
+fn classify_parts(num: u16, futex_op: u16, arg1_bit0: bool, arg3_null: bool) -> Restart {
     use nr::*;
-    match num {
+    match u64::from(num) {
         // Slow-device I/O. Re-running reads or writes the same buffer again,
         // which is correct precisely because the interrupted call transferred
         // nothing -- a partial transfer returns the count, not `EINTR`.
@@ -166,11 +180,11 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         // The PI lock and the requeue-PI wait are `ERESTARTNOINTR` on Linux and
         // carry absolute deadlines; the operation is the second argument, with
         // its two flag bits stripped.
-        NR_FUTEX if matches!(args[1] as u32 & !(128 | 256), 6 | 11 | 13) => Restart::Always,
+        NR_FUTEX if matches!(futex_op, 6 | 11 | 13) => Restart::Always,
         NR_FUTEX => {
-            if args[3] == 0 {
+            if arg3_null {
                 Restart::IfHandlerAsks
-            } else if args[1] as u32 & !(128 | 256) == 9 {
+            } else if futex_op == 9 {
                 // `FUTEX_WAIT_BITSET`'s deadline is absolute: from the top
                 // waits until the same instant. Linux answers
                 // `ERESTART_RESTARTBLOCK` for any timed wait, which is never
@@ -196,7 +210,7 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
         // An absolute sleep runs again to the same instant: Linux's
         // `ERESTARTNOHAND` for `TIMER_ABSTIME`. A relative one leaves a
         // [`Block`].
-        NR_CLOCK_NANOSLEEP if args[1] & 1 != 0 => Restart::OnlyWithoutHandler,
+        NR_CLOCK_NANOSLEEP if arg1_bit0 => Restart::OnlyWithoutHandler,
         NR_RT_SIGSUSPEND => Restart::OnlyWithoutHandler,
         // `ERESTARTNOHAND` in `ipc/msg.c`. `semop` next to it is a plain
         // `EINTR`.
@@ -211,7 +225,6 @@ pub fn classify(num: u64, args: &[u64; 6]) -> Restart {
 
 /// What an interrupted syscall needs to be run again.
 #[derive(Clone, Copy, Debug, Default)]
-#[repr(C)]
 pub struct SyscallRestart {
     /// `cpu.pc` at syscall entry, which the `svc` gadget has already advanced
     /// to the instruction *after* the `svc`.
@@ -219,35 +232,54 @@ pub struct SyscallRestart {
     /// The first argument. The return value overwrites `x0`, so restarting
     /// means putting it back.
     arg0: u64,
-    /// What may be done about this syscall's `EINTR`, decided at entry from its
-    /// number and arguments.
-    class: Restart,
+    /// Compact deferred classification inputs (`x8`, `futex_op`, `x1 & 1`,
+    /// `x3 == 0`), keeping the whole struct in 64 bytes.
+    num: u16,
+    futex_op: u16,
+    /// Resolved restart class, or `None` while deferred.
+    class: Option<Restart>,
     /// Whether the syscall that `pc` describes did in fact answer `EINTR`.
     armed: bool,
+    arg1_bit0: bool,
+    arg3_null: bool,
     /// What `restart_syscall` runs, left by a syscall whose deadline is
     /// relative.
     block: Option<Block>,
 }
 
 impl SyscallRestart {
-    /// A syscall is starting. Records what a restart would need, classifies it,
-    /// and **disarms**: whatever was interrupted before, this is not it.
+    /// A syscall is starting. Records what a restart would need, defers
+    /// classification until `EINTR`, and **disarms**: whatever was interrupted
+    /// before, this is not it.
+    #[inline(always)]
     pub fn entered(&mut self, pc: u64, num: u64, args: &[u64; 6]) {
         self.pc = pc;
         self.arg0 = args[0];
-        self.class = classify(num, args);
+        self.num = num.min(u16::MAX as u64) as u16;
+        self.futex_op = (args[1] as u32 & !(128 | 256)).min(u16::MAX as u32) as u16;
+        self.arg1_bit0 = args[1] & 1 != 0;
+        self.arg3_null = args[3] == 0;
+        self.class = None;
         self.armed = false;
-        // `restart_syscall` itself is what takes the block.
-        if num != nr::NR_RESTART_SYSCALL {
+        // `restart_syscall` itself is what takes the block. Skip writing the
+        // 40-byte `Option<Block>` on every syscall when none is armed.
+        if self.block.is_some() && num != nr::NR_RESTART_SYSCALL {
             self.block = None;
         }
+    }
+
+    /// Resolve the restart class (explicit override or deferred `classify`).
+    fn resolved_class(&self) -> Restart {
+        self.class.unwrap_or_else(|| {
+            classify_parts(self.num, self.futex_op, self.arg1_bit0, self.arg3_null)
+        })
     }
 
     /// The syscall answering `EINTR` is to be continued by `block` if no
     /// handler runs: [`Restart::Block`].
     pub fn set_block(&mut self, block: Block) {
         self.block = Some(block);
-        self.class = Restart::Block;
+        self.class = Some(Restart::Block);
     }
 
     /// `restart_syscall`: the block the interrupted syscall left, once.
@@ -257,6 +289,14 @@ impl SyscallRestart {
 
     /// The syscall answered `EINTR`.
     pub fn interrupted(&mut self) {
+        if self.class.is_none() {
+            self.class = Some(classify_parts(
+                self.num,
+                self.futex_op,
+                self.arg1_bit0,
+                self.arg3_null,
+            ));
+        }
         self.armed = true;
     }
 
@@ -271,7 +311,7 @@ impl SyscallRestart {
     /// Until 2026-09-04 nothing did, and a `recv` interrupted under an
     /// `SA_RESTART` handler answered `EINTR` where Linux went on waiting.
     pub fn reclassify(&mut self, class: Restart) {
-        self.class = class;
+        self.class = Some(class);
     }
 
     /// The pc to jump to and the first argument to restore, if a rewind is due
@@ -291,7 +331,8 @@ impl SyscallRestart {
         if !self.armed || at_pc != self.pc {
             return None;
         }
-        let due = match self.class {
+        let class = self.resolved_class();
+        let due = match class {
             Restart::Never => false,
             Restart::IfHandlerAsks | Restart::Always => true,
             Restart::OnlyWithoutHandler | Restart::Block => !handler_ran,
@@ -303,7 +344,7 @@ impl SyscallRestart {
         Some(Rewind {
             pc: self.pc - SVC_LEN,
             arg0: self.arg0,
-            restart_syscall: self.class == Restart::Block,
+            restart_syscall: class == Restart::Block,
         })
     }
 
@@ -317,12 +358,12 @@ impl SyscallRestart {
     /// which is [`Restart::Always`]. The signal path asks before it asks for
     /// the rewind, because it only asks at all for an `SA_RESTART` handler.
     pub fn restarts_regardless(&self) -> bool {
-        self.class == Restart::Always
+        self.resolved_class() == Restart::Always
     }
 
     /// For diagnostics only.
     pub fn class(&self) -> Restart {
-        self.class
+        self.resolved_class()
     }
 }
 

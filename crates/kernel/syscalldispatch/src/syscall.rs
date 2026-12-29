@@ -60,9 +60,9 @@ pub(super) unsafe fn do_syscall(task: *mut ffi::task, cpu: *mut ffi::cpu_state) 
     // rewind can check the pc is still exactly here -- that the signal really
     // is for *this* interrupted syscall -- before stepping back over it. This
     // also disarms: whatever was interrupted before, it is not this.
+    let mut args = unsafe { std::array::from_fn::<u64, 6, _>(|i| (*regs)[i]) };
     unsafe {
-        let args = std::array::from_fn(|i| (*regs)[i]);
-        (*(*task).restart.get()).entered((*cpu).pc, num as u64, &args);
+        (*task).restart.borrow_mut().entered((*cpu).pc, num as u64, &args);
         // What `/proc/<pid>/syscall` reports while this runs; cleared in
         // `after_syscall`, once the task is known to be still there.
         (*task).syscall.enter(num as u64, &args, (*cpu).sp, (*cpu).pc);
@@ -72,21 +72,23 @@ pub(super) unsafe fn do_syscall(task: *mut ffi::task, cpu: *mut ffi::cpu_state) 
     // Linux's order. One acquire load and a not-taken branch for a task with
     // no filter -- the ptrace gate's shape above.
     let mode = unsafe { (*task).seccomp.mode() };
-    let asked = num;
-    if mode != kernel_seccomp::MODE_DISABLED && !unsafe { seccomp_permits(task, cpu, regs, &mut num, mode, false) } {
-        // The filter answered for the call: x0 holds what it said, or what
-        // the guest passed in for a trap. The exit stop and the bookkeeping
-        // still happen, as they do on Linux for a skipped call.
-        exit_stop(ptrace);
-        after_syscall(num);
-        return;
-    }
-
-    // A tracer at a seccomp stop made it another call: classified afresh.
-    if num != asked {
+    if mode != kernel_seccomp::MODE_DISABLED {
+        if !unsafe { seccomp_permits(task, cpu, regs, &mut num, mode, false) } {
+            // The filter answered for the call: x0 holds what it said, or what
+            // the guest passed in for a trap. The exit stop and the bookkeeping
+            // still happen, as they do on Linux for a skipped call.
+            exit_stop(ptrace);
+            after_syscall(num);
+            return;
+        }
+        // A tracer at a `SECCOMP_RET_TRACE` stop may have modified `x0..x5`
+        // even without changing the syscall number; refresh `args`, `restart`,
+        // and `/proc/<pid>/syscall` so the executed call and restart state see
+        // the tracer's registers.
+        args = unsafe { std::array::from_fn(|i| (*regs)[i]) };
         unsafe {
-            let args = std::array::from_fn(|i| (*regs)[i]);
-            (*(*task).restart.get()).entered((*cpu).pc, num as u64, &args);
+            (*task).restart.borrow_mut().entered((*cpu).pc, num as u64, &args);
+            (*task).syscall.enter(num as u64, &args, (*cpu).sp, (*cpu).pc);
         }
     }
 
@@ -107,7 +109,7 @@ pub(super) unsafe fn do_syscall(task: *mut ffi::task, cpu: *mut ffi::cpu_state) 
             if syscalltable::REPORTED_STUB[num as usize] && report_once(num) {
                 printk(&format!("{} stub syscall {num}", pid_and_comm()));
             }
-            unsafe { run(f, num, regs) };
+            unsafe { run(f, num, regs, args) };
         }
     }
 
@@ -243,10 +245,7 @@ fn alone() -> bool {
 
 /// Call it, put the references back, and write the answer into `x0`.
 #[inline(always)]
-unsafe fn run(f: Syscall, num: u32, regs: *mut [u64; 31]) {
-    // Six, not the array. `let a = *regs` copies all 31 registers -- 248 bytes
-    // per syscall -- and it showed: getpid went from 101 ns to 110 with it.
-    let a: [u64; 6] = unsafe { std::array::from_fn(|i| (*regs)[i]) };
+unsafe fn run(f: Syscall, num: u32, regs: *mut [u64; 31], a: [u64; 6]) {
     strace!("{} call {num:<3} ", taskview::current_pid());
 
     let t0 = if util_iulenv::env().systrace {

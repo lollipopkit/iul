@@ -120,20 +120,53 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
     if matches!(advice, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
         return populate(first, pages, advice == MADV_POPULATE_WRITE);
     }
-    let (refused, covered) = {
-        let held = mem_read();
-        let refused = held.extents(first, pages).find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
-        (refused, held.covered(first, pages))
-    };
+    // Advices that mutate mappings (`DONTNEED`, `DONTFORK`, `WIPEONFORK`,
+    // `GUARD_*`, etc.) check `refusal` and apply under a single `mem_write()`
+    // hold so concurrent `mseal` or `mlock` cannot slip between check and apply.
+    if advice_writes_mappings(advice) {
+        let mut guard = mem_write();
+        let refused = guard
+            .extents(first, pages)
+            .find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
+        let covered = guard.covered(first, pages);
+        let end = refused.map_or(first + pages, |(at, _)| at);
+        if end > first {
+            apply_locked(&mut guard, first, end - first, advice)?;
+        }
+        return match refused {
+            Some((_, e)) => Err(e),
+            None if !covered => Err(Errno::ENOMEM),
+            None => Ok(()),
+        };
+    }
+    let mut held = mem_read();
+    let refused = held
+        .extents(first, pages)
+        .find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
+    let covered = held.covered(first, pages);
     let end = refused.map_or(first + pages, |(at, _)| at);
-    if end > first {
-        apply(first, end - first, advice)?;
+    if end > first && advice == MADV_REMOVE {
+        held.zero_shared(first, end - first)?;
     }
     match refused {
         Some((_, e)) => Err(e),
         None if !covered => Err(Errno::ENOMEM),
         None => Ok(()),
     }
+}
+
+fn advice_writes_mappings(advice: c_uint) -> bool {
+    matches!(
+        advice,
+        MADV_DONTNEED
+            | MADV_DONTNEED_LOCKED
+            | MADV_DONTFORK
+            | MADV_DOFORK
+            | MADV_WIPEONFORK
+            | MADV_KEEPONFORK
+            | MADV_GUARD_INSTALL
+            | MADV_GUARD_REMOVE
+    )
 }
 
 /// What `madvise` refuses about the call itself, answering its range in pages.
@@ -179,46 +212,29 @@ fn refusal(advice: c_uint, flags: u32) -> Option<Errno> {
     }
 }
 
-/// The advice, for a range nothing in refuses it. A hole in it is passed over.
-fn apply(first: u64, pages: u64, advice: c_uint) -> Result<(), Errno> {
+/// The advice, for a range nothing in refuses it, under the caller's write lock.
+fn apply_locked(guard: &mut WriteGuard<'_>, first: u64, pages: u64, advice: c_uint) -> Result<(), Errno> {
     match advice {
-        // Purely advisory: the kernel MAY reclaim the pages under memory
-        // pressure, but until then reads still return the old contents.
-        // Eagerly zeroing them is both wrong -- a read racing the reclaim must
-        // see old-or-zero, never a torn mix -- and dangerous under threads,
-        // since another thread aliasing the page through a live TLB entry
-        // would watch it turn to zero mid-computation. JSC's scavenger uses
-        // MADV_FREE heavily, and keeping the memory is what it means.
-        MADV_FREE => Ok(()),
         MADV_DONTNEED | MADV_DONTNEED_LOCKED => {
             if mmap_no_dontneed() {
                 return Ok(());
             }
-            discard(first, pages)
+            guard.discard_all(first, pages)
         }
-        // Shared anonymous memory: the hole is in the object, so every process
-        // sharing it reads zero afterwards.
-        MADV_REMOVE => mem_read().zero_shared(first, pages),
-        MADV_DONTFORK => meta(first, pages, ffi::P_DONTFORK, 0),
-        MADV_DOFORK => meta(first, pages, 0, ffi::P_DONTFORK),
-        MADV_WIPEONFORK => meta(first, pages, ffi::P_WIPEONFORK, 0),
-        MADV_KEEPONFORK => meta(first, pages, 0, ffi::P_WIPEONFORK),
+        MADV_DONTFORK => guard.change_meta(first, pages, ffi::P_DONTFORK, 0),
+        MADV_DOFORK => guard.change_meta(first, pages, 0, ffi::P_DONTFORK),
+        MADV_WIPEONFORK => guard.change_meta(first, pages, ffi::P_WIPEONFORK, 0),
+        MADV_KEEPONFORK => guard.change_meta(first, pages, 0, ffi::P_WIPEONFORK),
         // Installing a guard zaps the page, which for private memory is the
         // discard DONTNEED does: after GUARD_REMOVE the page reads zero, as the
         // probe shows.
         MADV_GUARD_INSTALL => {
-            discard(first, pages)?;
-            meta(first, pages, ffi::P_GUARD, 0)
+            guard.discard_all(first, pages)?;
+            guard.change_meta(first, pages, ffi::P_GUARD, 0)
         }
-        MADV_GUARD_REMOVE => meta(first, pages, 0, ffi::P_GUARD),
-        // Every other advice this kernel knows is a hint about paging, and
-        // nothing here pages.
+        MADV_GUARD_REMOVE => guard.change_meta(first, pages, 0, ffi::P_GUARD),
         _ => Ok(()),
     }
-}
-
-fn meta(first: u64, pages: u64, set: u32, clear: u32) -> Result<(), Errno> {
-    mem_write().change_meta(first, pages, set, clear)
 }
 
 /// `MADV_POPULATE_*`: fault the range in, which here means asking each page
@@ -259,23 +275,6 @@ fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
     Ok(())
 }
 
-/// Drop the contents of a range, as `MADV_DONTNEED` does. What that is for
-/// each kind of page, and what it costs, is `crates/kernel/pagetable`'s
-/// `discard`: a piece at a time, each under a lock of its own.
-///
-/// Deliberately *not* done, there or here: preading each page to emulate the
-/// dirty-page revert. That reintroduced a 60k-synchronous-read exit hang.
-fn discard(first: u64, pages: u64) -> Result<(), Errno> {
-    let end = first + pages;
-    let mut at = first;
-    while at < end {
-        let Some(next) = mem_read().discard(at, end - at)? else {
-            break;
-        };
-        at = next;
-    }
-    Ok(())
-}
 /// `madvise` on **another** process's address space, for `process_madvise`:
 /// Linux allows only the advices that change no contents there (`COLD`,
 /// `PAGEOUT`, `WILLNEED`, `COLLAPSE`), and every one of those is a paging hint

@@ -164,6 +164,11 @@ pub struct Resolved {
     /// name to follow (see `FsOps::magic_link`): `open` reopens it and `stat`
     /// reports it. `path` is then the link's own.
     pub magic: Option<ffi::FdOwned>,
+    /// Complete stamped `(statbuf, is_mount_root)` or lookup error observed for
+    /// the final component during the walk, when `FsOps::stat_on_the_way_is_full()`
+    /// holds (or an authoritative `Err`). Reused by `generic_statat_root` to
+    /// avoid a redundant second host `fstatat` / mount lookup.
+    pub last_stat: Option<std::result::Result<(ffi::statbuf, bool), c_int>>,
 }
 
 pub fn resolve(
@@ -234,12 +239,13 @@ pub fn resolve(
     // opening there.
     for _ in 0..=SYMLOOP_MAX {
         match walk.pass(base.as_deref(), &remaining, last)? {
-            Pass::Done(out, magic) => {
+            Pass::Done(out, magic, last_stat) => {
                 let last_existed = check_parent_writable(&out, parent_dir_write)?;
                 return Ok(Resolved {
                     path: out,
                     last_existed,
                     magic,
+                    last_stat,
                 });
             }
             Pass::Symlink {
@@ -255,7 +261,11 @@ pub fn resolve(
 }
 
 enum Pass {
-    Done(Vec<u8>, Option<ffi::FdOwned>),
+    Done(
+        Vec<u8>,
+        Option<ffi::FdOwned>,
+        Option<std::result::Result<(ffi::statbuf, bool), c_int>>,
+    ),
     /// A symlink was hit: resolution restarts with `expanded` against
     /// `restart_at`.
     Symlink {
@@ -375,13 +385,19 @@ impl Walk<'_> {
             rest = &rest[1..];
         }
 
+        let mut last_stat: Option<std::result::Result<(ffi::statbuf, bool), c_int>> = None;
+
         while !rest.is_empty() {
             let (component, tail) = split_component(rest);
             rest = tail;
 
             match component {
-                b"." => continue,
+                b"." => {
+                    last_stat = None;
+                    continue;
+                }
                 b".." => {
+                    last_stat = None;
                     self.root_set = true;
                     // Delete the last component, but never climb past the root.
                     if out.len() > root_floor {
@@ -443,7 +459,8 @@ impl Walk<'_> {
             // A mount that cannot answer — no `stat` operation, or a name that
             // is not there — falls through to what this did before, so nothing
             // that depended on the old order changes.
-            let mut answer = lstat_component(&out);
+            let comp = lstat_component(&out);
+            let mut answer = comp.answer;
             let is_link = answer.as_ref().and_then(|a| a.as_ref().ok()).map(|st| st.mode & S_IFMT == ffi::S_IFLNK);
             let link = match is_link {
                 Some(false) => None,
@@ -475,7 +492,7 @@ impl Walk<'_> {
                     if !is_last || trailing_slash {
                         return Err(ENOTDIR);
                     }
-                    return Ok(Pass::Done(out, Some(file)));
+                    return Ok(Pass::Done(out, Some(file), None));
                 }
                 Some(Link::Text { target, magic, in_memory }) => {
                     let absolute = target.first() == Some(&b'/');
@@ -564,7 +581,13 @@ impl Walk<'_> {
                     {
                         return Err(ENOTDIR);
                     }
-                    if !is_last {
+                    if is_last {
+                        last_stat = match answer {
+                            Some(Ok(st)) if comp.full => Some(Ok((st, comp.is_mount_root))),
+                            Some(Err(e)) => Some(Err(e)),
+                            _ => None,
+                        };
+                    } else {
                         match (component_stat, answer) {
                             // Answered above; no second lookup.
                             (Some(st), _) => {
@@ -591,7 +614,7 @@ impl Walk<'_> {
             }
         }
 
-        Ok(Pass::Done(out, None))
+        Ok(Pass::Done(out, None, last_stat))
     }
 }
 
@@ -614,16 +637,37 @@ fn split_component(path: &[u8]) -> (&[u8], &[u8]) {
 /// What [`ffi::FsOps::stat`] answers.
 type Answer = Option<std::result::Result<ffi::statbuf, c_int>>;
 
+/// Result of [`lstat_component`], including whether the `statbuf` is complete
+/// (already stamped with mount id/dev) and whether the component is its mount's
+/// root.
+struct ComponentStat {
+    answer: Answer,
+    full: bool,
+    is_mount_root: bool,
+}
+
 /// What the mount says `path` is, without following it.
 ///
-/// `None` when the mount has no `stat` operation, which is not an error at this
-/// point: the caller falls back to asking the old way. `Some(Err)` is a name
-/// the mount looked for and did not find, which the caller needs to tell apart
-/// for a component the path continues through.
-fn lstat_component(path: &[u8]) -> Answer {
-    with_mount(path, |mount, trimmed| Ok(mount.fs.and_then(|fs| fs.stat_on_the_way(mount, trimmed))))
-        .ok()
-        .flatten()
+/// `answer = None` when the mount has no `stat` operation, which is not an
+/// error at this point: the caller falls back to asking the old way.
+fn lstat_component(path: &[u8]) -> ComponentStat {
+    with_mount(path, |mount, trimmed| {
+        let Some(fs) = mount.fs else {
+            return Ok(ComponentStat { answer: None, full: false, is_mount_root: false });
+        };
+        let full = fs.stat_on_the_way_is_full();
+        let is_mount_root = trimmed.to_bytes().is_empty();
+        let answer = fs.stat_on_the_way(mount, trimmed).map(|res| {
+            res.map(|mut st| {
+                if full {
+                    mount.stamp(&mut st);
+                }
+                st
+            })
+        });
+        Ok(ComponentStat { answer, full, is_mount_root })
+    })
+    .unwrap_or(ComponentStat { answer: None, full: false, is_mount_root: false })
 }
 
 /// What following a symlink reaches.

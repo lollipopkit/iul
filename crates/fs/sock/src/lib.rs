@@ -315,6 +315,13 @@ fn put_u32(addr: u64, value: u32) -> Result<(), Errno> {
     Ok(())
 }
 
+fn put_u64(addr: u64, value: u64) -> Result<(), Errno> {
+    if GuestMem.write(addr, &value.to_le_bytes()) != 0 {
+        return Err(Errno::EFAULT);
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // The calls that only ask the host
 // ---------------------------------------------------------------------------

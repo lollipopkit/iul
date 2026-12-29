@@ -176,8 +176,16 @@ pub fn watch_window() -> (u64, u64) {
     (WATCH_LO.load(Relaxed), WATCH_HI.load(Relaxed))
 }
 
+/// Whether any store watchpoint page is armed. Inlined so hot miss paths check
+/// `g_watch_pages[0]` with a single load and no function call or stack frame.
+#[inline]
+pub fn watch_armed() -> bool {
+    g_watch_pages[0].load(Relaxed) != 0
+}
+
 /// The two watched pages. `[0]` is zero when nothing is armed, which is what
 /// every reader checks first.
+#[inline]
 pub fn watch_pages() -> [u64; 2] {
     [
         g_watch_pages[0].load(Relaxed),

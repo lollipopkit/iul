@@ -189,20 +189,15 @@ impl<'a> Tlb<'a> {
     /// Record that the fault about to be reported is an alignment one, so the
     /// handler delivers `SIGBUS` rather than `SIGSEGV`.
     ///
-    /// The CPU state is reachable from the TLB — `tlb->frame->cpu` — which is
-    /// what makes this possible without touching a single gadget.
-    ///
-    /// And the address, into `tlb->segfault_addr`, which is where the gadget's
-    /// fault exit reads it from -- a translation failure leaves it there by way
-    /// of the miss handler, and without this an alignment fault reported
-    /// whatever address the last miss had.
+    /// Both `segfault_addr` and `segfault_was_align` live on `tlb` and are
+    /// copied onto the running `cpu_state` (and cleared on `tlb`) by
+    /// `memory.S`'s `fault` exit, so this works for direct task frames,
+    /// standalone `tlb.frame` execution, and nested prebuilt frames alike.
     fn note_alignment_fault(self, addr: u64) {
-        // SAFETY: `new`'s contract; the frame is this thread's.
+        // SAFETY: `new`'s contract; only this thread writes its TLB.
         unsafe {
             (*self.raw()).segfault_addr = addr;
-            if let Some(frame) = (*self.raw()).frame.as_deref_mut() {
-                frame.cpu.segfault_was_align = true;
-            }
+            (*self.raw()).segfault_was_align = true;
         }
     }
 
@@ -225,23 +220,35 @@ impl<'a> Tlb<'a> {
     /// Guest memory into `out`, which is at most a page. False on a fault.
     ///
     /// Both pages are translated before anything is copied, so a fault on the
-    /// second leaves nothing half done.
+    /// second leaves nothing half done. Uses raw pointer copies rather than
+    /// creating Rust slices over concurrently mutated guest memory.
     pub fn read(self, addr: u64, out: &mut [u8]) -> bool {
         assert!(out.len() <= PAGE_SIZE as usize, "an access of more than a page");
         let (head, tail) = out.split_at_mut(first_part(addr).min(out.len()));
         let Some(a) = self.read_ptr(addr) else { return false };
-        let b = match tail.is_empty() {
-            true => a,
-            false => match self.read_ptr(page_base(addr) + PAGE_SIZE) {
+        let b = if tail.is_empty() {
+            a
+        } else {
+            let Some(next) = page_base(addr).checked_add(PAGE_SIZE) else {
+                // SAFETY: `new`'s contract; record fault on address-space wrap.
+                unsafe {
+                    (*self.raw()).segfault_addr = 0;
+                    (*self.raw()).segfault_was_align = false;
+                }
+                return false;
+            };
+            match self.read_ptr(next) {
                 Some(b) => b,
                 None => return false,
-            },
+            }
         };
         // SAFETY: translated host addresses, `head` bytes left in the first
         // page and `tail`, at most a page, from the start of the second.
         unsafe {
-            head.copy_from_slice(std::slice::from_raw_parts(a, head.len()));
-            tail.copy_from_slice(std::slice::from_raw_parts(b, tail.len()));
+            std::ptr::copy_nonoverlapping(a, head.as_mut_ptr(), head.len());
+            if !tail.is_empty() {
+                std::ptr::copy_nonoverlapping(b, tail.as_mut_ptr(), tail.len());
+            }
         }
         true
     }
@@ -274,12 +281,15 @@ impl<'a> Tlb<'a> {
         let b = if tail.is_empty() {
             a
         } else {
-            self.read_ptr_nofault(page_base(addr) + PAGE_SIZE)?
+            let next = page_base(addr).checked_add(PAGE_SIZE)?;
+            self.read_ptr_nofault(next)?
         };
         // SAFETY: translated host addresses with `head` / `tail` bytes in each page.
         unsafe {
-            head.copy_from_slice(std::slice::from_raw_parts(a, head.len()));
-            tail.copy_from_slice(std::slice::from_raw_parts(b, tail.len()));
+            std::ptr::copy_nonoverlapping(a, head.as_mut_ptr(), head.len());
+            if !tail.is_empty() {
+                std::ptr::copy_nonoverlapping(b, tail.as_mut_ptr(), tail.len());
+            }
         }
         Some(out)
     }
@@ -308,38 +318,78 @@ impl<'a> Tlb<'a> {
         assert!(value.len() <= PAGE_SIZE as usize, "an access of more than a page");
         let (head, tail) = value.split_at(first_part(addr).min(value.len()));
         let Some(a) = self.write_ptr(addr) else { return false };
-        let b = match tail.is_empty() {
-            true => a,
-            false => match self.write_ptr(page_base(addr) + PAGE_SIZE) {
+        let b = if tail.is_empty() {
+            a
+        } else {
+            let Some(next) = page_base(addr).checked_add(PAGE_SIZE) else {
+                // SAFETY: `new`'s contract; record fault on address-space wrap.
+                unsafe {
+                    (*self.raw()).segfault_addr = 0;
+                    (*self.raw()).segfault_was_align = false;
+                }
+                return false;
+            };
+            match self.write_ptr(next) {
                 Some(b) => b,
                 None => return false,
-            },
+            }
         };
         // SAFETY: as in `read`.
         unsafe {
-            std::slice::from_raw_parts_mut(a, head.len()).copy_from_slice(head);
-            std::slice::from_raw_parts_mut(b, tail.len()).copy_from_slice(tail);
+            std::ptr::copy_nonoverlapping(head.as_ptr(), a, head.len());
+            if !tail.is_empty() {
+                std::ptr::copy_nonoverlapping(tail.as_ptr(), b, tail.len());
+            }
         }
         true
     }
 
-    /// `LDXP`'s load: two `T`s at `addr` and `addr + size_of::<T>()`, or `None`
-    /// on a fault, which is recorded.
-    ///
-    /// The exclusive pair load is the only caller, so the granule rule is here:
-    /// the load half is what faults first at an unaligned address, and it did
-    /// not until 2026-09-02 -- `xpage_probe` reported `SIGSEGV` where the CPU
-    /// gives `SIGBUS`. A plain `ldp` may straddle anything and takes the inline
-    /// path instead. Inside one granule both halves are in one page.
-    fn load_pair<T: Copy>(self, addr: u64) -> Option<(T, T)> {
-        let stride = size_of::<T>();
-        if !atomic_aligned(addr, 2 * stride) {
+    /// `LDXP` 32-bit pair load: atomic read of two `u32`s within a single
+    /// 16-byte granule, or `None` on alignment/read fault.
+    fn load_pair_u32(self, addr: u64) -> Option<(u32, u32)> {
+        if !atomic_aligned(addr, 8) {
             self.note_alignment_fault(addr);
             return None;
         }
-        let p = self.read_ptr(addr)?.cast::<T>();
-        // SAFETY: a translated host address with `2 * stride` bytes in its page.
-        Some(unsafe { (p.read_unaligned(), p.add(1).read_unaligned()) })
+        let p = self.read_ptr(addr)?;
+        let word = if (p as usize) & 7 == 0 {
+            // SAFETY: 8-byte aligned within a translated readable page.
+            unsafe { AtomicU64::from_ptr(p.cast::<u64>()).load(Ordering::Acquire) }
+        } else {
+            // Intra-granule unaligned LSE2 pair: load the enclosing 16-byte
+            // aligned granule atomically as two 64-bit halves (stays in the
+            // same mapped page and never writes, so read-only pages work).
+            let base = p.with_addr((p as usize) & !15);
+            let shift = ((p as usize) & 15) * 8;
+            // SAFETY: `atomic_aligned(addr, 8)` ensures `p..p+8` lies inside
+            // `[base, base+16)` within the same page.
+            let (lo, hi) = unsafe {
+                (
+                    AtomicU64::from_ptr(base.cast::<u64>()).load(Ordering::Acquire),
+                    AtomicU64::from_ptr(base.add(8).cast::<u64>()).load(Ordering::Acquire),
+                )
+            };
+            ((u128::from(lo) | (u128::from(hi) << 64)) >> shift) as u64
+        };
+        Some((word as u32, (word >> 32) as u32))
+    }
+
+    /// `LDXP` 64-bit pair load: atomic read of a 16-byte aligned pair of `u64`s,
+    /// or `None` on alignment/read fault.
+    fn load_pair_u64(self, addr: u64) -> Option<(u64, u64)> {
+        if !atomic_aligned(addr, 16) {
+            self.note_alignment_fault(addr);
+            return None;
+        }
+        let p = self.read_ptr(addr)?;
+        // SAFETY: `atomic_aligned(addr, 16)` guarantees 16-byte alignment
+        // within a translated readable page; `STXP` validates both halves
+        // atomically via `cas128`.
+        unsafe {
+            let lo = AtomicU64::from_ptr(p.cast::<u64>()).load(Ordering::Acquire);
+            let hi = AtomicU64::from_ptr(p.add(8).cast::<u64>()).load(Ordering::Acquire);
+            Some((lo, hi))
+        }
     }
 
     /// The `LD<op>` family: an atomic read-modify-write that answers the old
@@ -647,8 +697,7 @@ pub use crate::ffi::{SLOW_OK, SLOW_READ_FAULT, SLOW_WRITE_FAULT, SlowFn};
 
 /// The running frame's CPU state, as a `slow_call` entry reaches it.
 ///
-/// A pointer and not a `&mut`: `_poked` is an atomic other threads write, and
-/// the alignment fault writes `segfault_was_align` through the TLB's frame.
+/// A pointer and not a `&mut`: `_poked` is an atomic other threads write.
 #[derive(Clone, Copy)]
 struct Cpu(NonNull<ffi::cpu_state>);
 
@@ -752,25 +801,36 @@ pub unsafe extern "C" fn slow_atomic_cas(
     SLOW_OK
 }
 
+/// `LD<op>` and `SWP`: operand `rs | size << 8 | op << 16 | rt << 24`. The
+/// old value goes to `Rt`.
+///
+/// # Safety
+/// The `slow_call` gadget's: `cpu` and `tlb` are the running frame's.
+pub unsafe extern "C" fn slow_atomic_rmw(
+    cpu: *mut ffi::cpu_state,
+    tlb: *mut ffi::tlb,
+    addr: u64,
+    arg: u64,
+) -> c_int {
+    // SAFETY: the caller's contract.
+    let (cpu, tlb) = unsafe { (Cpu::new(cpu), Tlb::new(tlb)) };
+    let (size, op) = ((arg >> 8) as u32 & 0x3, (arg >> 16) as u32 & 0xf);
+    let Some(old) = tlb.atomic_rmw(addr, cpu.reg(arg), size, op) else {
+        return SLOW_WRITE_FAULT;
+    };
+    cpu.set_reg(arg >> 24, old);
+    SLOW_OK
+}
+
 slow! {
-    /// `LD<op>` and `SWP`: operand `rs | size << 8 | op << 16 | rt << 24`. The
-    /// old value goes to `Rt`.
-    fn slow_atomic_rmw(cpu, tlb, addr, arg) {
-        let (size, op) = ((arg >> 8) as u32 & 0x3, (arg >> 16) as u32 & 0xf);
-        let Some(old) = tlb.atomic_rmw(addr, cpu.reg(arg), size, op) else {
-            return SLOW_WRITE_FAULT;
-        };
-        cpu.set_reg(arg >> 24, old);
-        SLOW_OK
-    }
 
     /// `LDXP`: operand `rt | rt2 << 8 | size << 16`, size 2 or 3. Loads the
     /// pair and arms the monitor with it, so `STXP` can compare-and-swap on it.
     fn slow_ldxp(cpu, tlb, addr, arg) {
         let loaded = if (arg >> 16) & 0x3 == 3 {
-            tlb.load_pair::<u64>(addr)
+            tlb.load_pair_u64(addr)
         } else {
-            tlb.load_pair::<u32>(addr).map(|(a, b)| (u64::from(a), u64::from(b)))
+            tlb.load_pair_u32(addr).map(|(a, b)| (u64::from(a), u64::from(b)))
         };
         let Some((v1, v2)) = loaded else {
             return SLOW_READ_FAULT;
@@ -1092,5 +1152,56 @@ mod tests {
             (0, 1, 2, 3, 8)
         );
         assert_eq!((op::SMAX, op::SMIN, op::UMAX, op::UMIN), (4, 5, 6, 7));
+    }
+
+    #[test]
+    fn cross_page_access_past_u64_max_faults_instead_of_wrapping_to_page_zero() {
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut top_page = Page([0xaa; 4096]);
+
+        let mut mmu = ffi::mmu {
+            changes: crate::next_generation().into(),
+            space: crate::next_generation(),
+            ..Default::default()
+        };
+        let tlb_ptr = crate::tlb_new();
+        // SAFETY: `tlb_ptr` and `mmu` are owned by this thread for the test.
+        // No translator is installed, so any attempt to look up a wrapped page 0
+        // would panic; hitting `top_page` in the TLB proves `checked_add` halts
+        // the cross-page access cleanly.
+        unsafe {
+            crate::tlb_refresh(tlb_ptr, &raw mut mmu);
+            let gen_ = mmu.changes.load(Ordering::Acquire) as usize;
+            let top = 0xffff_ffff_ffff_f000u64;
+            (*tlb_ptr).entries[index(top)] = ffi::tlb_entry {
+                page: top,
+                page_if_writable: top,
+                host: top_page.0.as_mut_ptr() as usize,
+                gen_,
+            };
+
+            let tlb = Tlb::new(tlb_ptr);
+            // Alignment fault works even when `tlb.frame` is `None` (direct
+            // task-frame execution), and a subsequent wrap fault clears it.
+            assert!((*tlb_ptr).frame.is_none());
+            assert!(tlb.atomic_ptr(0x100c, 8).is_none());
+            assert_eq!((*tlb_ptr).segfault_addr, 0x100c);
+            assert!((*tlb_ptr).segfault_was_align);
+
+            let addr = 0xffff_ffff_ffff_fffcu64;
+            let mut buf = [0u8; 8];
+            assert!(!tlb.read(addr, &mut buf));
+            assert_eq!((*tlb_ptr).segfault_addr, 0);
+            assert!(!(*tlb_ptr).segfault_was_align);
+            assert!(tlb.read_array_nofault::<8>(addr).is_none());
+            assert!(!tlb.write(addr, &[0x99; 8]));
+            assert_eq!((*tlb_ptr).segfault_addr, 0);
+            assert!(!(*tlb_ptr).segfault_was_align);
+            // The first page must not be modified when the second page overflows.
+            assert_eq!(&top_page.0[4092..4096], &[0xaa; 4]);
+
+            crate::tlb_free(tlb_ptr);
+        }
     }
 }

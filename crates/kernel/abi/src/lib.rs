@@ -43,7 +43,6 @@ mod inode_types;
 mod io_types;
 mod memory_types;
 mod mount_types;
-mod network_types;
 mod register_types;
 mod reservations;
 mod stat_types;
@@ -111,7 +110,6 @@ pub use inode_types::*;
 pub use io_types::*;
 pub use memory_types::*;
 pub use mount_types::*;
-pub use network_types::*;
 pub use reservations::*;
 pub use register_types::*;
 /// `siginfo_` and `sigval_`, which are `crates/kernel/siginfo`'s.

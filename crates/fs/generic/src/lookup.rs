@@ -170,6 +170,11 @@ pub fn generic_statat_root(
     if let Some(file) = &resolved.magic {
         return fs_fdobj::fd_fstat(file).map(|st| (st, false));
     }
+    // Reuse the full stat (or authoritative error) already obtained for the
+    // final component during path resolution, skipping a second host `fstatat`.
+    if let Some(res) = resolved.last_stat {
+        return res;
+    }
     let mut path = PathBuf::new();
     path.set(&resolved.path)?;
     let mount = Mount::of(&mut path);

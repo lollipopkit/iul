@@ -48,10 +48,12 @@ unsafe fn quantum_over(mmu: *mut ffi::mmu, cycle: i64, since: i64) -> bool {
 
 /// Which of the 4096 per-thread cache slots a pc uses.
 ///
-/// **A contract with `control.S`'s `indirect_branch`**, which computes the same
-/// slot in assembly.
+/// **A contract with `control.S`'s `chain_to_address`**, which computes the
+/// same slot in assembly. Shifting right by 2 drops the always-zero low two
+/// bits of 4-byte aligned AArch64 instructions so all 4096 slots are reachable
+/// within a single 16 KiB code region instead of only 1024.
 fn cache_slot(ip: u64) -> usize {
-    ((ip ^ (ip >> 12)) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
+    (((ip ^ (ip >> 12)) >> 2) & (ffi::FIBER_CACHE_SIZE as u64 - 1)) as usize
 }
 
 /// Whether an indirect branch may go straight to its block, or something wants
@@ -84,6 +86,12 @@ struct Run<'a> {
     /// the address-space lock this thread's caller holds.
     asbestos: &'a Asbestos,
     frame: *mut Frame,
+    /// Return-target cache for this frame (owned by `tlb.ret_cache` at depth 0,
+    /// or `prebuilt::NESTED_FRAMES` at depth > 0).
+    rcache: *mut ffi::RetCache,
+    /// True when `frame` is a scratch copy separate from `cpu` and must be
+    /// copied back on [`Run::leave`]; false for zero-copy in-place execution.
+    copy_back: bool,
     /// The per-thread facts a crash handler reads. One pointer, taken once
     /// per quantum, where this was two raw pointers into C `__thread`
     /// variables until 2026-09-06 — see `crates/asbestos/jitstate` for why the
@@ -109,9 +117,16 @@ impl<'a> Run<'a> {
     ///   gadget, which is what empties a cache filled in an earlier quantum.
     ///
     /// # Safety
-    /// `cpu` and `tlb` are this guest thread's own and `frame` a frame it owns,
-    /// all live until the `Run` is left.
-    unsafe fn new(cpu: *mut Cpu, tlb: *mut Tlb, asbestos: &'a Asbestos, frame: *mut Frame) -> Run<'a> {
+    /// `cpu`, `tlb`, `frame` and `rcache` are this guest thread's own, all live
+    /// until the `Run` is left.
+    unsafe fn new(
+        cpu: *mut Cpu,
+        tlb: *mut Tlb,
+        asbestos: &'a Asbestos,
+        frame: *mut Frame,
+        rcache: *mut ffi::RetCache,
+        copy_back: bool,
+    ) -> Run<'a> {
         locks::wrlock::read_lock(&asbestos.jetsam_lock);
         let gen_: *const AtomicU32 = if branches_go_direct() {
             &asbestos.invalidate_gen
@@ -119,12 +134,17 @@ impl<'a> Run<'a> {
             std::ptr::null()
         };
         // SAFETY: the caller's contract; no gadget is running on the frame yet.
-        unsafe { (*frame).invalidate_gen = gen_ };
+        unsafe {
+            (*frame).invalidate_gen = gen_;
+            (*frame).ret_cache = (*rcache).entries.as_mut_ptr();
+        }
         Run {
             cpu,
             tlb,
             asbestos,
             frame,
+            rcache,
+            copy_back,
             jit: jitstate::install(),
             counting: util_iulenv::env().dispatch_count || stage_trace_on() != 0,
         }
@@ -149,7 +169,7 @@ impl<'a> Run<'a> {
     #[inline]
     fn ret_cache_is_of(&self, now: u32) -> bool {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).ret_cache_gen == now && (*self.frame).ret_cache_space == (*self.tlb).space }
+        unsafe { (*self.rcache).gen_ == now && (*self.rcache).space == (*self.tlb).space }
     }
 
     /// Throw away what describes blocks that may be gone: the per-thread cache, or the
@@ -164,11 +184,11 @@ impl<'a> Run<'a> {
             }
             if !self.ret_cache_is_of(now) {
                 // One that has not run is still the zeroes it was made of.
-                if (*self.frame).ret_cache_space != 0 {
+                if (*self.rcache).space != 0 {
                     self.clear_ret_cache();
                 }
-                (*self.frame).ret_cache_space = (*self.tlb).space;
-                (*self.frame).ret_cache_gen = now;
+                (*self.rcache).space = (*self.tlb).space;
+                (*self.rcache).gen_ = now;
             }
         }
     }
@@ -183,8 +203,8 @@ impl<'a> Run<'a> {
             (*self.tlb).block_cache.fill(std::ptr::null_mut());
             (*self.tlb).block_cache_gen = now;
             self.clear_ret_cache();
-            (*self.frame).ret_cache_space = (*self.tlb).space;
-            (*self.frame).ret_cache_gen = now;
+            (*self.rcache).space = (*self.tlb).space;
+            (*self.rcache).gen_ = now;
         }
         self.set_last_block(std::ptr::null_mut());
     }
@@ -325,7 +345,7 @@ impl<'a> Run<'a> {
     /// The return targets, forgotten.
     fn clear_ret_cache(&self) {
         // SAFETY: `new`'s contract.
-        unsafe { (*self.frame).ret_cache.fill(0) };
+        unsafe { (*self.rcache).entries.fill(0) };
     }
 
     /// The guest CPU, for the diagnostics that print it.
@@ -340,19 +360,24 @@ impl<'a> Run<'a> {
     /// # Safety
     /// `block` is a block of this address space, as `block_for` answers one.
     unsafe fn enter(&self, block: *mut Block) -> c_int {
+        struct ClearJitCpu(*mut jitstate::JitState);
+        impl Drop for ClearJitCpu {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is null or this thread's live slot.
+                if let Some(jit) = unsafe { self.0.as_ref() } {
+                    jit.cpu.store(0, Ordering::Relaxed);
+                }
+            }
+        }
         // SAFETY: `jit` is null or this thread's slot.
-        let jit = unsafe { self.jit.as_ref() };
-        if let Some(jit) = jit {
+        if let Some(jit) = unsafe { self.jit.as_ref() } {
             jit.saved_pc.store(self.pc(), Ordering::Relaxed);
             jit.tlb.store(self.tlb as usize + std::mem::offset_of!(Tlb, entries), Ordering::Relaxed);
             jit.cpu.store(self.frame as usize, Ordering::Relaxed);
         }
+        let _clear = ClearJitCpu(self.jit);
         // SAFETY: the caller's contract and `new`'s.
-        let interrupt = unsafe { fiber_enter(block, self.frame, self.tlb) };
-        if let Some(jit) = jit {
-            jit.cpu.store(0, Ordering::Relaxed);
-        }
-        interrupt
+        unsafe { fiber_enter(block, self.frame, self.tlb) }
     }
 
     /// Leave the JIT with `interrupt`, handing the CPU back.
@@ -366,10 +391,9 @@ impl<'a> Run<'a> {
     /// 2026-10-16, which lost a poke another thread stored between the read
     /// and the write-back.
     fn leave(self, interrupt: c_int) -> c_int {
-        // SAFETY: `new` took the read side; `new`'s contract for the copy.
-        unsafe {
-            locks::wrlock::read_unlock(&self.asbestos.jetsam_lock);
-            ffi::copy_state(self.cpu, &raw const (*self.frame).cpu);
+        if self.copy_back {
+            // SAFETY: `new`'s contract for the copy; `Drop` releases `jetsam_lock`.
+            unsafe { ffi::copy_state(self.cpu, &raw const (*self.frame).cpu) };
         }
         interrupt
     }
@@ -409,6 +433,15 @@ impl<'a> Run<'a> {
         if self.counting {
             counter.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        // Always release `jetsam_lock` even on unwind so jetsam reclamation
+        // and `mem_destroy` cannot deadlock on a leaked read lock.
+        // SAFETY: `Run::new` acquired the read side of `jetsam_lock`.
+        unsafe { locks::wrlock::read_unlock(&self.asbestos.jetsam_lock) };
     }
 }
 
@@ -552,36 +585,46 @@ fn chain(run: &Run<'_>, last: *mut Block, block: *mut Block) {
  * which is a gap in what the tool models, and is why the entry disappeared the
  * day the comment did. */
 pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
+    // SAFETY: the caller's contract.
+    unsafe { cpu_step_in_frame(cpu, tlb, None) }
+}
+
+/// Run until something interrupts, executing directly in `frame` at nesting
+/// depth 0 without copying `cpu_state` on entry or exit.
+///
+/// # Safety
+/// Called on a guest thread, with `frame` and `tlb` its own.
+pub(super) unsafe fn cpu_step_in_frame(
+    cpu: *mut Cpu,
+    tlb: *mut Tlb,
+    direct_frame: Option<*mut Frame>,
+) -> c_int {
     // SAFETY: the running address space's JIT; see `cpu_run_to_interrupt`.
     let asbestos = unsafe { Asbestos::of((*(*cpu).mmu).asbestos) }.expect("a running address space has a JIT");
 
-    // The frame is kept on the TLB and reused: it is about 48 KB, and
-    // allocating and zeroing one per syscall was most of the cost of a short
-    // one.
-    //
-    // **Except when this is re-entered**, which [`prebuilt_call`] does: a
-    // prebuilt spec_fn that hits a guest `bl` runs the callee through the
-    // ordinary dispatch loop, on a thread already inside it. One frame per TLB
-    // means the nested call writes over the outer one, and `hand_back` on the
-    // way out restores the *inner* CPU into the outer run — which is a hang,
-    // and is what `tests/offload/prebuilt/run.sh`'s mixed-execution case did
-    // the first time it was able to reach this path at all, on 2026-09-08. A
-    // nested call allocates and frees, which costs what the C did before the
-    // reuse and happens only under an offload handler.
     let depth = prebuilt::current_depth();
-    let frame: *mut Frame = if depth == 0 {
+    let (frame, rcache, copy_back): (*mut Frame, *mut ffi::RetCache, bool) = if depth == 0 {
         // SAFETY: this thread's own TLB, which nothing else touches.
-        let owned = unsafe { (*tlb).frame.get_or_insert_with(Frame::new_boxed) };
-        &raw mut **owned
+        let rcache = unsafe { (*tlb).ret_cache.get_or_insert_with(ffi::RetCache::new_boxed) };
+        let rcache_ptr = &raw mut **rcache;
+        if let Some(f) = direct_frame {
+            (f, rcache_ptr, false)
+        } else {
+            let owned = unsafe { (*tlb).frame.get_or_insert_with(Frame::new_boxed) };
+            (&raw mut **owned, rcache_ptr, true)
+        }
     } else {
-        prebuilt::nested_frame(depth)
+        let (f, r) = prebuilt::nested_frame(depth);
+        (f, r, true)
     };
 
-    // SAFETY: the caller's contract, and `frame` is this thread's.
-    let run = unsafe { Run::new(cpu, tlb, asbestos, frame) };
+    // SAFETY: the caller's contract, and `frame`/`rcache` are this thread's.
+    let run = unsafe { Run::new(cpu, tlb, asbestos, frame, rcache, copy_back) };
     run.set_last_block(std::ptr::null_mut());
-    // SAFETY: both this thread's, and no gadget is running.
-    unsafe { ffi::copy_state(&raw mut (*frame).cpu, cpu) };
+    if copy_back {
+        // SAFETY: both this thread's, and no gadget is running.
+        unsafe { ffi::copy_state(&raw mut (*frame).cpu, cpu) };
+    }
     debug_assert_eq!(asbestos.mmu, unsafe { (*cpu).mmu });
 
     let mut interrupt = INT_NONE;
@@ -779,11 +822,12 @@ mod tests {
         let tlb = emu_tlb::tlb_new();
         let mut cpu = Cpu::default();
         let mut frame = Frame::new_boxed();
+        let mut rcache = ffi::RetCache::new_boxed();
         // SAFETY: all of it is this thread's, and live until it is freed here,
         // after the quantum is left.
         unsafe {
             emu_tlb::tlb_refresh(tlb, &raw mut mmu);
-            let run = Run::new(&raw mut cpu, tlb, Asbestos::of(jit).unwrap(), &raw mut *frame);
+            let run = Run::new(&raw mut cpu, tlb, Asbestos::of(jit).unwrap(), &raw mut *frame, &raw mut *rcache, true);
             // As the loop does, before anything is run.
             run.drop_stale_blocks();
             f(&run, &mmu);
@@ -836,12 +880,12 @@ mod tests {
     fn a_remap_elsewhere_throws_no_cache_away() {
         with_run(emu_tlb::next_generation(), |run, mmu| {
             // Pointers, as everything on the frame and the TLB is reached.
-            let (frame, tlb) = (run.frame, run.tlb);
+            let (rcache, tlb) = (run.rcache, run.tlb);
             let block: *mut Block = std::ptr::dangling_mut();
             run.set_cached(0x1000, block);
-            // SAFETY: the quantum's frame and TLB, with no gadget running.
+            // SAFETY: the quantum's cache and TLB, with no gadget running.
             unsafe {
-                (*frame).ret_cache[3] = 1;
+                (*rcache).entries[3] = 1;
                 (*tlb).entries[7].page = 0x7000;
             }
 
@@ -852,7 +896,7 @@ mod tests {
             assert_eq!(run.cached(0x1000), block, "the block cache");
             // SAFETY: as above.
             let (target, page, stamp) =
-                unsafe { ((*frame).ret_cache[3], (*tlb).entries[7].page, (*tlb).entries[7].gen_ as u64) };
+                unsafe { ((*rcache).entries[3], (*tlb).entries[7].page, (*tlb).entries[7].gen_ as u64) };
             assert_eq!(target, 1, "the return targets");
             assert_eq!(page, 0x7000, "the translations");
             assert_ne!(stamp, mmu.changes.load(Ordering::Relaxed), "stale by their stamps");
@@ -862,7 +906,7 @@ mod tests {
             run.drop_stale_blocks();
             assert!(run.cached(0x1000).is_null());
             // SAFETY: as above.
-            assert_eq!(unsafe { (*frame).ret_cache[3] }, 0);
+            assert_eq!(unsafe { (*rcache).entries[3] }, 0);
         });
     }
 
@@ -871,17 +915,20 @@ mod tests {
     #[test]
     fn a_frame_answers_for_its_own_return_targets() {
         with_run(emu_tlb::next_generation(), |outer, _| {
-            let (mut cpu, mut other) = (Cpu::default(), Frame::new_boxed());
+            let (mut cpu, mut other, mut other_rcache) =
+                (Cpu::default(), Frame::new_boxed(), ffi::RetCache::new_boxed());
             // SAFETY: this thread's, and left before `with_run`'s are freed. The lock is
             // taken for reading a second time, as a nested quantum takes it.
-            let nested = unsafe { Run::new(&raw mut cpu, outer.tlb, outer.asbestos, &raw mut *other) };
+            let nested = unsafe {
+                Run::new(&raw mut cpu, outer.tlb, outer.asbestos, &raw mut *other, &raw mut *other_rcache, true)
+            };
             assert!(!outer.block_cache_stale());
             nested.drop_stale_blocks();
             for (first, second) in [(outer, &nested), (&nested, outer)] {
-                // SAFETY: the quantum's frames, with no gadget running.
+                // SAFETY: the quantum's caches, with no gadget running.
                 unsafe {
-                    (*first.frame).ret_cache[3] = 1;
-                    (*second.frame).ret_cache[3] = 1;
+                    (*first.rcache).entries[3] = 1;
+                    (*second.rcache).entries[3] = 1;
                 }
                 outer.asbestos.invalidate_gen.fetch_add(1, Ordering::Relaxed);
                 for run in [first, second] {
@@ -889,20 +936,20 @@ mod tests {
                     run.drop_stale_blocks();
                     assert!(!run.block_cache_stale());
                     // SAFETY: as above.
-                    assert_eq!(unsafe { (*run.frame).ret_cache[3] }, 0);
+                    assert_eq!(unsafe { (*run.rcache).entries[3] }, 0);
                 }
             }
 
             // Nor does the count of one address space about the blocks of another.
             // SAFETY: as above.
             unsafe {
-                (*nested.frame).ret_cache[3] = 1;
-                (*nested.frame).ret_cache_space += 1;
+                (*nested.rcache).entries[3] = 1;
+                (*nested.rcache).space += 1;
             }
             assert!(nested.block_cache_stale() && !outer.block_cache_stale());
             nested.drop_stale_blocks();
             // SAFETY: as above.
-            assert_eq!(unsafe { (*nested.frame).ret_cache[3] }, 0);
+            assert_eq!(unsafe { (*nested.rcache).entries[3] }, 0);
             nested.leave(INT_NONE);
         });
     }
@@ -947,9 +994,9 @@ mod tests {
 
     #[test]
     fn the_cache_slot_spreads_the_blocks_a_program_actually_has() {
-        // Blocks are a few instructions apart, and that is what has to spread:
-        // the slot is the low twelve bits of the pc exclusive-ored with the
-        // next twelve, so consecutive blocks land in consecutive slots.
+        // Every 4-byte-aligned instruction in a 16 KiB region lands in a
+        // distinct slot: `(ip >> 2) ^ (ip >> 14)` uses all 4096 slots instead
+        // of leaving 75% unreachable on 4-byte-aligned AArch64 code.
         let size = ffi::FIBER_CACHE_SIZE as u64;
         assert_eq!(size, 4096);
         for ip in [0u64, 0x1000, 0x4000_0000, 0xdead_beef] {
@@ -958,19 +1005,15 @@ mod tests {
         let near: std::collections::BTreeSet<usize> =
             (0..64).map(|i| cache_slot(0x40_0000 + i * 16)).collect();
         assert_eq!(near.len(), 64, "sixty-four nearby blocks, sixty-four slots");
+        let full: std::collections::BTreeSet<usize> =
+            (0..size).map(|i| cache_slot(0x40_0000 + i * 4)).collect();
+        assert_eq!(full.len(), size as usize, "all 4096 slots reachable for consecutive instructions");
 
-        // A stride of exactly 2^24 **does** alias to one slot, and that is a
-        // real property of this hash rather than an oversight to fix: the two
-        // halves being exclusive-ored are twelve bits apart, so a stride that
-        // is a multiple of 2^24 leaves both unchanged. It is written down
-        // because the first version of this test asserted the opposite and
-        // failed -- nothing a guest does walks 16 MB at a time in the
-        // instruction stream, where a page-granular walk (which is what the
-        // *TLB*'s hash defends against, twelve bits apart there too) happens
-        // constantly.
-        let aliasing = 1u64 << 24;
+        // A stride of 2^26 (64 MiB) aliases because bits [13:2] and [25:14]
+        // are both unchanged.
+        let aliasing = 1u64 << 26;
         let same: std::collections::BTreeSet<usize> = (0..8)
-            .map(|i| cache_slot(0x100_0000 + i * aliasing))
+            .map(|i| cache_slot(0x400_0000 + i * aliasing))
             .collect();
         assert_eq!(same.len(), 1);
     }

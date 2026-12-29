@@ -11,5 +11,6 @@ crate-type = ["rlib"]
 [dependencies]
 fs-pollset = { path = "../../fs/pollset" }
 kernel-errno = { path = "../errno" }
+util-plain = { path = "../../util/plain" }
 libc.workspace = true
 rustix.workspace = true

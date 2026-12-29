@@ -460,7 +460,7 @@ fn tee_copies_without_consuming() {
     let (r1, w1) = pair();
     let (r2, w2) = pair();
     assert!(w1.write(b"hello", true).count > 0);
-    assert_eq!(r1.tee(&w2, 5, true), 5);
+    assert_eq!(r1.tee(&w2, 5, true, true), Written::from(5));
     // Both ends have it.
     let mut a = [0u8; 8];
     let mut b = [0u8; 8];
@@ -475,19 +475,19 @@ fn tee_refuses_the_things_a_real_kernel_refuses() {
     let (r1, w1) = pair();
     let (r2, w2) = pair();
     // Both ends of one pipe.
-    assert_eq!(r1.tee(&w1, 4, true), EINVAL);
-    // The wrong direction on either side.
-    assert_eq!(w1.tee(&w2, 4, true), EINVAL);
-    assert_eq!(r1.tee(&r2, 4, true), EINVAL);
+    assert_eq!(r1.tee(&w1, 4, true, true), Written::from(EINVAL));
+    // The wrong direction on either side -> EBADF (Linux `SYSCALL_DEFINE4(tee)`).
+    assert_eq!(w1.tee(&w2, 4, true, true), Written::from(EBADF));
+    assert_eq!(r1.tee(&r2, 4, true, true), Written::from(EBADF));
 }
 
 #[test]
 fn tee_of_an_empty_pipe_says_so() {
     let (r1, w1) = pair();
     let (_r2, w2) = pair();
-    assert_eq!(r1.tee(&w2, 4, true), EAGAIN);
+    assert_eq!(r1.tee(&w2, 4, true, true), Written::from(EAGAIN));
     drop(w1);
-    assert_eq!(r1.tee(&w2, 4, true), 0, "end of file, not an error");
+    assert_eq!(r1.tee(&w2, 4, true, true), Written::from(0), "end of file, not an error");
 }
 
 #[test]
@@ -496,7 +496,7 @@ fn tee_is_bounded_by_both_pipes() {
     let (_r2, w2) = pair();
     w2.set_capacity(4096, false);
     write(&w1, 8192);
-    assert_eq!(r1.tee(&w2, 8192, true), 4096, "what the destination holds");
+    assert_eq!(r1.tee(&w2, 8192, true, true), Written::from(4096), "what the destination holds");
 }
 
 #[test]
@@ -507,12 +507,12 @@ fn tee_keeps_a_record_a_record() {
     let (r2, w2) = pair();
     write(&w1, 10);
     write(&w1, 20);
-    assert_eq!(r1.tee(&w2, 100, true), 30);
+    assert_eq!(r1.tee(&w2, 100, true, true), Written::from(30));
     assert_eq!(read(&r2, 100), 10, "one record per read, in a plain pipe");
     assert_eq!(read(&r2, 100), 20);
     // And a record cut by the length asked for is a shorter record.
     let (r3, w3) = pair();
-    assert_eq!(r1.tee(&w3, 15, true), 15);
+    assert_eq!(r1.tee(&w3, 15, true, true), Written::from(15));
     assert_eq!(read(&r3, 100), 10);
     assert_eq!(read(&r3, 100), 5);
 }
@@ -523,7 +523,7 @@ fn tee_into_a_pipe_with_no_readers_is_epipe() {
     let (r2, w2) = pair();
     assert!(w1.write(b"x", true).count > 0);
     drop(r2);
-    assert_eq!(r1.tee(&w2, 4, true), EPIPE);
+    assert_eq!(r1.tee(&w2, 4, true, true), Written { count: EPIPE, broken: true });
 }
 
 #[test]

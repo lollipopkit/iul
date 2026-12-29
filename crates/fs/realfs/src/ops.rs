@@ -308,7 +308,13 @@ fn make_socket_node(mount: &ffi::mount, path: &CStr, perms: u32) -> c_int {
     };
     if via_rename {
         let from = std::ffi::OsStr::from_bytes(bind_at);
-        if let Err(e) = rx(fs::renameat(root, from, root, at_path(path))) {
+        if let Err(e) = rx(fs::renameat_with(
+            root,
+            from,
+            root,
+            at_path(path),
+            fs::RenameFlags::NOREPLACE,
+        )) {
             // The node exists under the short name and nothing will ever look
             // for it, so it has to go: leaving it turns a failed `bind` into
             // a file in the guest's tree.

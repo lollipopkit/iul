@@ -416,7 +416,8 @@ pub(crate) fn map_file_pages(
     // it counted for good, which refuses another seal; asked before, one that was not
     // counted would take another's place.
     let sharing = if flags & ffi::MMAP_SHARED != 0 {
-        pagetable::Sharing::Shared { may_write: shared_may_write(fd) }
+        let may_write = memfdcalls::take_shared_may_write(fd).unwrap_or_else(|| shared_may_write(fd));
+        pagetable::Sharing::Shared { may_write }
     } else {
         pagetable::Sharing::Private
     };

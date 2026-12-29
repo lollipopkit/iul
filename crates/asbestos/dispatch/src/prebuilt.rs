@@ -75,20 +75,21 @@ pub(super) unsafe fn name_the_faulting_instruction(frame: *mut Frame, tlb: *mut 
 // prebuilt call leaked its frames when it exited; the `Box`es go with the
 // thread-local now.
 thread_local! {
-    static NESTED_FRAMES: std::cell::RefCell<Vec<Box<Frame>>> =
+    static NESTED_FRAMES: std::cell::RefCell<Vec<(Box<Frame>, Box<ffi::RetCache>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The frame for nesting `depth` (1 or more), made on first use. The address
-/// is stable for the life of the thread: a `Box` does not move when the
-/// vector holding it grows.
-pub(super) fn nested_frame(depth: u32) -> *mut Frame {
+/// The frame and return cache for nesting `depth` (1 or more), made on first
+/// use. Both addresses are stable for the life of the thread: a `Box` does not
+/// move when the vector holding it grows.
+pub(super) fn nested_frame(depth: u32) -> (*mut Frame, *mut ffi::RetCache) {
     NESTED_FRAMES.with(|f| {
         let mut v = f.borrow_mut();
         while v.len() < depth as usize {
-            v.push(Frame::new_boxed());
+            v.push((Frame::new_boxed(), ffi::RetCache::new_boxed()));
         }
-        &raw mut *v[depth as usize - 1]
+        let (frame, rcache) = &mut v[depth as usize - 1];
+        (&raw mut **frame, &raw mut **rcache)
     })
 }
 

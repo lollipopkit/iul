@@ -71,16 +71,11 @@ impl SpaceMut<'_> {
                 anonbudget::anon_pages_sub(self.space().promised(start, pages));
             }
         }
-        let mut replaced = false;
-        for page in start..start + pages {
-            // Replaced, and not given back to the address space, so the hole
-            // search's hint stays where it is: moving it here sent the next
-            // `mmap(NULL)` back over everything below a `MAP_FIXED`.
-            replaced |= self.clear_page(page);
-            let at = ((page - start) << ffi::PAGE_BITS) as usize + offset;
-            let was = self.put(page, Arc::clone(&data), at, flags);
-            debug_assert!(was.is_none(), "cleared above");
-        }
+        // Clear any existing mappings in-place without moving `mmap_hint`
+        // (moving it on `MAP_FIXED` sent later `mmap(NULL)` back over earlier
+        // mappings), then populate leaf-by-leaf in a single pass.
+        let replaced = self.clear_mapped_range(start, pages);
+        tree::put_range(self.root, self.pgdir_used, start, pages, &data, offset, flags);
         if replaced {
             self.changed();
         }
@@ -159,16 +154,32 @@ impl SpaceMut<'_> {
         }
         self.remove_reservations(start, pages);
 
-        let mut any = false;
-        let mut page = start;
-        while page < start + pages {
-            any |= self.clear_page(page);
-            self.space().next_page(&mut page);
-        }
+        let any = self.clear_mapped_range(start, pages);
         // An `mmap` unmaps where it is going to map, and there is mostly nothing.
         if any {
             self.changed();
         }
+    }
+
+    /// Clear mapped entries in `[start, start + pages)` leaf by leaf, batching
+    /// the anonymous-page budget refund into a single atomic subtraction.
+    fn clear_mapped_range(&mut self, start: u64, pages: u64) -> bool {
+        let asbestos = self.asbestos;
+        let mut uncharged: u64 = 0;
+        let any = tree::clear_range(self.root, start, pages, |page, flags| {
+            if flags & ffi::P_CODE != 0
+                && let Some(asbestos) = asbestos
+            {
+                asbestos.invalidate_page(page);
+            }
+            if charged(flags) {
+                uncharged += 1;
+            }
+        });
+        if uncharged > 0 {
+            anonbudget::anon_pages_sub(uncharged);
+        }
+        any
     }
 
     /// `first..=last` has been given back to the address space: the search for
@@ -648,10 +659,13 @@ impl SpaceMut<'_> {
     /// copy-on-write -- `fork`. Two views, so two write locks: this one's entries
     /// gain `P_COW`.
     pub fn copy_on_write_into(&mut self, dst: &mut SpaceMut<'_>, start: u64, pages: u64) {
+        let dst_empty = dst.space().is_hole(start, pages);
         let src = self.space();
         let mut anon_copied: u64 = 0;
         for (page, entry) in src.mapped(start, pages) {
-            dst.clear_page(page);
+            if !dst_empty {
+                dst.clear_page(page);
+            }
             let flags = entry.flags();
             // MADV_DONTFORK: the child has nothing here at all.
             if flags & ffi::P_DONTFORK != 0 {

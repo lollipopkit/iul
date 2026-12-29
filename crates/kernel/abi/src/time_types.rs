@@ -71,24 +71,6 @@ const _: () = {
 pub type rlim_t_ = qword_t;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct rlimit_ {
-    pub cur: rlim_t_,
-    pub max: rlim_t_,
-}
-const _: () = {
-    assert!(std::mem::size_of::<rlimit_>() == 16, "Size of rlimit_");
-    assert!(std::mem::align_of::<rlimit_>() == 8, "Alignment of rlimit_");
-    assert!(
-        std::mem::offset_of!(rlimit_, cur) == 0,
-        "Offset of field: rlimit_::cur"
-    );
-    assert!(
-        std::mem::offset_of!(rlimit_, max) == 8,
-        "Offset of field: rlimit_::max"
-    );
-};
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
 pub struct rusage_ {
     pub utime: timeval_,
     pub stime: timeval_,

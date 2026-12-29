@@ -24,7 +24,7 @@
 #![allow(non_camel_case_types)]
 
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering,
+    AtomicI32, AtomicI64, AtomicU32, Ordering,
 };
 
 use crate::{
@@ -258,22 +258,6 @@ pub struct fd {
     /// What this description holds of its inode's `writers`, so that close can
     /// give it back: a write-capable open took one, an exec took a denial.
     pub holds_write_access: bool,
-    /// The other half of that: an exec's denial.
-    ///
-    /// **Atomic, unlike `holds_write_access` beside it**, and the difference is
-    /// this struct's stated criterion rather than a preference. That one is
-    /// written by `generic_open` on the construction path, which holds the only
-    /// pointer there is. This one is written by `crates/kernel/execcalls`'
-    /// `checked_for_exec`, which runs on two kinds of descriptor: a fresh one
-    /// it opened, and -- for `execveat(fd, "", AT_EMPTY_PATH)` -- **the
-    /// caller's**, which is published and can be shared by a `dup` or a `fork`.
-    /// Two threads exec'ing one descriptor both stored to this byte.
-    ///
-    /// The value cannot be wrong (both stores write `true`, and the reader is
-    /// `fd_finalize` at a strong count of zero, which cannot run while
-    /// `from_descriptor`'s own `fd_retain` is held), so nothing was observed.
-    /// It is a data race all the same, and one byte of `AtomicBool` is free.
-    pub denies_write: AtomicBool,
     /// Whether the open that made this description created the file — Linux's
     /// `FMODE_CREATED`, which `fcntl(F_CREATED_QUERY)` reports.
     pub created: bool,
@@ -437,15 +421,6 @@ impl fd {
         self.offset.store(v, Ordering::Relaxed);
     }
 
-    pub fn denies_write(&self) -> bool {
-        self.denies_write.load(Ordering::Relaxed)
-    }
-    /// Record that this description holds an inode's write denial, so that
-    /// `fd_finalize` gives it back.
-    pub fn set_denies_write(&self, v: bool) {
-        self.denies_write.store(v, Ordering::Relaxed);
-    }
-
     /// The mount this was opened through, if it has one.
     ///
     /// Safe because a description **holds a reference** on its mount: taken
@@ -462,6 +437,11 @@ impl fd {
     /// The inode this was opened on, if its filesystem has an inode table.
     pub fn inode(&self) -> Option<&inode_data> {
         self.inode.as_deref()
+    }
+
+    /// A counted reference to the inode this was opened on.
+    pub fn inode_arc(&self) -> Option<std::sync::Arc<inode_data>> {
+        self.inode.clone()
     }
 
     /// The driver's state for the description, if it is a `T`.

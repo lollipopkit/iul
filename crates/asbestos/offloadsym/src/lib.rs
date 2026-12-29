@@ -153,7 +153,8 @@ pub unsafe extern "C" fn nsym_set_ret(ctx: *mut ffi::nsym_ctx, v: u64) {
 /// leave it pointing at the wrong page.
 ///
 /// # Safety
-/// `buf` addresses `len` writable bytes.
+/// `ctx` is null or points to the running guest's live `nsym_ctx` with a live
+/// `tlb`; when `len > 0`, `buf` addresses `len` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsym_read(
     ctx: *mut ffi::nsym_ctx,
@@ -161,6 +162,15 @@ pub unsafe extern "C" fn nsym_read(
     buf: *mut c_void,
     len: usize,
 ) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    if buf.is_null() {
+        return false;
+    }
     // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` writable bytes.
     let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
     let buf = buf.cast::<u8>();
@@ -182,7 +192,8 @@ pub unsafe extern "C" fn nsym_read(
 /// `buf` into guest memory. False on a fault.
 ///
 /// # Safety
-/// `buf` addresses `len` readable bytes.
+/// `ctx` is null or points to the running guest's live `nsym_ctx` with a live
+/// `tlb`; when `len > 0`, `buf` addresses `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsym_write(
     ctx: *mut ffi::nsym_ctx,
@@ -190,6 +201,15 @@ pub unsafe extern "C" fn nsym_write(
     buf: *const c_void,
     len: usize,
 ) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    if buf.is_null() {
+        return false;
+    }
     // SAFETY: the caller's contract: `ctx` is the running guest's, `buf` is `len` readable bytes.
     let tlb = unsafe { emu_tlb::access::Tlb::new((*ctx).tlb) };
     let buf = buf.cast::<u8>();

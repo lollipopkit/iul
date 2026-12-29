@@ -235,16 +235,32 @@ fn attach(fd: &mut fs_fdobj::NewFd, end: Box<pipe::End>) {
 /// because it is the same pipe.
 fn pipe_fd_reopen(fd: &ffi::fd, flags: c_int) -> Result<ffi::FdOwned, c_int> {
     let end = end_of(fd).ok_or(pipe::EBADF as c_int)?;
+    let path_only = flags as u32 & ffi::O_PATH_ != 0;
     let acc = flags as u32 & ffi::O_ACCMODE_;
-    let (reading, writing) = match acc {
-        a if a == ffi::O_WRONLY_ => (false, true),
-        a if a == ffi::O_RDWR_ => (true, true),
-        _ => (true, false),
+    let (reading, writing) = if path_only {
+        // `O_PATH` references the pipe without adding a reader or writer, so
+        // closing all real ends still delivers EOF / EPIPE.
+        (false, false)
+    } else {
+        match acc {
+            a if a == ffi::O_WRONLY_ => (false, true),
+            a if a == ffi::O_RDWR_ => (true, true),
+            _ => (true, false),
+        }
     };
     let mut new = fs_adhoc::adhoc_new(pipe_fdops(), fs_adhoc::Kind::Pipe);
     new.stat = fd.stat;
-    new.set_flags(acc);
-    attach(&mut new, Box::new(end.reopen(reading, writing)));
+    let keep = if path_only {
+        ffi::O_PATH_
+    } else {
+        acc | (flags as u32 & (ffi::O_NONBLOCK_ | ffi::O_DIRECT_))
+    };
+    new.set_flags(keep);
+    let reopened = end.reopen(reading, writing);
+    if !path_only && writing && flags as u32 & ffi::O_DIRECT_ != 0 {
+        reopened.set_packet_mode(true);
+    }
+    attach(&mut new, Box::new(reopened));
     Ok(new.into_owned())
 }
 
@@ -370,17 +386,15 @@ pub fn sys_tee(in_fd: c_int, out_fd: c_int, len: u64, flags: u32) -> Result<i64,
         return Ok(0);
     }
     let (Some(i), Some(o)) = (fs_fdobj::f_get(in_fd), fs_fdobj::f_get(out_fd)) else {
-        return Err(Errno::EINVAL);
+        return Err(Errno::EBADF);
     };
     let (Some(ie), Some(oe)) = (end_of(&i), end_of(&o)) else {
         return Err(Errno::EINVAL);
     };
-    let nonblock = flags & 2 != 0 || nonblocking(&i) || nonblocking(&o);
-    // `tee` answers a byte count or a negative errno. The `as c_int` that
-    // used to be here was the return type doing the narrowing; the dispatcher
-    // narrows syscall 77 to 32 bits either way, so dropping it changes nothing
-    // a guest sees.
-    Errno::split(ie.tee(oe, len as usize, nonblock) as i64)
+    // Linux's `do_tee` (`fs/splice.c`) combines both descriptors' `O_NONBLOCK`
+    // flags into `SPLICE_F_NONBLOCK` before waiting on either pipe.
+    let nonblock = (flags & 2 != 0) || nonblocking(&i) || nonblocking(&o);
+    Errno::split(written(ie.tee(oe, len as usize, nonblock, nonblock)) as i64)
 }
 
 #[cfg(test)]

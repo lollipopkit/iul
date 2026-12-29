@@ -115,6 +115,9 @@ struct Overrun {
     /// And into the one before, which is the last *taken* while that one is
     /// pending.
     last: c_int,
+    /// Set by [`Retired::destroy`] so a direct overdue callback in [`Timers::set`]
+    /// racing with `delete`/`clear` never fires after retirement finishes.
+    retired: bool,
 }
 
 impl Armed {
@@ -143,6 +146,9 @@ impl util_timer::Expire for Armed {
         };
         // `DELAYTIMER_MAX`, where the count stays: `i32::MAX` on Linux.
         let mut o = self.lock();
+        if o.retired {
+            return;
+        }
         let merged = c_int::try_from(u64::from(o.current.max(0) as u32).saturating_add(count))
             .unwrap_or(c_int::MAX);
         if o.sent && (notify.amend)(&self.saying(merged)) {
@@ -151,7 +157,7 @@ impl util_timer::Expire for Armed {
         }
         // One of them is the signal itself; subtract before saturating to `i32::MAX`.
         let overrun = c_int::try_from(count.saturating_sub(1)).unwrap_or(c_int::MAX);
-        *o = Overrun { sent: true, current: overrun, last: o.current };
+        *o = Overrun { sent: true, current: overrun, last: o.current, retired: false };
         (notify.send)(&self.saying(o.current));
     }
 }
@@ -171,9 +177,12 @@ struct Retired(Slot);
 
 impl Retired {
     /// Waits for an expiry in flight, which is also what drops the
-    /// notification: the timer owns it.
+    /// notification: the timer owns it. Also marks `armed` retired under its
+    /// overrun lock so a concurrent direct overdue delivery in [`Timers::set`]
+    /// either completes before this returns or sees `retired` and skips.
     fn destroy(self) {
         util_timer::timer_free(self.0.handle);
+        self.0.armed.lock().retired = true;
     }
 }
 
@@ -248,8 +257,9 @@ impl Timers {
 
     /// Arm, re-arm or disarm. `absolute` is `TIMER_ABSTIME`.
     pub fn set(&self, id: c_int, absolute: bool, spec: Spec, old: &mut Spec) -> c_int {
-        self.with(id, |slot| {
+        let res = self.with(id, |slot| {
             let mut spec = spec;
+            let mut overdue_now: Option<(Arc<Armed>, u64)> = None;
             // Not `&& !is_zero`: a zero with `TIMER_ABSTIME` is a deadline at
             // the epoch, not a disarm -- measured, a real kernel's
             // `timer_gettime` still answers armed after it. `timerfd` is the
@@ -257,13 +267,42 @@ impl Timers {
             if absolute {
                 // Against the same clock the timer runs on, which is why the
                 // slot remembers it: the service takes a relative value.
-                spec.value = until(spec.value, util_timer::now(slot.clockid));
+                let left = subtract(spec.value, util_timer::now(slot.clockid));
+                let late_ns = -(i128::from(left.sec) * 1_000_000_000 + i128::from(left.nsec));
+                if late_ns >= 0 && !is_zero(spec.interval) {
+                    let interval_ns = u128::try_from(
+                        i128::from(spec.interval.sec) * 1_000_000_000 + i128::from(spec.interval.nsec),
+                    )
+                    .unwrap_or(0);
+                    let (count, next_ns) = util_timer::overdue(late_ns as u128, interval_ns);
+                    spec.value = Timespec {
+                        sec: (next_ns / 1_000_000_000) as i64,
+                        nsec: (next_ns % 1_000_000_000) as i64,
+                    };
+                    overdue_now = Some((Arc::clone(&slot.armed), count));
+                } else {
+                    spec.value = until_from_diff(left);
+                }
             }
             // Keep any in-flight signal's overrun intact so `timer_getoverrun`
             // and subsequent expirations while it is still pending match Linux.
-            util_timer::timer_set(slot.handle, spec, Some(old))
-        })
-        .unwrap_or(EINVAL)
+            let rc = util_timer::timer_set(slot.handle, spec, Some(old));
+            (rc, overdue_now)
+        });
+        match res {
+            Some((rc, overdue_now)) => {
+                // Deliver overdue expirations *after* releasing `self.slots` so
+                // signal delivery never runs under the timer-table lock.
+                if rc == 0
+                    && let Some((armed, count)) = overdue_now
+                {
+                    use util_timer::Expire;
+                    armed.expired(count);
+                }
+                rc
+            }
+            None => EINVAL,
+        }
     }
 
     pub fn get(&self, id: c_int, out: &mut Spec) -> c_int {
@@ -337,13 +376,17 @@ fn is_zero(t: Timespec) -> bool {
 /// 2026-09-29, so a deadline of exactly now came out as zero and disarmed the
 /// timer it was arming; one already past came out negative and fired, which is
 /// right, and a nanosecond is the same answer for both.
-fn until(at: Timespec, now: Timespec) -> Timespec {
-    let left = subtract(at, now);
+fn until_from_diff(left: Timespec) -> Timespec {
     if left.sec < 0 || is_zero(left) {
         Timespec { sec: 0, nsec: 1 }
     } else {
         left
     }
+}
+
+#[cfg(test)]
+fn until(at: Timespec, now: Timespec) -> Timespec {
+    until_from_diff(subtract(at, now))
 }
 
 fn subtract(a: Timespec, b: Timespec) -> Timespec {

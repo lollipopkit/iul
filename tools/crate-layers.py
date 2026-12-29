@@ -38,8 +38,8 @@ started waiting to cover something else.
 Run by hand, or as `tools/checks.sh crate_layers`.
 """
 
-import re
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -101,12 +101,13 @@ def crates():
     """name -> (layer, directory), for every workspace crate."""
     out = {}
     for manifest in manifests():
-        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"', manifest.read_text())
+        data = tomllib.loads(manifest.read_text())
+        name = data.get("package", {}).get("name")
         if not name:
             continue
         group = group_of(manifest)
         assert group in LAYER, f"{manifest}: unknown group {group!r}"
-        out[name.group(1)] = (LAYER[group], group)
+        out[name] = (LAYER[group], group)
     return out
 
 
@@ -126,18 +127,27 @@ def group_of(manifest):
 
 
 def deps(manifest):
-    """The `[dependencies]` names, without dev- or build-dependencies.
+    """Normal `[dependencies]` package names (including renamed `package = ...`
+    and `[target.*.dependencies]`), without dev- or build-dependencies.
 
     Only the normal ones: a dev-dependency is allowed to point anywhere, which
     is what lets a leaf crate's test link `iul` for the gadgets.
     """
-    text = manifest.read_text()
-    if "[dependencies]" not in text:
-        return []
-    section = text.split("[dependencies]", 1)[1]
-    for stop in ("[dev-dependencies]", "[build-dependencies]", "\n[features]", "\n[target"):
-        section = section.split(stop, 1)[0]
-    return [m.group(1) for m in re.finditer(r"(?m)^([\w-]+)\s*=", section)]
+    data = tomllib.loads(manifest.read_text())
+    tables = [data.get("dependencies", {})]
+    for target_cfg in data.get("target", {}).values():
+        if isinstance(target_cfg, dict):
+            tables.append(target_cfg.get("dependencies", {}))
+    out = []
+    for table in tables:
+        if not isinstance(table, dict):
+            continue
+        for key, spec in table.items():
+            if isinstance(spec, dict) and isinstance(spec.get("package"), str):
+                out.append(spec["package"])
+            else:
+                out.append(key)
+    return out
 
 
 def main():
@@ -147,10 +157,10 @@ def main():
     edges = 0
 
     for manifest in manifests():
-        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"', manifest.read_text())
+        data = tomllib.loads(manifest.read_text())
+        name = data.get("package", {}).get("name")
         if not name:
             continue
-        name = name.group(1)
         here, _ = known[name]
         for dep in deps(manifest):
             if dep not in known:

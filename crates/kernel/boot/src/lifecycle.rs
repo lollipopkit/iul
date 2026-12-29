@@ -51,7 +51,7 @@ impl Drop for Partial {
 /// from `ENOMEM`, and a fork must report which, so "null on failure" was never
 /// enough. Nothing in C names either function, so neither needs the encoding.
 pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstarted, Errno> {
-    let mut task = unsafe { taskcalls::task_create_(parent) }?;
+    let mut task = unsafe { taskcalls::task_create_fresh(parent) }?;
     let ptr = task.as_ptr();
     {
         let t = task.get_mut();

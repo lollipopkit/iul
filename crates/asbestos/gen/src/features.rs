@@ -48,6 +48,7 @@ gadgets! {
 }
 
 /// Decode one instruction of a feature, or `None` if it is not one.
+#[cfg(test)]
 pub(crate) fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     match (insn >> 25) & 0xf {
         0b0100 | 0b0110 | 0b1100 | 0b1110 => lrcpc(g, insn),
@@ -71,7 +72,7 @@ pub(crate) fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
 ///
 /// A fault goes through the same load and store gadgets as any other access, so
 /// `fault_code_pc` is recorded by the shared exit.
-fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
+pub(crate) fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
     let size = insn >> 30;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
@@ -124,7 +125,7 @@ fn lrcpc(g: &mut Gen, insn: u32) -> Option<c_int> {
 // SIMD and floating point
 // ---------------------------------------------------------------------------
 
-fn simd_fp(g: &mut Gen, insn: u32) -> Option<c_int> {
+pub(crate) fn simd_fp(g: &mut Gen, insn: u32) -> Option<c_int> {
     // FJCVTZS Wd, Dn (FEAT_JSCVT): `0 0 0 11110 01 1 11 110 000000 Rn Rd`.
     if insn & 0xffff_fc00 == 0x1e7e_0000 {
         g.slow_call(asbestos_features::slow::slow_fjcvtzs, insn as u64);
@@ -289,7 +290,7 @@ fn rdm(g: &mut Gen, insn: u32) -> Option<c_int> {
 /// The system-class encodings: `CFINV`, `XAFLAG` and `AXFLAG` (`MSR
 /// (immediate)` with `op1` 0, `CRm` 0 and `Rt` 31, told apart by `op2`), the DIT
 /// moves, and the persistent-memory cache operations.
-fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
+pub(crate) fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
     let rt = (insn & 0x1f) as u64;
     let gadget = match insn {
         0xd500_401f => gadget_flagm_cfinv,
@@ -329,7 +330,7 @@ fn system(g: &mut Gen, insn: u32) -> Option<c_int> {
 
 /// `SETF8`/`SETF16` (`0 0 1 11010000 000000 0 sz 0 0 10 Rn 0 1101`) and `RMIF`
 /// (`1 0 1 11010000 imm6 00001 Rn 0 mask`).
-fn flagm_reg(g: &mut Gen, insn: u32) -> Option<c_int> {
+pub(crate) fn flagm_reg(g: &mut Gen, insn: u32) -> Option<c_int> {
     let rn = ((insn >> 5) & 0x1f) as u64;
     if insn & 0xffff_bc1f == 0x3a00_080d {
         g.start(gadget_flagm_setf, rn | (((insn >> 14) & 1) as u64) << 8);

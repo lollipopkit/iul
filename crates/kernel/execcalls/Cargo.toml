@@ -15,6 +15,7 @@ kernel-futexcalls = { path = "../futexcalls" }
 util-errno = { path = "../../util/errno" }
 kernel-vdso = { path = "../vdso" }
 fs-generic = { path = "../../fs/generic" }
+fs-perm = { path = "../../fs/perm" }
 kernel-pids = { path = "../pids" }
 util-logline = { path = "../../util/logline" }
 util-signpost = { path = "../../util/signpost" }

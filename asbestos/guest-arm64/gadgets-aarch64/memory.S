@@ -80,7 +80,8 @@
 /* What is moved, between its place and _value, where a store has it already, or q0. */
 .macro take_vector
     ubfx x12, _ops, #40, #8
-    ldr q0, [_cpu, x12, lsl #4]
+    add x12, _cpu, x12, lsl #4
+    ldr q0, [x12]
 .endm
 .macro put_value
     ubfx x12, _ops, #40, #8
@@ -88,7 +89,8 @@
 .endm
 .macro put_vector
     ubfx x12, _ops, #40, #8
-    str q0, [_cpu, x12, lsl #4]
+    add x12, _cpu, x12, lsl #4
+    str q0, [x12]
 .endm
 
 .macro load_value id, bits, insn, reg
@@ -186,8 +188,10 @@ make_access store, vector, x10, str_b,       8, str,   b0, 0
         ldr x14, [_cpu, x12, lsl #3]
         ldr x15, [_cpu, x13, lsl #3]
     .else
-        ldr q0, [_cpu, x12, lsl #4]
-        ldr q1, [_cpu, x13, lsl #4]
+        add x12, _cpu, x12, lsl #4
+        add x13, _cpu, x13, lsl #4
+        ldr q0, [x12]
+        ldr q1, [x13]
     .endif
 .endm
 .macro put_pair kind
@@ -197,8 +201,10 @@ make_access store, vector, x10, str_b,       8, str,   b0, 0
         str x14, [_cpu, x12, lsl #3]
         str _value, [_cpu, x13, lsl #3]
     .else
-        str q0, [_cpu, x12, lsl #4]
-        str q1, [_cpu, x13, lsl #4]
+        add x12, _cpu, x12, lsl #4
+        add x13, _cpu, x13, lsl #4
+        str q0, [x12]
+        str q1, [x13]
     .endif
 .endm
 
@@ -363,6 +369,52 @@ make_interleaved_group 2, 128, 256
 make_interleaved_group 3, 192, 384
 make_interleaved_group 4, 256, 512
 
+/*
+ * Multi-register contiguous SIMD loads and stores: LD1/ST1 over 2, 3 or 4
+ * contiguous registers (`rt + regs <= 32`) in a single TLB lookup.
+ * Code stream: [gadget][ops: base, -, vector(rt)/2, -]
+ */
+.macro make_multi_ld1 n, suf, arr, bits
+.gadget ld1_\n\()\suf
+    first
+    mov _addr, _value
+    load_prep \bits, ld1_\n\()\suf
+    whole_host
+    .if \n == 2
+        ld1 {v0.\arr, v1.\arr}, [_host]
+    .elseif \n == 3
+        ld1 {v0.\arr, v1.\arr, v2.\arr}, [_host]
+    .else
+        ld1 {v0.\arr, v1.\arr, v2.\arr, v3.\arr}, [_host]
+    .endif
+    put_vregs \n
+    gret
+    load_slow \bits, ld1_\n\()\suf
+
+.gadget st1_\n\()\suf
+    first
+    mov _addr, _value
+    store_prep \bits, st1_\n\()\suf
+    take_vregs \n
+    whole_host
+    .if \n == 2
+        st1 {v0.\arr, v1.\arr}, [_host]
+    .elseif \n == 3
+        st1 {v0.\arr, v1.\arr, v2.\arr}, [_host]
+    .else
+        st1 {v0.\arr, v1.\arr, v2.\arr, v3.\arr}, [_host]
+    .endif
+    store_done \bits, st1_\n\()\suf
+    gret
+    store_slow \bits, st1_\n\()\suf
+.endm
+make_multi_ld1 2, d, 1d,  128
+make_multi_ld1 3, d, 1d,  192
+make_multi_ld1 4, d, 1d,  256
+make_multi_ld1 2, q, 16b, 256
+make_multi_ld1 3, q, 16b, 384
+make_multi_ld1 4, q, 16b, 512
+
 /* The upper half of a vector register, for the forms that are of 64 bits. */
 .gadget clear_upper
     add x8, _cpu, _ops
@@ -370,16 +422,50 @@ make_interleaved_group 4, 256, 512
     gret
 
 /*
- * ADRP Xd and LDR Xt, [Xd, #imm] after it: a global. Both addresses are known when
- * the block is compiled.
+ * ADRP Xd and LDR Xt/Wt, [Xd, #imm] after it: a global. Both addresses are
+ * known when the block is compiled.
  * Code stream: [gadget][ops: where Xd is, and Xt as what is moved][Xd][the address]
  */
-.gadget fused_adrp_ldr64
+.macro make_fused_adrp_ldr name, bits, insn, reg
+.gadget fused_adrp_\name
     ldp x12, _addr, [_pc], #16
     str x12, [_cpu, w22, uxtw]
-    load_value fused_adrp_ldr64, 64, ldr, x10
+    load_value fused_adrp_\name, \bits, \insn, \reg
     gret
-    load_slow 64, fused_adrp_ldr64
+    load_slow \bits, fused_adrp_\name
+.endm
+make_fused_adrp_ldr ldr64, 64, ldr,   x10
+make_fused_adrp_ldr ldr32, 32, ldr,   w10
+make_fused_adrp_ldr ldrsw, 32, ldrsw, x10
+make_fused_adrp_ldr ldr16, 16, ldrh,  w10
+make_fused_adrp_ldr ldr8,   8, ldrb,  w10
+
+/*
+ * ADRP Xd, #page followed by ADD Xm, Xd, #imm (Xm != Xd).
+ * Code stream: [gadget][ops: where Xd is, -, where Xm is, -][Xd][Xm]
+ */
+.gadget fused_adrp_add
+    ldp x12, _value, [_pc], #16
+    str x12, [_cpu, w22, uxtw]
+    result
+
+/*
+ * PC-relative LDR literal in a single gadget (no TEMP intermediate).
+ * Code stream: [gadget][ops: -, -, dest, -][target address]
+ */
+.macro make_literal name, kind, bits, insn, reg
+.gadget literal_\name
+    ldr _addr, [_pc], #8
+    load_\kind literal_\name, \bits, \insn, \reg
+    gret
+    load_slow \bits, literal_\name
+.endm
+make_literal 32, value,   32, ldr,   w10
+make_literal 64, value,   64, ldr,   x10
+make_literal sw, value,   32, ldrsw, x10
+make_literal s,  vector,  32, ldr,   s0
+make_literal d,  vector,  64, ldr,   d0
+make_literal q,  vector, 128, ldr,   q0
 
 /*
  * The address of an access that is made elsewhere, in x7 without its tag.
@@ -568,17 +654,17 @@ make_ldxr ldaxr, 32, ldr,  w10, ldar
 make_ldxr ldaxr, 64, ldr,  x10, ldar
 
 // SIGBUS at the address the instruction named, which the miss handler has not
-// been asked about: `segfault_was_align` is what says so to the fault handler.
+// been asked about: `tlb->segfault_was_align` is copied onto `_cpu` by `fault`.
 ldxr_misaligned:
     str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
     mov w8, #1
-    strb w8, [_cpu, #CPU_segfault_was_align]
+    sturb w8, [_tlb, #(-TLB_entries+TLB_segfault_was_align)]
     b load_fault
 
 stlr_misaligned:
     str _addr, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
     mov w8, #1
-    strb w8, [_cpu, #CPU_segfault_was_align]
+    sturb w8, [_tlb, #(-TLB_entries+TLB_segfault_was_align)]
     b store_fault
 
 /*
@@ -729,9 +815,28 @@ store_rest_\bits:
     make_miss \bits
 .endr
 
-/* Where save_c has a register it will put back. */
-#define SAVED_host 0x58
-#define SAVED_x16 0x80
+/*
+ * Minimal register save/restore for TLB miss helpers.
+ *
+ * Across `load_prep`/`store_prep`/`store_done`, the only caller-saved
+ * registers live in any gadget in this file are:
+ *   x1 (_cpu), x2 (_tlb), x7 (_addr), x10 (_value), x13 (store-wb base slot),
+ *   and lr (return to `found_<id>` / `stored_<id>`).
+ * Callee-saved x19-x29 (_rcache, _ops, _bcache, _invgen, _left, _changes, _pc)
+ * are preserved by the C ABI; _host (x11), _offset (x8) and x16 are set by
+ * the miss helper itself. Saving only these 6 registers (48B) instead of all
+ * 20 caller-saved registers (160B) cuts 14 memory operations from every miss.
+ */
+.macro save_miss
+    stp x1, x2, [sp, #-0x30]!
+    stp x7, x10, [sp, #0x10]
+    stp x13, lr, [sp, #0x20]
+.endm
+.macro restore_miss
+    ldp x13, lr, [sp, #0x20]
+    ldp x7, x10, [sp, #0x10]
+    ldp x1, x2, [sp], #0x30
+.endm
 
 /*
  * What C takes for an address: the TLB, the address, and in x2 the buffer of a
@@ -747,37 +852,35 @@ store_rest_\bits:
 .endm
 
 load_miss:
-    save_c
+    save_miss
     address_arguments
     mov w2, #0                      // MEM_READ
     bl NAME(tlb_handle_miss)
-    str x0, [sp, #SAVED_host]
-    restore_c
+    mov _host, x0
+    restore_miss
     mov _offset, #0
     cbz _host, load_fault
     ret
 
 store_miss:
-    save_c
+    save_miss
     address_arguments
     mov w2, #1                      // MEM_WRITE
     bl NAME(tlb_handle_miss)
-    str x0, [sp, #SAVED_host]
-    mov x8, #1                      // not straddling: see store_done
-    str x8, [sp, #SAVED_x16]
-    restore_c
+    mov _host, x0
+    mov x16, #1                     // not straddling: see store_done
+    restore_miss
     mov _offset, #0
     cbz _host, store_fault
     ret
 
 load_straddling:                    // w8 bytes
-    save_c
+    save_miss
     mov w3, w8
     address_arguments 1
     bl NAME(__tlb_read_cross_page)
-    and x0, x0, #0xff
-    str x0, [sp, #SAVED_host]
-    restore_c
+    and _host, x0, #0xff
+    restore_miss
     mov _offset, #0
     cbz _host, load_fault
     add _host, _cpu, #LOCAL_value
@@ -790,13 +893,12 @@ store_straddling:                   // the store goes to the buffer, and from th
     ret
 
 store_straddled:                    // w8 bytes
-    save_c
+    save_miss
     mov w3, w8
     address_arguments 1
     bl NAME(__tlb_write_cross_page)
-    and x0, x0, #0xff
-    str x0, [sp, #SAVED_host]
-    restore_c
+    and _host, x0, #0xff
+    restore_miss
     cbz _host, store_fault
     ret
 
@@ -831,6 +933,9 @@ fault:
     ldr x8, [_tlb, #(-TLB_entries+TLB_segfault_addr)]
     str x8, [_cpu, #CPU_segfault_addr]
     strb w9, [_cpu, #CPU_segfault_was_write]
+    ldurb w8, [_tlb, #(-TLB_entries+TLB_segfault_was_align)]
+    sturb wzr, [_tlb, #(-TLB_entries+TLB_segfault_was_align)]
+    strb w8, [_cpu, #CPU_segfault_was_align]
     sub x8, _pc, #8
     str x8, [_cpu, #CPU_fault_code_pc]
     mov w0, #INT_GPF

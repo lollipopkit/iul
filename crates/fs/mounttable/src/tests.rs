@@ -164,7 +164,7 @@ fn a_directory_with_something_mounted_under_it_is_busy() {
 fn the_guard_is_balanced_on_every_path_including_through_a_c_field() {
     let _g = fresh();
     let root = insert("");
-    let count = || with_mounts(|ms| ms[0].refcount.load(SeqCst));
+    let count = || with_mounts(|ms| ms[0].refcount.load(Acquire));
     assert_eq!(count(), 0, "a mount at rest holds nothing");
 
     // 1. A scope: find, use, drop.
@@ -209,7 +209,7 @@ fn a_copy_shares_the_filesystem_and_not_the_id() {
     assert!(Arc::ptr_eq(&ours.sb, &theirs.sb), "one superblock");
     assert_eq!(ours.id(), theirs.id(), "one filesystem identity");
     assert_ne!(ours.id, theirs.id, "two mount ids");
-    assert_eq!(theirs.refcount.load(SeqCst), 0, "the holder is in ours");
+    assert_eq!(theirs.refcount.load(Acquire), 0, "the holder is in ours");
     drop(held);
 }
 

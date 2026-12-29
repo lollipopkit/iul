@@ -526,6 +526,41 @@ fn an_unwritable_old_stack_faults() {
     );
 }
 
+#[test]
+fn sigaltstack_aliasing_and_error_atomicity() {
+    let sh = sighand();
+    let (m, _serial) = mem();
+    let mut q = Signals::default();
+    let ss = 0x1000;
+
+    // 1. Aliasing `ss == old_ss`: installs the new stack and returns the old (SS_DISABLE).
+    poke(ss, 0x20_0000);
+    poke(ss + 8, 0);
+    poke(ss + 16, 0x10000);
+    assert_eq!(sigaltstack(qu(&sh, &mut q), &m, 0x90000, ss, ss), 0);
+    assert_eq!(q.altstack().bounds(), (0x20_0000, 0x10000));
+    assert_eq!((peek(ss), peek(ss + 8), peek(ss + 16)), (0, kernel_sigdisp::SS_DISABLE as u64, 0));
+
+    // 2. Invalid `ss` must leave `old_ss` untouched.
+    let bad_ss = 0x1040;
+    let old = 0x1080;
+    poke(bad_ss, 0x30_0000);
+    poke(bad_ss + 8, 0xdead); // unknown flag -> EINVAL
+    poke(bad_ss + 16, 0x10000);
+    poke(old, 0x1111);
+    poke(old + 8, 0x2222);
+    poke(old + 16, 0x3333);
+    assert_eq!(sigaltstack(qu(&sh, &mut q), &m, 0x90000, bad_ss, old), EINVAL);
+    assert_eq!((peek(old), peek(old + 8), peek(old + 16)), (0x1111, 0x2222, 0x3333));
+
+    // 3. Unwritable `old_ss` with valid `ss` must roll back `altstack`.
+    poke(ss, 0x40_0000);
+    poke(ss + 8, 0);
+    poke(ss + 16, 0x10000);
+    assert_eq!(sigaltstack(qu(&sh, &mut q), &m, 0x90000, ss, 0x10), EFAULT);
+    assert_eq!(q.altstack().bounds(), (0x20_0000, 0x10000));
+}
+
 // --- rt_sigtimedwait ----------------------------------------------------
 
 /// The address of a `Signals` value a second thread also touches, under

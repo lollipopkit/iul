@@ -57,7 +57,10 @@ pub use waits::{pause, rt_sigsuspend, rt_sigtimedwait};
 mod sigqueue;
 pub(crate) use kill::{Errno, MAX_SIG, do_kill, done};
 pub use kill::{sys_kill, sys_restart_syscall, sys_tgkill, sys_tkill};
-pub use sigqueue::{kill_pgrp, pgrp_sigqueueinfo, sys_rt_sigqueueinfo, sys_rt_tgsigqueueinfo};
+pub use sigqueue::{
+    RefScope, send_to_task_ref, sys_rt_sigqueueinfo,
+    sys_rt_tgsigqueueinfo,
+};
 
 #[cfg(test)]
 mod tests;
@@ -238,12 +241,45 @@ pub fn sigaltstack<M: usercopy::GuestIo>(
     ss_addr: u64,
     old_ss_addr: u64,
 ) -> c_int {
-    // The old one is reported first and from the same acquisition as the
-    // change, so a caller that saves and restores gets what it replaced.
-    let mut guard = queue.lock();
+    // Read the new stack from guest memory *before* taking `sighand->lock` and
+    // before touching `old_ss_addr`, so `sigaltstack(&ss, &ss)` sees the input
+    // intact, failed validation never clobbers `*old_ss`, and usercopy never
+    // runs under `sighand->lock`.
+    let incoming = if ss_addr != 0 {
+        let stack = match mem.read_u64(ss_addr + StackTAbi::SP) {
+            Ok(v) => v,
+            Err(_) => return EFAULT,
+        };
+        // The low half of the word: `ss_flags` is four bytes and the guest is
+        // little-endian, so the padding above it is discarded rather than read
+        // as part of the value.
+        let flags = match mem.read_u64(ss_addr + StackTAbi::FLAGS) {
+            Ok(v) => v as u32,
+            Err(_) => return EFAULT,
+        };
+        let size = match mem.read_u64(ss_addr + StackTAbi::SIZE) {
+            Ok(v) => v,
+            Err(_) => return EFAULT,
+        };
+        Some((stack, size, flags))
+    } else {
+        None
+    };
+
+    let (prev, old) = {
+        let mut guard = queue.lock();
+        let prev = *guard.queue().altstack();
+        let old = prev.report(sp);
+        if let Some((stack, size, flags)) = incoming
+            && let Err(e) = guard.queue_mut().altstack_mut().set(stack, size, flags, sp)
+        {
+            return e;
+        }
+        (prev, old)
+    };
 
     if old_ss_addr != 0 {
-        let (stack, size, flags) = guard.queue().altstack().report(sp);
+        let (stack, size, flags) = old;
         // The flags word writes the four padding bytes above `ss_flags` as
         // zero, which the C's struct write also did.
         for (off, word) in [
@@ -252,38 +288,15 @@ pub fn sigaltstack<M: usercopy::GuestIo>(
             (StackTAbi::SIZE, size),
         ] {
             if mem.write_u64(old_ss_addr + off, word) != 0 {
+                if incoming.is_some() {
+                    let mut guard = queue.lock();
+                    *guard.queue_mut().altstack_mut() = prev;
+                }
                 return EFAULT;
             }
         }
     }
-
-    if ss_addr == 0 {
-        return 0;
-    }
-
-    let stack = match mem.read_u64(ss_addr + StackTAbi::SP) {
-        Ok(v) => v,
-        Err(_) => return EFAULT,
-    };
-    // The low half of the word: `ss_flags` is four bytes and the guest is
-    // little-endian, so the padding above it is discarded rather than read as
-    // part of the value.
-    let flags = match mem.read_u64(ss_addr + StackTAbi::FLAGS) {
-        Ok(v) => v as u32,
-        Err(_) => return EFAULT,
-    };
-    let size = match mem.read_u64(ss_addr + StackTAbi::SIZE) {
-        Ok(v) => v,
-        Err(_) => return EFAULT,
-    };
-
-    match guard.queue_mut()
-        .altstack_mut()
-        .set(stack, size, flags, sp)
-    {
-        Ok(()) => 0,
-        Err(e) => e,
-    }
+    0
 }
 
 // ---------------------------------------------------------------------------

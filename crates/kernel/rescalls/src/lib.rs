@@ -269,15 +269,12 @@ fn thread_cpu(t: kernel_pids::Task<'_>) -> hostrusage::Rusage {
 /// Its only caller was `tests/unit/rusage_test.c`; the test is above and the
 /// export went with it, which `tools/dead-exports.py` is what said so.
 fn add(dst: &mut hostrusage::Rusage, src: &hostrusage::Rusage) {
-    for (d, s) in [
-        (&mut dst.utime as *mut _, &src.utime),
-        (&mut dst.stime as *mut _, &src.stime),
-    ] {
-        let d: &mut hostrusage::Timeval = unsafe { &mut *d };
-        let total = (d.sec + s.sec) * 1_000_000 + d.usec + s.usec;
-        d.sec = total / 1_000_000;
-        d.usec = total % 1_000_000;
-    }
+    dst.utime = hostrusage::Timeval::from_micros(
+        dst.utime.to_micros().saturating_add(src.utime.to_micros()),
+    );
+    dst.stime = hostrusage::Timeval::from_micros(
+        dst.stime.to_micros().saturating_add(src.stime.to_micros()),
+    );
 }
 
 #[cfg(test)]

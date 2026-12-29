@@ -43,11 +43,12 @@ impl End {
 
         // See `Inner::take` for why these are two numbers.
         let (give, consume) = g.take(buf.len());
-        // Iterated rather than indexed. `give` is derived from a record
-        // length, and indexing on a number that came from somewhere else is
-        // an abort waiting for the two to disagree; `zip` simply stops.
-        for (slot, byte) in buf[..give].iter_mut().zip(g.buf.iter()) {
-            *slot = *byte;
+        let give = give.min(g.buf.len()).min(buf.len());
+        let (s1, s2) = g.buf.as_slices();
+        let from_s1 = give.min(s1.len());
+        buf[..from_s1].copy_from_slice(&s1[..from_s1]);
+        if give > from_s1 {
+            buf[from_s1..give].copy_from_slice(&s2[..give - from_s1]);
         }
         let consume = consume.min(g.buf.len());
         g.buf.drain(..consume);
@@ -389,78 +390,113 @@ impl End {
     /// consuming them** — `tee(2)`.
     ///
     /// Both must be pipes, they must be different pipes, and `self` must be a
-    /// read end while `other` is a write end. Returns the byte count or a
-    /// negative errno.
-    pub fn tee(&self, other: &End, len: usize, nonblock: bool) -> isize {
+    /// read end while `other` is a write end. Returns [`Written`] so a broken
+    /// destination reports both `EPIPE` and `broken = true` (for `SIGPIPE`).
+    pub fn tee(
+        &self,
+        other: &End,
+        len: usize,
+        in_nonblock: bool,
+        out_nonblock: bool,
+    ) -> Written {
         if !self.reading || !other.writing {
-            return EINVAL;
+            return Written::from(EBADF);
         }
         if Arc::ptr_eq(&self.pipe, &other.pipe) {
             // Measured: tee() with both ends of one pipe is EINVAL.
-            return EINVAL;
+            return Written::from(EINVAL);
         }
         if len == 0 {
-            return 0;
+            return Written::from(0);
         }
-        // Two locks, and the order matters. Taken source-then-destination
-        // always: two threads teeing in opposite directions between the same
-        // pair would otherwise deadlock, and the addresses give a total order
-        // that both agree on.
+        // Two locks, and the order matters: address order prevents ABBA
+        // deadlocks when two threads tee in opposite directions.
         let (first, second) = if Arc::as_ptr(&self.pipe) < Arc::as_ptr(&other.pipe) {
             (&self.pipe, &other.pipe)
         } else {
             (&other.pipe, &self.pipe)
         };
-        let mut g1 = first.inner.lock();
-        let mut g2 = second.inner.lock();
-        let (src, dst) = if Arc::ptr_eq(first, &self.pipe) {
-            (&mut *g1, &mut *g2)
-        } else {
-            (&mut *g2, &mut *g1)
-        };
+        let self_is_first = Arc::ptr_eq(first, &self.pipe);
 
-        if dst.readers == 0 {
-            return EPIPE;
-        }
-        if src.buf.is_empty() {
-            return if src.writers == 0 {
-                0
-            } else if nonblock {
-                EAGAIN
+        loop {
+            let mut g1 = first.inner.lock();
+            let mut g2 = second.inner.lock();
+            let (src, dst) = if self_is_first {
+                (&mut *g1, &mut *g2)
             } else {
-                // Blocking tee would need to wait on the source's condition
-                // while holding the destination's lock, which is the shape
-                // that deadlocks. Callers get EAGAIN and poll; nothing in the
-                // tree blocks on tee.
-                EAGAIN
+                (&mut *g2, &mut *g1)
             };
-        }
-        let n = len.min(src.buf.len()).min(dst.room());
-        if n == 0 {
-            return EAGAIN;
-        }
-        // Copied, not moved: the source keeps every byte. Segment by segment,
-        // because a tee'd buffer keeps its flags on Linux (`link_pipe` copies
-        // the buffer and cuts only the last one's length): a record stays a
-        // record in the destination and plain bytes stay plain, whatever mode
-        // the destination's writer is in.
-        let copied: Vec<u8> = src.buf.iter().take(n).copied().collect();
-        let mut at = 0;
-        for seg in src.segments.iter() {
-            if at >= n {
-                break;
+
+            if src.buf.is_empty() && src.writers > 0 {
+                if in_nonblock {
+                    return Written::from(EAGAIN);
+                }
+                drop(g2);
+                drop(g1);
+                let mut sg = self.pipe.inner.lock();
+                if sg.buf.is_empty() && sg.writers > 0
+                    && sg.wait(READABLE, None) == Woke::Interrupted
+                {
+                    return Written::from(EINTR);
+                }
+                continue;
             }
-            let end = (at + seg.len).min(n);
-            dst.push(&copied[at..end], seg.packet);
-            at = end;
+            if dst.readers == 0 {
+                return Written { count: EPIPE, broken: true };
+            }
+            if dst.room() == 0 {
+                if out_nonblock {
+                    return Written::from(EAGAIN);
+                }
+                drop(g2);
+                drop(g1);
+                let mut dg = other.pipe.inner.lock();
+                if dg.readers > 0 && dg.room() == 0
+                    && dg.wait(WRITABLE, None) == Woke::Interrupted
+                {
+                    return Written::from(EINTR);
+                }
+                continue;
+            }
+            if src.buf.is_empty() {
+                return Written::from(0);
+            }
+            let n = len.min(src.buf.len()).min(dst.room());
+            // Copied, not moved: the source keeps every byte. Segment by segment,
+            // because a tee'd buffer keeps its flags on Linux (`link_pipe` copies
+            // the buffer and cuts only the last one's length): a record stays a
+            // record in the destination and plain bytes stay plain, whatever mode
+            // the destination's writer is in.
+            let (s1, s2) = src.buf.as_slices();
+            let from_s1 = n.min(s1.len());
+            dst.buf.extend(&s1[..from_s1]);
+            if n > from_s1 {
+                dst.buf.extend(&s2[..n - from_s1]);
+            }
+            let mut rem = n;
+            for seg in src.segments.iter() {
+                if rem == 0 {
+                    break;
+                }
+                let take = seg.len.min(rem);
+                match dst.segments.back_mut() {
+                    Some(last) if !last.packet && !seg.packet => last.len += take,
+                    _ => dst.segments.push_back(Segment { len: take, packet: seg.packet }),
+                }
+                rem -= take;
+            }
+            if self_is_first {
+                g2.owner().notify(READABLE);
+            } else {
+                g1.owner().notify(READABLE);
+            }
+            drop(g2);
+            drop(g1);
+            other
+                .pipe
+                .notify(&other.pipe.read_watchers, POLL_READ as u32);
+            return Written::from(n as isize);
         }
-        drop(g1);
-        drop(g2);
-        other.pipe.inner.notify(READABLE);
-        other
-            .pipe
-            .notify(&other.pipe.read_watchers, POLL_READ as u32);
-        n as isize
     }
 
     /// Another description on this pipe, open for reading, writing or both:

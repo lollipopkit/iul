@@ -14,7 +14,7 @@
 //! thread-local's destructor drains whatever a thread leaves behind.
 
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 /// Each entry is the reference itself, keyed by the description's address:
 /// dropping it is releasing it. It was the bare pointer, with `fd_retain` on
@@ -22,6 +22,9 @@ use std::cell::RefCell;
 type Set = kernel_syscallrefs::Refs<*mut ffi::fd, Owned>;
 
 thread_local! {
+    /// Fast-path flag: false on non-FD syscalls (`getpid`, `stat`, `futex`,
+    /// `mmap`, etc.) so [`syscall_refs_drain`] skips borrowing [`HELD`].
+    static DIRTY: Cell<bool> = const { Cell::new(false) };
     /// `None` until the first `f_get`, because `Refs::new` allocates and a
     /// `const` thread-local cannot. Its destructor releases whatever a thread
     /// leaves behind.
@@ -33,6 +36,7 @@ thread_local! {
 /// `held` is dropped here and the one already kept stands.
 pub(crate) fn syscall_ref_hold(held: Owned) {
     let key: *mut ffi::fd = held.as_ptr();
+    DIRTY.set(true);
     HELD.with_borrow_mut(|h| h.get_or_insert_with(Set::new).hold_with(key, || held));
 }
 
@@ -44,7 +48,11 @@ pub(crate) fn syscall_ref_hold(held: Owned) {
 /// `RefCell`. `try_with`, because `crates/kernel/taskcalls`' exit cleanup is
 /// itself a thread-local destructor and may run after this one, which has
 /// released them already.
+#[inline(always)]
 pub fn syscall_refs_drain() {
+    if !DIRTY.try_with(|d| d.replace(false)).unwrap_or(false) {
+        return;
+    }
     let taken = HELD
         .try_with(|h| h.borrow_mut().as_mut().filter(|r| !r.is_empty()).map(Set::take_all))
         .ok()

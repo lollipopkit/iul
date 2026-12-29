@@ -52,7 +52,7 @@ pub use run::{task_cleanup_live_count, task_run_current};
 mod pids;
 #[cfg(test)]
 pub(crate) use lifecycle::DEFERRED_MAX;
-pub use lifecycle::{blank_task, task_create_, task_create_at, task_destroy, task_live_count, NewTask, Unstarted};
+pub use lifecycle::{blank_task, task_create_, task_create_at, task_create_fresh, task_destroy, task_live_count, NewTask, Unstarted};
 pub use pids::{
     pid_get_task, pid_get_task_zombie, sys_set_tid_address, task_next_listed_pid,
     task_next_live_pid,

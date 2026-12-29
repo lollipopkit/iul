@@ -99,7 +99,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         return simd_access::simd_single(g, insn, true);
     }
 
-    g.undefined()
+    crate::features::lrcpc(g, insn).unwrap_or_else(|| g.undefined())
 }
 
 // ---------------------------------------------------------------------------

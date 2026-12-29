@@ -38,7 +38,7 @@
 
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use guest_errno::c_int_::{EBADF, EINVAL, EMFILE, ENOMEM};
 
@@ -189,7 +189,7 @@ pub fn table_live_count() -> usize {
 /// another thread" is not asked here. See the `Ops` comment for why that is
 /// also the shape step 9.7 has to keep.
 pub struct Table<D: Descriptor> {
-    state: Mutex<State<D>>,
+    state: RwLock<State<D>>,
     ops: Ops<D>,
 }
 
@@ -230,10 +230,17 @@ impl<D: Descriptor> Drop for Table<D> {
     }
 }
 
-fn lock<D: Descriptor>(table: &Table<D>) -> MutexGuard<'_, State<D>> {
+fn read<D: Descriptor>(table: &Table<D>) -> RwLockReadGuard<'_, State<D>> {
     table
         .state
-        .lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write<D: Descriptor>(table: &Table<D>) -> RwLockWriteGuard<'_, State<D>> {
+    table
+        .state
+        .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -316,8 +323,8 @@ impl<D: Descriptor> Table<D> {
         if fd < 0 {
             return None;
         }
-        let state = lock(self);
-        // The clone **is** the retain, and it happens under the table's mutex --
+        let state = read(self);
+        // The clone **is** the retain, and it happens under the table's read lock --
         // which is what makes the lookup and the reference one transaction, and
         // what the `retain` callback used to be for.
         state.entries.get(fd as usize)?.fd.clone()
@@ -329,7 +336,7 @@ impl<D: Descriptor> Table<D> {
     where
         F: FnMut(Option<D>),
     {
-        let state = lock(self);
+        let state = read(self);
         for fd in fds {
             let entry = usize::try_from(fd)
                 .ok()
@@ -353,7 +360,7 @@ impl<D: Descriptor> Table<D> {
         cloexec: bool,
         limit: usize,
     ) -> Result<c_int, (c_int, D)> {
-        let mut state = lock(self);
+        let mut state = write(self);
         let number = find_free(&mut state.entries, start, limit);
         if number < 0 {
             return Err((number, fd));
@@ -366,7 +373,7 @@ impl<D: Descriptor> Table<D> {
     ///
     /// The table operation is atomic and the **release is the caller's**, after
     /// this returns: a final release reaches the driver's `close`, which must
-    /// not run under the table's mutex. That rule used to be a sentence; it is
+    /// not run under the table's lock. That rule used to be a sentence; it is
     /// the signature now, because what comes back is a handle the caller has to
     /// drop somewhere.
     pub fn replace(
@@ -376,7 +383,7 @@ impl<D: Descriptor> Table<D> {
         cloexec: bool,
         limit: usize,
     ) -> Result<Option<D>, (c_int, D)> {
-        let mut state = lock(self);
+        let mut state = write(self);
         let error = expand(&mut state.entries, target, limit);
         if error < 0 {
             return Err((error, source));
@@ -424,7 +431,7 @@ impl<D: Descriptor> Table<D> {
         let Ok(last) = c_int::try_from(last) else {
             return Err((EMFILE, source));
         };
-        let mut state = lock(self);
+        let mut state = write(self);
         let error = expand(&mut state.entries, last, limit);
         if error < 0 {
             return Err((error, source));
@@ -460,7 +467,7 @@ impl<D: Descriptor> Table<D> {
         if fd < 0 {
             return None;
         }
-        lock(self)
+        write(self)
             .entries
             .get_mut(fd as usize)
             .and_then(|entry| std::mem::take(entry).fd)
@@ -469,13 +476,13 @@ impl<D: Descriptor> Table<D> {
     /// How many slots the table has, occupied or not: `/proc/<pid>/status`'s
     /// `FDSize`.
     pub fn size(&self) -> usize {
-        lock(self).entries.len()
+        read(self).entries.len()
     }
 
     /// `FD_CLOEXEC` of an open descriptor; `None` when `fd` is not open.
     pub fn cloexec(&self, fd: c_int) -> Option<bool> {
         let index = usize::try_from(fd).ok()?;
-        lock(self)
+        read(self)
             .entries
             .get(index)
             .filter(|entry| entry.fd.is_some())
@@ -487,7 +494,7 @@ impl<D: Descriptor> Table<D> {
         let Ok(index) = usize::try_from(fd) else {
             return EBADF;
         };
-        let mut state = lock(self);
+        let mut state = write(self);
         match state.entries.get_mut(index) {
             Some(entry) if entry.fd.is_some() => {
                 entry.cloexec = value;
@@ -504,7 +511,7 @@ impl<D: Descriptor> Table<D> {
     /// for the count, one to fill it -- and both callers looped because the
     /// count could change between the two; one call under the lock cannot.
     pub fn numbers(&self) -> Result<Vec<c_int>, std::collections::TryReserveError> {
-        let state = lock(self);
+        let state = read(self);
         let mut out = Vec::new();
         out.try_reserve(state.entries.iter().filter(|entry| entry.fd.is_some()).count())?;
         out.extend(
@@ -521,16 +528,16 @@ impl<D: Descriptor> Table<D> {
     /// The lowest open descriptor number at or above `from`: one step of a
     /// listing, without copying the rest of the table for it.
     pub fn next_open(&self, from: usize) -> Option<c_int> {
-        let state = lock(self);
+        let state = read(self);
         let open = state.entries.iter().skip(from).position(|entry| entry.fd.is_some())?;
         c_int::try_from(from + open).ok()
     }
 
     /// Drain CLOEXEC slots. Entries are removed atomically, then released after
-    /// the mutex is dropped.
+    /// the lock is dropped.
     pub fn exec_close(&self) {
         let doomed = {
-            let mut state = lock(self);
+            let mut state = write(self);
             let mut doomed = Vec::new();
             let count = state
                 .entries
@@ -543,7 +550,7 @@ impl<D: Descriptor> Table<D> {
                 drop(state);
                 loop {
                     let entry = {
-                        let mut state = lock(self);
+                        let mut state = write(self);
                         let Some(index) = state
                             .entries
                             .iter()
@@ -573,7 +580,7 @@ impl<D: Descriptor> Table<D> {
             return EINVAL;
         }
         if cloexec {
-            let mut state = lock(self);
+            let mut state = write(self);
             if state.entries.is_empty() || first as usize >= state.entries.len() {
                 return 0;
             }
@@ -588,7 +595,7 @@ impl<D: Descriptor> Table<D> {
         let mut cursor = first as usize;
         loop {
             let (entry, next) = {
-                let mut state = lock(self);
+                let mut state = write(self);
                 if state.entries.is_empty() || cursor >= state.entries.len() {
                     break;
                 }

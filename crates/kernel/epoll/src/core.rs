@@ -51,6 +51,8 @@ pub struct Event {
     pub data: u64,
 }
 
+plain::plain!(Event { events, _pad, data });
+
 impl Event {
     /// View `events` as guest little-endian wire bytes (`struct epoll_event`).
     pub fn slice_as_bytes(events: &[Event]) -> &[u8] {
@@ -61,11 +63,7 @@ impl Event {
             assert!(std::mem::offset_of!(Event, _pad) == 4);
             assert!(std::mem::offset_of!(Event, data) == 8);
         }
-        // SAFETY: `Event` is `#[repr(C)]` with explicit initialized `_pad: u32`
-        // and no uninitialized padding bytes.
-        unsafe {
-            std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
-        }
+        plain::slice_bytes(events)
     }
 }
 

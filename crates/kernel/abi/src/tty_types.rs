@@ -2,14 +2,6 @@
 
 use crate::tty;
 
-pub type tty_external_write_t = Option<
-    unsafe extern "C" fn(
-        tty: *const tty,
-        buf: *const std::ffi::c_void,
-        len: usize,
-        blocking: bool,
-    ) -> std::ffi::c_int,
->;
 /// `struct winsize_` and `struct termios_` are the terminal's, re-exported
 /// under their C names. This file had its own `#[repr(C)]` copy of each until
 /// 2026-09-30, beside `fs_tty::tty::Winsize` and `ldisc::Termios` with the

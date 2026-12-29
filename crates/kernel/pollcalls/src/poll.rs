@@ -16,36 +16,26 @@ struct PollFd {
     revents: u16,
 }
 
+plain::plain!(PollFd { fd, events, revents });
+
 const POLLFD_SIZE: usize = 8;
 const STACK_FDS: usize = 64;
 const TLS_RETAIN_CAP: usize = 4096;
 
+const _: () = {
+    assert!(cfg!(target_endian = "little"));
+    assert!(std::mem::size_of::<PollFd>() == POLLFD_SIZE);
+    assert!(std::mem::offset_of!(PollFd, fd) == 0);
+    assert!(std::mem::offset_of!(PollFd, events) == 4);
+    assert!(std::mem::offset_of!(PollFd, revents) == 6);
+};
+
 fn pollfds_as_bytes(polls: &[PollFd]) -> &[u8] {
-    const {
-        assert!(cfg!(target_endian = "little"));
-        assert!(std::mem::size_of::<PollFd>() == POLLFD_SIZE);
-        assert!(std::mem::offset_of!(PollFd, fd) == 0);
-        assert!(std::mem::offset_of!(PollFd, events) == 4);
-        assert!(std::mem::offset_of!(PollFd, revents) == 6);
-    }
-    // SAFETY: `PollFd` is `#[repr(C)]` with no padding bytes and matches the
-    // little-endian aarch64 guest `struct pollfd` layout.
-    unsafe { std::slice::from_raw_parts(polls.as_ptr().cast::<u8>(), std::mem::size_of_val(polls)) }
+    plain::slice_bytes(polls)
 }
 
 fn pollfds_as_bytes_mut(polls: &mut [PollFd]) -> &mut [u8] {
-    const {
-        assert!(cfg!(target_endian = "little"));
-        assert!(std::mem::size_of::<PollFd>() == POLLFD_SIZE);
-        assert!(std::mem::offset_of!(PollFd, fd) == 0);
-        assert!(std::mem::offset_of!(PollFd, events) == 4);
-        assert!(std::mem::offset_of!(PollFd, revents) == 6);
-    }
-    // SAFETY: `PollFd` is `#[repr(C)]` with no padding bytes; any bit pattern
-    // is valid for `i32`/`u16`.
-    unsafe {
-        std::slice::from_raw_parts_mut(polls.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(polls))
-    }
+    plain::slice_bytes_mut(polls)
 }
 
 /// Reported whether or not the caller asked for them, as Linux does.

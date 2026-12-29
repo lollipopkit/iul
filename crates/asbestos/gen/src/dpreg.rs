@@ -66,7 +66,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         return three_source(g, insn);
     }
 
-    g.undefined()
+    crate::features::flagm_reg(g, insn).unwrap_or_else(|| g.undefined())
 }
 
 /// `AND`, `ORR`, `EOR` and their inverted and flag-setting forms, with the

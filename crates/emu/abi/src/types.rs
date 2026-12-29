@@ -92,27 +92,34 @@ pub struct tlb {
     /// invalidated. Placed directly before `entries` so `control.S` loads it in
     /// one `ldur` from `_tlb` without offsetting past the 32 KB block cache.
     pub block_cache_gen: std::ffi::c_uint,
+    /// Set beside [`tlb::segfault_addr`] when a TLB helper or gadget hits an
+    /// alignment fault (`SIGBUS`) rather than a translation fault (`SIGSEGV`).
+    /// Copied onto `cpu_state` and cleared by `memory.S`'s `fault` exit so it
+    /// works regardless of which [`fiber_frame`] is running (direct task frame,
+    /// standalone `tlb.frame`, or nested prebuilt frames).
+    pub segfault_was_align: bool,
     /// Keeps `entries` at offset 32 (multiple of 32 for cache-line alignment).
-    pub _pad: std::ffi::c_uint,
+    pub _pad: [u8; 3],
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
     /// `FIBER_CACHE_SIZE`. The indirect branches in `control.S` read it too, by
     /// the same slot; `crates/asbestos/dispatch`'s `cache_slot` is the formula.
     pub block_cache: [*mut fiber_block; 4096usize],
-    /// A frame that survives a syscall, which is what stops a `malloc`, a
-    /// `free` and a 48 KB zeroing of the return cache on every one.
-    ///
-    /// Owned since 2026-10-01: a `*mut` from `libc::calloc` that `tlb_free`
-    /// and `tlb_refresh` each `libc::free`d by hand. `None` is the all-zero
-    /// bit pattern, which is what `tlb_new`'s zeroed allocation relies on.
+    /// A frame that survives a syscall, used by standalone `cpu_run_to_interrupt`
+    /// callers and nested prebuilt frames. Normal guest execution runs in-place
+    /// on the task's embedded [`fiber_frame`] without copying `cpu_state`.
     pub frame: Option<Box<fiber_frame>>,
-    /// The address space ([`mmu::space`]) that [`tlb::block_cache`] and the frame's
-    /// return cache are of, and 0 for a table that has had none.
+    /// Return-target cache for direct `ret` chaining, kept out-of-line from
+    /// [`fiber_frame`] so each task can embed its 1 KB frame inline without
+    /// carrying 32 KB per task.
+    pub ret_cache: Option<Box<RetCache>>,
+    /// The address space ([`mmu::space`]) that [`tlb::block_cache`] and
+    /// [`tlb::ret_cache`] are of, and 0 for a table that has had none.
     pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<tlb>() == 294960, "Size of tlb");
+    assert!(std::mem::size_of::<tlb>() == 294968, "Size of tlb");
     assert!(std::mem::align_of::<tlb>() == 8, "Alignment of tlb");
     assert!(
         std::mem::offset_of!(tlb, mmu) == 0,
@@ -131,6 +138,10 @@ const _: () = {
         "Offset of field: tlb::block_cache_gen"
     );
     assert!(
+        std::mem::offset_of!(tlb, segfault_was_align) == 28,
+        "Offset of field: tlb::segfault_was_align"
+    );
+    assert!(
         std::mem::offset_of!(tlb, entries) == 32,
         "Offset of field: tlb::entries"
     );
@@ -141,6 +152,10 @@ const _: () = {
     assert!(
         std::mem::offset_of!(tlb, frame) == 294944,
         "Offset of field: tlb::frame"
+    );
+    assert!(
+        std::mem::offset_of!(tlb, ret_cache) == 294952,
+        "Offset of field: tlb::ret_cache"
     );
 };
 impl Default for tlb {
@@ -388,6 +403,28 @@ impl fiber_block {
     }
 }
 
+/// Per-frame return-target cache for `gadget_ret` (`control.S`).
+///
+/// Kept in its own heap allocation (on [`tlb::ret_cache`] for normal execution
+/// and per-depth in `prebuilt` for nested calls) and pointed to by
+/// [`fiber_frame::ret_cache`], so each task embeds [`fiber_frame`] inline
+/// (1 KB) and enters the JIT with zero `cpu_state` copies.
+#[repr(C)]
+pub struct RetCache {
+    pub entries: [std::ffi::c_long; 4096usize],
+    /// Which address space's blocks `entries` points into ([`mmu::space`]),
+    /// and that space's invalidation count when last validated. Zero when fresh.
+    pub space: u64,
+    pub gen_: std::ffi::c_uint,
+}
+
+impl RetCache {
+    pub fn new_boxed() -> Box<RetCache> {
+        // SAFETY: all-zero is valid (`entries` all 0, `space` 0, `gen_` 0).
+        unsafe { Box::<RetCache>::new_zeroed().assume_init() }
+    }
+}
+
 #[repr(C)]
 #[repr(align(16))]
 pub struct fiber_frame {
@@ -416,28 +453,22 @@ pub struct fiber_frame {
     /// An access that straddles two pages goes through here (up to 64 bytes for
     /// `LD4`/`ST4 .16B`).
     pub value: [u64; 8usize],
-    pub ret_cache: [std::ffi::c_long; 4096usize],
-    /// Which address space's blocks `ret_cache` points into, [`mmu::space`], and that
-    /// space's count of invalidations when they were last known to be there. Zero in a
-    /// frame that has not run. The frame's own and not the table's: a thread has a frame
-    /// for each guest function that a prebuilt one calls, and one table for all of them.
-    pub ret_cache_space: u64,
-    pub ret_cache_gen: std::ffi::c_uint,
+    /// Pointer to [`RetCache::entries`] for this quantum, loaded into `_rcache`
+    /// (`x21`) by `fiber_enter`.
+    pub ret_cache: *mut std::ffi::c_long,
 }
 
 impl fiber_frame {
-    /// A zeroed frame on the heap: 33 KB, too large to build on a guest
-    /// thread's stack and move. All-zero is a valid frame -- every field is an
-    /// integer, a raw pointer, a `bool` or an array or union of those -- which
-    /// is what the `libc::calloc` this replaced relied on too.
+    /// A zeroed frame on the heap (for standalone callers and nested prebuilt
+    /// invocations).
     pub fn new_boxed() -> Box<fiber_frame> {
-        // SAFETY: as above.
+        // SAFETY: all-zero is a valid frame.
         unsafe { Box::<fiber_frame>::new_zeroed().assume_init() }
     }
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33808,
+        std::mem::size_of::<fiber_frame>() == 1040,
         "Size of fiber_frame"
     );
     assert!(

@@ -247,6 +247,7 @@ pub fn sys_io_pgetevents(
 ) -> Result<i64, Errno> {
     strace!("io_pgetevents({ctx_id:#x}, {min_nr}, {nr}, {events:#x}, {timeout:#x}, {usig:#x})");
     let timeout = read_timeout(timeout)?;
+    let mut has_temp_mask = false;
     if usig != 0 {
         let mask_at = read_u64(usig)?;
         let size = read_u64(usig + 8)?;
@@ -257,7 +258,20 @@ pub fn sys_io_pgetevents(
                 return Err(Errno::from_negative_or_eio(err));
             }
             signaldeliver::sigmask_set_temp(mask);
+            has_temp_mask = true;
         }
     }
-    interrupted(get_events(ctx_id, min_nr, nr, events, timeout))
+    let got = get_events(ctx_id, min_nr, nr, events, timeout);
+    let pending = taskview::current_signal_pending();
+    if has_temp_mask {
+        // Linux's `do_io_pgetevents` calls
+        // `restore_saved_sigmask_unless(signal_pending(current))`: unlike
+        // `epoll_pwait`/`ppoll`, a signal unblocked by `usig` is still
+        // delivered when ready events were reaped (`aio_probe`).
+        signaldeliver::sigmask_restore_temp_unless(pending);
+    }
+    match got {
+        Ok(0) if pending => Err(Errno::EINTR),
+        other => other,
+    }
 }

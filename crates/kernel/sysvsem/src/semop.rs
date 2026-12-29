@@ -2,8 +2,6 @@
 
 use super::*;
 use std::time::Duration;
-
-use plan::Op;
 use strace::strace;
 use usercopy::GuestMem;
 use util_guestlock::Woke;
@@ -60,7 +58,6 @@ fn semop_inner(
         sysvipc::READ
     };
     let set = find(id, want)?;
-    let nowait = ops.iter().any(|o| o.flags & plan::IPC_NOWAIT_OP != 0);
     let pid = taskview::current_tgid();
 
     // The call's timeout is one deadline. Handing the whole of it to each wait
@@ -69,25 +66,21 @@ fn semop_inner(
     let deadline = timeout.and_then(|t| util_timeabi::monotonic_ns().checked_add(u64::try_from(t.as_nanos()).ok()?));
 
     let mut s = set.state.lock();
-    // The counters this caller adds to while it is parked, so the right one is
-    // taken off again on every exit from the loop.
-    let mut counted = false;
+    // Which specific `(sem_num, wait_zero)` counter this caller incremented
+    // while parked, so the exact slot is decremented on every exit or re-block.
+    let mut counted: Option<(usize, bool)> = None;
     loop {
         if s.removed {
-            if counted {
-                uncount(&mut s, &ops);
-            }
+            uncount(&mut s, &mut counted);
             return Err(Errno::EIDRM);
         }
         let values: Vec<u16> = s.sems.iter().map(|x| x.value).collect();
         match plan::apply(&values, &ops) {
             Err(e) => {
-                if counted {
-                    uncount(&mut s, &ops);
-                }
+                uncount(&mut s, &mut counted);
                 return Err(e);
             }
-            Ok(Some(next)) => {
+            Ok(plan::Outcome::Applied(next)) => {
                 for (sem, v) in s.sems.iter_mut().zip(next) {
                     if sem.value != v {
                         sem.value = v;
@@ -95,34 +88,32 @@ fn semop_inner(
                     }
                 }
                 s.otime = now();
-                if counted {
-                    uncount(&mut s, &ops);
-                }
+                uncount(&mut s, &mut counted);
                 super::undo::record_undo(id, &ops);
                 drop(s);
                 set.state.notify(CHANGED);
                 return Ok(());
             }
-            Ok(None) => {
+            Ok(plan::Outcome::Blocked { sem_num, wait_zero, nowait }) => {
                 if nowait {
-                    if counted {
-                        uncount(&mut s, &ops);
-                    }
+                    uncount(&mut s, &mut counted);
                     return Err(Errno::EAGAIN);
                 }
-                if !counted {
-                    count(&mut s, &ops);
-                    counted = true;
+                let want_slot = (sem_num, wait_zero);
+                if counted != Some(want_slot) {
+                    uncount(&mut s, &mut counted);
+                    count(&mut s, sem_num, wait_zero);
+                    counted = Some(want_slot);
                 }
                 let left = deadline.map(|d| Duration::from_nanos(d.saturating_sub(util_timeabi::monotonic_ns())));
                 match s.wait(CHANGED, left) {
                     Woke::Notified => {}
                     Woke::Interrupted => {
-                        uncount(&mut s, &ops);
+                        uncount(&mut s, &mut counted);
                         return Err(Errno::EINTR);
                     }
                     Woke::TimedOut => {
-                        uncount(&mut s, &ops);
+                        uncount(&mut s, &mut counted);
                         return Err(Errno::EAGAIN);
                     }
                 }
@@ -131,23 +122,24 @@ fn semop_inner(
     }
 }
 
-/// `GETNCNT` counts callers parked on a decrement and `GETZCNT` those parked on
-/// a wait-for-zero. A batch with both is counted in both, which is what Linux
-/// reports -- the caller really is waiting for each.
-fn count(s: &mut SetState, ops: &[Op]) {
-    if ops.iter().any(|o| o.op < 0) {
-        s.ncnt += 1;
-    }
-    if ops.iter().any(|o| o.op == 0) {
-        s.zcnt += 1;
+fn count(s: &mut SetState, sem_num: usize, wait_zero: bool) {
+    if let Some(sem) = s.sems.get_mut(sem_num) {
+        if wait_zero {
+            sem.zcnt += 1;
+        } else {
+            sem.ncnt += 1;
+        }
     }
 }
 
-fn uncount(s: &mut SetState, ops: &[Op]) {
-    if ops.iter().any(|o| o.op < 0) {
-        s.ncnt = s.ncnt.saturating_sub(1);
-    }
-    if ops.iter().any(|o| o.op == 0) {
-        s.zcnt = s.zcnt.saturating_sub(1);
+fn uncount(s: &mut SetState, counted: &mut Option<(usize, bool)>) {
+    if let Some((sem_num, wait_zero)) = counted.take()
+        && let Some(sem) = s.sems.get_mut(sem_num)
+    {
+        if wait_zero {
+            sem.zcnt = sem.zcnt.saturating_sub(1);
+        } else {
+            sem.ncnt = sem.ncnt.saturating_sub(1);
+        }
     }
 }

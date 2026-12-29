@@ -113,6 +113,30 @@ pub(crate) fn tst_reg_bcond(g: &mut Gen, wide: bool, first: u64, second: u64) ->
     branch(g, g.ip(), |i| table[i], &[slot::ops(first, second, 0, 0)])
 }
 
+/// `ADD`/`SUB Xd/Wd, Xn/Wn, #imm` (`S=0`, `Rd != 31`) followed by `CBZ`/`CBNZ Xd/Wd`.
+pub(crate) fn add_imm_cbz(g: &mut Gen, wide: bool, rd: u32, rn: u32, imm: i64) -> Option<i32> {
+    let imm = i16::try_from(imm).ok()? as u16;
+    let at = g.ip();
+    let next = g.peek()?;
+    // `CBZ`/`CBNZ`: `sf 011010 op imm19 Rt`.
+    if next & 0x7e00_0000 != 0x3400_0000 {
+        return None;
+    }
+    if ((next >> 31) != 0) != wide || (next & 0x1f) != rd {
+        return None;
+    }
+    let is_cbnz = (next >> 24) & 1 != 0;
+    let taken = at.wrapping_add(decode::branch_imm19(next) as u64);
+    let fallthrough = at + 4;
+    let (if_zero, if_nonzero) = if is_cbnz { (fallthrough, taken) } else { (taken, fallthrough) };
+    let gadget = if wide { gadget_fused_add_imm_cbz_64 } else { gadget_fused_add_imm_cbz_32 };
+    g.start(gadget, slot::ops(slot::base(rn), 0, slot::dest(rd), imm));
+    g.jump_slot(if_zero);
+    g.jump_slot(if_nonzero);
+    g.consume(1);
+    Some(crate::BLOCK_ENDS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +247,40 @@ mod tests {
                 assert_eq!(got, want, "{name} cond {cond}");
             }
         }
+    }
+
+    #[test]
+    fn add_sub_imm_fuses_with_cbz_cbnz() {
+        // sub x1, x1, #1 (0xd100_0421); cbnz x1, -4 (0xb5ff_ffe1)
+        let (g, _) = fused(&[0xd100_0421, 0xb5ff_ffe1]).expect("sub x1,#1 + cbnz x1");
+        assert_eq!(g, gadget_fused_add_imm_cbz_64 as *const () as usize as u64);
+        // add w2, w3, #5 (0x1100_1462); cbz w2, +8 (0x3400_0042)
+        let (g, _) = fused(&[0x1100_1462, 0x3400_0042]).expect("add w2,w3,#5 + cbz w2");
+        assert_eq!(g, gadget_fused_add_imm_cbz_32 as *const () as usize as u64);
+        // Width mismatch or register mismatch must NOT fuse.
+        assert!(fused(&[0xd100_0421, 0x35ff_ffe1]).is_none(), "64-bit sub + 32-bit cbnz");
+        assert!(fused(&[0xd100_0421, 0xb5ff_ffe2]).is_none(), "x1 vs x2");
+        // SP destination (`rd == 31`) must NOT fuse with `cbz xzr`.
+        assert!(fused(&[0xd100_043f, 0xb400_005f]).is_none(), "sub sp + cbz xzr");
+    }
+
+    #[test]
+    fn shl_sri_and_ushr_sli_fuse_to_rotl() {
+        let decode_two = |insns: &[u32]| {
+            let page = crate::harness::page(0x1000, insns);
+            let mut b = crate::Builder::start(0x1000, &page);
+            assert_eq!(crate::step::gen_step(&mut b), crate::DECODED);
+            (b.ip(), b.code().to_vec())
+        };
+        // shl v0.4s, v1.4s, #12 (0x4f2c_5420) + sri v0.4s, v1.4s, #20 (0x6f2c_4420)
+        let (ip, code) = decode_two(&[0x4f2c_5420, 0x6f2c_4420]);
+        assert_eq!(ip, 0x1008);
+        assert_eq!(code[0], gadget_vector_rotl_4s as *const () as usize as u64);
+        // Same dest and source (vd == vn) must NOT fuse.
+        let (ip, _) = decode_two(&[0x4f2c_5400, 0x6f2c_4400]);
+        assert_eq!(ip, 0x1004);
+        // Non-complementary shifts (#12 + #19 != 32) must NOT fuse.
+        let (ip, _) = decode_two(&[0x4f2c_5420, 0x6f2d_4420]);
+        assert_eq!(ip, 0x1004);
     }
 }

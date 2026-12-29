@@ -202,41 +202,6 @@ const _: () = {
     );
 };
 
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct uptime_info {
-    pub uptime_ticks: u64,
-    pub load_1m: u64,
-    pub load_5m: u64,
-    pub load_15m: u64,
-}
-const _: () = {
-    assert!(
-        std::mem::size_of::<uptime_info>() == 32,
-        "Size of uptime_info"
-    );
-    assert!(
-        std::mem::align_of::<uptime_info>() == 8,
-        "Alignment of uptime_info"
-    );
-    assert!(
-        std::mem::offset_of!(uptime_info, uptime_ticks) == 0,
-        "Offset of field: uptime_info::uptime_ticks"
-    );
-    assert!(
-        std::mem::offset_of!(uptime_info, load_1m) == 8,
-        "Offset of field: uptime_info::load_1m"
-    );
-    assert!(
-        std::mem::offset_of!(uptime_info, load_5m) == 16,
-        "Offset of field: uptime_info::load_5m"
-    );
-    assert!(
-        std::mem::offset_of!(uptime_info, load_15m) == 24,
-        "Offset of field: uptime_info::load_15m"
-    );
-};
-
 plain::plain! {
     uname { system, hostname, release, version, arch, domain }
     sys_info {

@@ -124,6 +124,47 @@ impl OffloadSlot {
 //
 // `#[repr(align(16))]` stays and is not decoration: `cpu_state` embeds
 // `union arm64_vreg`, whose 128-bit lanes the SIMD gadgets address.
+/// Task-owned [`fiber_frame`] whose embedded [`cpu_state`] sits at offset 0.
+///
+/// Embedding the 1 KB frame directly inside `struct task` lets the JIT run
+/// in-place without copying `cpu_state` (~900 B x 2) across every syscall,
+/// while preserving `task.cpu.get() -> *mut cpu_state` for all existing
+/// callers.
+#[repr(transparent)]
+pub struct CpuFrame(std::cell::UnsafeCell<iul_abi::fiber_frame>);
+
+impl CpuFrame {
+    /// Zeroed frame with default `cpu_state`.
+    pub fn new() -> Self {
+        Self(std::cell::UnsafeCell::new(iul_abi::fiber_frame::default()))
+    }
+
+    /// Raw pointer to the embedded `cpu_state` at offset 0.
+    #[inline(always)]
+    pub fn get(&self) -> *mut cpu_state {
+        const { assert!(std::mem::offset_of!(iul_abi::fiber_frame, cpu) == 0) };
+        self.0.get().cast::<cpu_state>()
+    }
+
+    /// Mutable reference to the embedded `cpu_state` during task construction.
+    #[inline(always)]
+    pub fn get_mut(&mut self) -> &mut cpu_state {
+        &mut self.0.get_mut().cpu
+    }
+
+    /// Raw pointer to the enclosing `fiber_frame` for zero-copy JIT entry.
+    #[inline(always)]
+    pub fn frame_ptr(&self) -> *mut iul_abi::fiber_frame {
+        self.0.get()
+    }
+}
+
+impl Default for CpuFrame {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[repr(align(16))]
 // **Not `Copy` or `Clone`.** bindgen derives both on every struct and this one
 // carried them across; the moment a field became an atomic they stopped meaning
@@ -132,7 +173,7 @@ impl OffloadSlot {
 // else. `task_cleanup` beside it lost them the same way when its four pointers
 // became `AtomicPtr`.
 pub struct task {
-    pub cpu: std::cell::UnsafeCell<cpu_state>,
+    pub cpu: CpuFrame,
     /// The guest address space. **Two different things guard this field and
     /// neither replaces the other**, which is what one line saying "locked by
     /// general_lock" hid until 2026-09-11.
@@ -445,7 +486,9 @@ pub struct task {
     ///
     /// `syscall_restart_num` was a fifth field. Nothing read it.
     /// Only this task's thread touches it, while others may hold a `&task`.
-    pub restart: std::cell::UnsafeCell<syscall_restart>,
+    /// `RefCell` enforces single-borrow exclusivity at runtime so safe callers
+    /// cannot create aliased `&mut` references via reentrant `with_current_restart`.
+    pub restart: std::cell::RefCell<syscall_restart>,
     /// locked by pids_lock
     pub exit_code: AtomicU32,
     /// Reaped-but-not-waited-for. Written once by `exitcalls`' reaping path,

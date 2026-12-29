@@ -23,30 +23,42 @@
     NAME(\name\()_end) :
 .endm
 
+/*
+ * Base-only `[Xn]` addressing for every 128-bit `ldr q`/`str q` on `_cpu`:
+ * Apple Silicon only hits fast 128-bit store-to-load forwarding on base-only
+ * loads and stores; register-offset forms (`[_cpu, w22, uxtw]` or
+ * `[_cpu, x12, lsl #4]`) suffer a full ~10-cycle store-forwarding stall on
+ * back-to-back vector register dependencies.
+ */
 .macro vector_begin
-    ldr q1, [_cpu, w22, uxtw]
+    add x11, _cpu, w22, uxtw
+    ldr q1, [x11]
 .endm
 .macro vector_second
     ubfx x11, _ops, #32, #8
-    ldr q2, [_cpu, x11, lsl #4]
+    add x11, _cpu, x11, lsl #4
+    ldr q2, [x11]
 .endm
 .macro vector_third
     lsr x13, _ops, #48
-    ldr q3, [_cpu, x13, lsl #4]
+    add x13, _cpu, x13, lsl #4
+    ldr q3, [x13]
 .endm
 /* Where v0 goes, and what is there if it is an operand too. */
 .macro vector_kept
     ubfx x12, _ops, #40, #8
-    ldr q0, [_cpu, x12, lsl #4]
+    add x12, _cpu, x12, lsl #4
+    ldr q0, [x12]
 .endm
 .macro vector_end_kept
     step
-    str q0, [_cpu, x12, lsl #4]
+    str q0, [x12]
     jump x9
     .p2align 4
 .endm
 .macro vector_end
     ubfx x12, _ops, #40, #8
+    add x12, _cpu, x12, lsl #4
     vector_end_kept
 .endm
 
@@ -126,7 +138,8 @@
  */
 .macro make_vector_move bits, r
 .gadget vector_move_\bits
-    ldr \r\()0, [_cpu, w22, uxtw]
+    add x11, _cpu, w22, uxtw
+    ldr \r\()0, [x11]
     vector_end
 .endm
 make_vector_move 8, b
@@ -183,8 +196,7 @@ make_insert 64, ldr, str, x10
     dup v2.2d, x13
     vector_kept
     bit v0.\bytes, v1.\bytes, v2.\bytes
-    str q0, [_cpu, x12, lsl #4]
-    gret
+    vector_end_kept
 .endm
 make_shift_insert 8b, 8b
 make_shift_insert 16b, 16b
@@ -202,8 +214,123 @@ make_shift_insert 2d, 16b
     fmov d2, x13
     vector_kept
     bit v0.8b, v1.8b, v2.8b
-    str q0, [_cpu, x12, lsl #4]
-    gret
+    vector_end_kept
+
+/*
+ * USRA, SSRA, URSRA and SRSRA: shift right and accumulate into Vd in one gadget.
+ * Code stream: [gadget][ops, with negative shift amount in bits 48..63]
+ */
+.macro make_shift_add name, shift, arrangement
+.gadget vector_\name\()_\arrangement
+    vector_begin
+    lsr x11, _ops, #48
+    dup v2.16b, w11
+    \shift v1.\arrangement, v1.\arrangement, v2.\arrangement
+    vector_kept
+    add v0.\arrangement, v0.\arrangement, v1.\arrangement
+    vector_end_kept
+.endm
+.macro make_shift_add_group name, shift
+    make_shift_add \name, \shift, 8b
+    make_shift_add \name, \shift, 16b
+    make_shift_add \name, \shift, 4h
+    make_shift_add \name, \shift, 8h
+    make_shift_add \name, \shift, 2s
+    make_shift_add \name, \shift, 4s
+    make_shift_add \name, \shift, 2d
+.gadget vector_\name\()_1d
+    vector_begin
+    lsr x11, _ops, #48
+    dup v2.16b, w11
+    \shift d1, d1, d2
+    vector_kept
+    add d0, d0, d1
+    vector_end_kept
+.endm
+make_shift_add_group ssra,  sshl
+make_shift_add_group usra,  ushl
+make_shift_add_group srsra, srshl
+make_shift_add_group ursra, urshl
+
+/*
+ * Fused NEON lane rotate: SHL + SRI, SHL + USRA, or USHR + SLI with
+ * complementary shifts on the same source (Vd != Vn).
+ * Code stream: [gadget][ops: imm[7:0] = +k (left), imm[15:8] = -(bits - k) (right)]
+ */
+.macro make_rotl arrangement, bytes
+.gadget vector_rotl_\arrangement
+    vector_begin
+    ubfx x11, _ops, #48, #8
+    lsr x13, _ops, #56
+    dup v2.16b, w11
+    dup v3.16b, w13
+    ushl v0.\arrangement, v1.\arrangement, v2.\arrangement
+    ushl v1.\arrangement, v1.\arrangement, v3.\arrangement
+    orr v0.\bytes, v0.\bytes, v1.\bytes
+    vector_end
+.endm
+make_rotl 8b,  8b
+make_rotl 16b, 16b
+make_rotl 4h,  8b
+make_rotl 8h,  16b
+make_rotl 2s,  8b
+make_rotl 4s,  16b
+make_rotl 2d,  16b
+.gadget vector_rotl_1d
+    vector_begin
+    ubfx x11, _ops, #48, #8
+    lsr x13, _ops, #56
+    dup v2.16b, w11
+    dup v3.16b, w13
+    ushl d0, d1, d2
+    ushl d1, d1, d3
+    orr v0.8b, v0.8b, v1.8b
+    vector_end
+
+/*
+ * Inline ARMv8.0-A SHA-3 (FEAT_SHA3): EOR3, BCAX, RAX1 and XAR built purely
+ * from baseline AdvSIMD instructions (preserving the Apple A9 ISA floor).
+ * Code stream:
+ *   EOR3/BCAX: [gadget][ops: Vn, Vm/2, Vd/2, Va/16]
+ *   RAX1:      [gadget][ops: Vn, Vm/2, Vd/2, 0]
+ *   XAR (r>0): [gadget][ops: Vn, Vm/2, Vd/2, (-r) | ((64 - r) << 8)]
+ */
+.gadget vector_eor3
+    vector_begin
+    vector_second
+    vector_third
+    eor v0.16b, v1.16b, v2.16b
+    eor v0.16b, v0.16b, v3.16b
+    vector_end
+
+.gadget vector_bcax
+    vector_begin
+    vector_second
+    vector_third
+    bic v0.16b, v2.16b, v3.16b
+    eor v0.16b, v1.16b, v0.16b
+    vector_end
+
+.gadget vector_rax1
+    vector_begin
+    vector_second
+    shl v0.2d, v2.2d, #1
+    usra v0.2d, v2.2d, #63
+    eor v0.16b, v1.16b, v0.16b
+    vector_end
+
+.gadget vector_xar
+    vector_begin
+    vector_second
+    eor v1.16b, v1.16b, v2.16b
+    ubfx x11, _ops, #48, #8
+    lsr x13, _ops, #56
+    dup v2.16b, w11
+    dup v3.16b, w13
+    ushl v0.2d, v1.2d, v2.2d
+    ushl v1.2d, v1.2d, v3.2d
+    orr v0.16b, v0.16b, v1.16b
+    vector_end
 
 /*
  * TBL and TBX with a table of two to four registers that are next to each other in

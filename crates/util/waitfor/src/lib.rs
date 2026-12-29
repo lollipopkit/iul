@@ -58,13 +58,6 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[allow(
-    non_upper_case_globals,
-    non_camel_case_types,
-    non_snake_case,
-    dead_code,
-    clippy::all
-)]
 /// `lock_t`, `cond_t` and the `struct task` fields a wait touches.
 ///
 /// Generated from `kernel/task.h` until 2026-09-08, for the reason

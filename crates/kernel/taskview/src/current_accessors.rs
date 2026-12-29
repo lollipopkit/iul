@@ -363,8 +363,7 @@ pub fn current_tgid() -> i32 {
 /// delivery deciding on a rewind, and a socket wait reclassifying the call it
 /// is inside. No other thread has a reason to look, and none does.
 pub fn with_current_restart<R>(f: impl FnOnce(&mut kernel_syscallrestart::SyscallRestart) -> R) -> Option<R> {
-    // SAFETY: only this thread touches `restart`, and the borrow ends with `f`.
-    with_current_task(|t| f(unsafe { &mut *t.restart.get() }))
+    with_current_task(|t| f(&mut t.restart.borrow_mut()))
 }
 
 /// Run `f` with the calling task's tracing state; `None` before the first
@@ -392,6 +391,13 @@ pub fn with_current_ptrace<R>(f: impl FnOnce(&ffi::ptrace_state) -> R) -> Option
 #[inline]
 pub fn current_cpu() -> *mut iul_abi::cpu_state {
     with_current_task(|t| t.cpu.get()).unwrap_or(std::ptr::null_mut())
+}
+
+/// The calling task's embedded JIT frame (`&task.cpu` as `*mut fiber_frame`),
+/// or null for a thread with no task.
+#[inline]
+pub fn current_frame() -> *mut iul_abi::fiber_frame {
+    with_current_task(|t| t.cpu.frame_ptr()).unwrap_or(std::ptr::null_mut())
 }
 
 /// The calling task's registers, lent for `f`; `None` for a thread with no

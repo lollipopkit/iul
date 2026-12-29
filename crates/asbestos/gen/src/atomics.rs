@@ -60,9 +60,9 @@ pub(super) fn atomic_rmw(g: &mut Gen, insn: u32) -> c_int {
     let rt = insn & 0x1f;
     let op = (insn >> 12) & 0xf;
 
-    // Nine operations, 0 through 8. Anything above is unallocated.
+    // Nine operations, 0 through 8. `LDAPR` sits in the `op = 0xc` hole.
     if op > 0x8 {
-        return g.undefined();
+        return crate::features::lrcpc(g, insn).unwrap_or_else(|| g.undefined());
     }
 
     g.address(rn);

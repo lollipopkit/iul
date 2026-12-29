@@ -21,6 +21,7 @@ kernel-exitcalls = { path = "../exitcalls" }
 libc.workspace = true
 pollindex = { path = "../../fs/pollindex" }
 util-timeabi = { path = "../../util/timeabi" }
+util-plain = { path = "../../util/plain" }
 kernel-usercopy = { path = "../usercopy" }
 util-strace = { path = "../../util/strace" }
 

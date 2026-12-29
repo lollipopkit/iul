@@ -119,10 +119,22 @@ pub fn realfs_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
 /// the implementations, which is what this was.
 ///
 /// # Safety
-/// `buf` points to `size` readable bytes, and `fd` is live.
+/// `fd` is null or points to a live `ffi::fd`; when `size > 0`, `buf` points to
+/// `size` readable bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn realfs_write(fd: &ffi::fd, buf: *const c_void, size: usize) -> isize {
-    // SAFETY: the caller's, as declared in `iul.h`.
+pub unsafe extern "C" fn realfs_write(fd: *mut ffi::fd, buf: *const c_void, size: usize) -> isize {
+    if fd.is_null() {
+        return errno::EBADF as isize;
+    }
+    // SAFETY: `fd` is non-null and live per the caller's contract.
+    let fd = unsafe { &*fd };
+    if size == 0 {
+        return realfs_write_bytes(fd, &[]);
+    }
+    if buf.is_null() {
+        return guest_errno::isize_::EFAULT;
+    }
+    // SAFETY: `buf` is non-null and points to `size` readable bytes per caller's contract.
     realfs_write_bytes(fd, unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) })
 }
 

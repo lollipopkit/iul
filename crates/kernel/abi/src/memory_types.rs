@@ -65,6 +65,10 @@ pub struct Image {
     /// The executable's description: a counted reference, released with the
     /// space.
     pub exefile: Option<crate::FdOwned>,
+    /// Shared RAII token holding the executable's `ETXTBSY` write denial on
+    /// its inode, cloned on `fork` and released when the last `mm` exits or
+    /// execs another program.
+    pub exefile_deny: Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>>,
     pub exe_bias: addr_t,
     pub exe_entry: addr_t,
 }
