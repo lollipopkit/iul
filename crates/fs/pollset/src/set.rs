@@ -395,6 +395,7 @@ impl<M: Members> PollSet<M> {
         for member in self.members.drain(..) {
             member.watchers.remove_waiter(&self.waiter);
         }
+        self.waiter.release();
         self.active = 0;
         self.sockets = 0;
         self.urgent = None;

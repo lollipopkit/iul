@@ -238,7 +238,7 @@ pub(super) fn report_thread_exit(me: kernel_pids::Task<'_>, status: c_int) -> bo
     if let Some(g) = tracer.group() {
         kernel_tgroup::tgroup_notify_child_exit(g);
     }
-    let mut info = ffi::siginfo_ { sig: ffi::SIGCHLD_ as c_int, ..Default::default() };
+    let mut info = ffi::siginfo_::new(ffi::SIGCHLD_ as c_int, 0);
     info.set_child(me.pid(), report.uid, status as i32, 0, 0);
     kernel_sigqueue::childinfo::decode_in_place(&mut info);
     signaldeliver::send_exit_signal(tracer, ffi::SIGCHLD_ as c_int, info);
@@ -361,7 +361,7 @@ fn kill_orphaned_pgrp(pids: &kernel_pids::PidsHeld, group: kernel_pids::Group<'_
         return;
     }
     for sig in [ffi::SIGHUP_, ffi::SIGCONT_] {
-        let info = ffi::siginfo_ { sig: sig as c_int, code: ffi::SI_KERNEL_ as _, ..Default::default() };
+        let info = ffi::siginfo_::new(sig as c_int, ffi::SI_KERNEL_ as _);
         signaldeliver::send_group_signal_locked(pids, pgid as u32, sig as c_int, info);
     }
 }

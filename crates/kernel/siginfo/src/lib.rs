@@ -67,9 +67,25 @@ pub struct siginfo_ {
     /// reading them at all was undefined behaviour. A field is part of the
     /// value, so every construction and every move carries it.
     pub _pad0: int_t,
-    pub fields: SigInfoFields,
+    /// Private so every `siginfo_` value is constructed via `Default` or
+    /// `from_le_bytes` (initializing all 128 bytes) and mutated only through
+    /// the padding-free setters below.
+    fields: SigInfoFields,
 }
 impl siginfo_ {
+    /// A zeroed `siginfo_` with `si_signo` and `si_code` set and all 112
+    /// payload bytes explicitly initialised to zero.
+    #[inline]
+    pub const fn new(sig: int_t, code: int_t) -> Self {
+        Self {
+            sig,
+            sig_errno: 0,
+            code,
+            _pad0: 0,
+            fields: SigInfoFields { _pad: [0; 112] },
+        }
+    }
+
     /// The guest's 128 bytes, as the struct -- the header's four words and
     /// the union as its padding member, which every other member overlays.
     ///
@@ -112,6 +128,7 @@ impl siginfo_ {
             pid,
             uid,
             status,
+            _pad: 0,
             utime,
             stime,
         };
@@ -131,6 +148,7 @@ impl siginfo_ {
             overrun,
             value: sigval_ { sv_ptr: value },
             _private: 0,
+            _pad: 0,
         };
     }
 
@@ -143,8 +161,8 @@ impl siginfo_ {
     /// Read `si_tid` from the `_timer` payload.
     #[inline]
     pub fn timer_id(&self) -> int_t {
-        // SAFETY: every union member consists of initialised plain integers (`SigInfoFields`
-        // is always fully initialised on construction and has no uninitialised padding).
+        // SAFETY: `fields` is private and every constructor/setter keeps all
+        // 128 bytes initialised with no implicit padding.
         unsafe { self.fields.timer.timer }
     }
 
@@ -184,6 +202,7 @@ pub struct SigInfoChild {
     pub pid: pid_t_,
     pub uid: uid_t_,
     pub status: int_t,
+    pub _pad: int_t,
     pub utime: sqword_t,
     pub stime: sqword_t,
 }
@@ -193,8 +212,17 @@ const _: () = {
     assert!(std::mem::offset_of!(SigInfoChild, pid) == 0, "Offset of SigInfoChild::pid");
     assert!(std::mem::offset_of!(SigInfoChild, uid) == 4, "Offset of SigInfoChild::uid");
     assert!(std::mem::offset_of!(SigInfoChild, status) == 8, "Offset of SigInfoChild::status");
+    assert!(std::mem::offset_of!(SigInfoChild, _pad) == 12, "Offset of SigInfoChild::_pad");
     assert!(std::mem::offset_of!(SigInfoChild, utime) == 16, "Offset of SigInfoChild::utime");
     assert!(std::mem::offset_of!(SigInfoChild, stime) == 24, "Offset of SigInfoChild::stime");
+    assert!(
+        std::mem::size_of::<SigInfoChild>()
+            == std::mem::size_of::<pid_t_>()
+                + std::mem::size_of::<uid_t_>()
+                + 2 * std::mem::size_of::<int_t>()
+                + 2 * std::mem::size_of::<sqword_t>(),
+        "SigInfoChild has implicit padding"
+    );
 };
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
@@ -211,12 +239,19 @@ const _: () = {
 pub struct SigInfoSys {
     pub addr: addr_t,
     pub syscall: int_t,
+    pub _pad: int_t,
 }
 const _: () = {
     assert!(std::mem::size_of::<SigInfoSys>() == 16, "Size of SigInfoSys");
     assert!(std::mem::align_of::<SigInfoSys>() == 8, "Alignment of SigInfoSys");
     assert!(std::mem::offset_of!(SigInfoSys, addr) == 0, "Offset of SigInfoSys::addr");
     assert!(std::mem::offset_of!(SigInfoSys, syscall) == 8, "Offset of SigInfoSys::syscall");
+    assert!(std::mem::offset_of!(SigInfoSys, _pad) == 12, "Offset of SigInfoSys::_pad");
+    assert!(
+        std::mem::size_of::<SigInfoSys>()
+            == std::mem::size_of::<addr_t>() + 2 * std::mem::size_of::<int_t>(),
+        "SigInfoSys has implicit padding"
+    );
 };
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
@@ -225,6 +260,7 @@ pub struct SigInfoTimer {
     pub overrun: int_t,
     pub value: sigval_,
     pub _private: int_t,
+    pub _pad: int_t,
 }
 const _: () = {
     assert!(std::mem::size_of::<SigInfoTimer>() == 24, "Size of SigInfoTimer");
@@ -233,6 +269,12 @@ const _: () = {
     assert!(std::mem::offset_of!(SigInfoTimer, overrun) == 4, "Offset of SigInfoTimer::overrun");
     assert!(std::mem::offset_of!(SigInfoTimer, value) == 8, "Offset of SigInfoTimer::value");
     assert!(std::mem::offset_of!(SigInfoTimer, _private) == 16, "Offset of SigInfoTimer::_private");
+    assert!(std::mem::offset_of!(SigInfoTimer, _pad) == 20, "Offset of SigInfoTimer::_pad");
+    assert!(
+        std::mem::size_of::<SigInfoTimer>()
+            == 4 * std::mem::size_of::<int_t>() + std::mem::size_of::<sigval_>(),
+        "SigInfoTimer has implicit padding"
+    );
 };
 const _: () = {
     assert!(std::mem::size_of::<SigInfoFields>() == 112, "Size of SigInfoFields");

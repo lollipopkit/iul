@@ -219,7 +219,7 @@ def test_only_files() -> set[Path]:
     """
     out: set[Path] = set()
     pattern = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+(\w+)\s*;")
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts:
             continue
         for m in pattern.finditer(path.read_text(errors="replace")):
@@ -277,7 +277,7 @@ def exported_statics() -> dict[str, str]:
 def _no_mangle(pattern: re.Pattern) -> dict[str, str]:
     found: dict[str, str] = {}
     test_only = test_only_files()
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts or path in test_only:
             continue
         text = blank_comments(path.read_text(errors="replace"))
@@ -455,7 +455,7 @@ def rust_table_entries() -> set[str]:
     """Names inside struct-field `Some(...)`, which is how a Rust-built ops table holds one."""
     names: set[str] = set()
     pattern = re.compile(r":\s*Some\((\w+)\)")
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts:
             continue
         text = blank_comments(path.read_text(errors="replace"))
@@ -487,7 +487,7 @@ def rust_extern_declared() -> set[str]:
     names: set[str] = set()
     block_re = re.compile(r'unsafe\s+extern\s+"C"\s*\{[^}]*\}')
     fn_re = re.compile(r"\bfn\s+(\w+)")
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts:
             continue
         text = blank_comments(path.read_text(errors="replace"))

@@ -544,6 +544,10 @@ pub fn sys_splice(
     if in_fifo && out_fifo
         && let Some(res) = pipecalls::splice_pipes(&in_fd, &out_fd, moved as usize, nonblock)
     {
+        if res > 0 {
+            was_read(&in_fd, res as i64);
+            wrote(&out_fd, res as i64);
+        }
         return Errno::split(res as i64);
     }
     let total = copy_between(&in_fd, &mut in_off, &out_fd, &mut out_off, moved as u32, nonblock);

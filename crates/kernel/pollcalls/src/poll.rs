@@ -340,9 +340,18 @@ fn sys_poll(fds: u64, nfds: c_uint, timeout: c_int) -> i64 {
             if nfds <= STACK_FDS {
                 (&mut stack_merged[..nfds], &mut stack_head[..nfds], &mut stack_next[..nfds])
             } else {
-                heap_merged = vec![0i32; nfds];
-                heap_head = vec![usize::MAX; nfds];
-                heap_next = vec![usize::MAX; nfds];
+                heap_merged = Vec::new();
+                heap_head = Vec::new();
+                heap_next = Vec::new();
+                if heap_merged.try_reserve_exact(nfds).is_err()
+                    || heap_head.try_reserve_exact(nfds).is_err()
+                    || heap_next.try_reserve_exact(nfds).is_err()
+                {
+                    return ENOMEM;
+                }
+                heap_merged.resize(nfds, 0);
+                heap_head.resize(nfds, usize::MAX);
+                heap_next.resize(nfds, usize::MAX);
                 (&mut heap_merged, &mut heap_head, &mut heap_next)
             };
         {

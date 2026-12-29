@@ -48,10 +48,7 @@ fn group<R>(f: impl FnOnce(&ffi::tgroup) -> R) -> Option<R> {
 /// A zeroed `siginfo_` with a `si_code` set. Everything a timer sends carries
 /// `SI_TIMER`.
 fn timer_info() -> ffi::siginfo_ {
-    ffi::siginfo_ {
-        code: ffi::SI_TIMER_,
-        ..Default::default()
-    }
+    ffi::siginfo_::new(0, ffi::SI_TIMER_)
 }
 
 /// What an `ITIMER_REAL` fires: a `SIGALRM` to the **process**.

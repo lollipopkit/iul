@@ -341,8 +341,9 @@ pub fn splice_pipes(
     nonblock: bool,
 ) -> Option<isize> {
     let (ie, oe) = (end_of(in_fd)?, end_of(out_fd)?);
-    let nonblock = nonblock || nonblocking(in_fd) || nonblocking(out_fd);
-    Some(written(ie.splice(oe, len, nonblock)))
+    let in_nonblock = nonblock || nonblocking(in_fd);
+    let out_nonblock = nonblock || nonblocking(out_fd);
+    Some(written(ie.splice(oe, len, in_nonblock, out_nonblock)))
 }
 
 /// `tee(2)`: copy bytes from one pipe to another without consuming them.

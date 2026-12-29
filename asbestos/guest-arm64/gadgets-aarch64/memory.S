@@ -633,7 +633,7 @@ stlr_misaligned:
     and _addr, _value, #0x00ffffffffffffff
     tst _addr, #(\bits / 8 - 1)
     b.ne \name\()_slow
-    tlb_lookup store, \bits, \name
+    store_prep \bits, \name
     whole_host
     ubfx x12, _ops, #40, #8          // dest(Rs) == source(Rs) since Rs != 31
     ubfx x13, _ops, #32, #8          // source(Rt)

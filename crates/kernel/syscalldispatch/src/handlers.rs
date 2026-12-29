@@ -128,11 +128,7 @@ pub unsafe fn handle_int_breakpoint() {
     if util_iulenv::env().brk_force_default {
         taskview::with_current_queue(|queue| queue.force_default(ffi::SIGTRAP_ as c_int));
     }
-    let mut info = ffi::siginfo_ {
-        sig: ffi::SIGTRAP_ as c_int,
-        code: TRAP_BRKPT,
-        ..Default::default()
-    };
+    let mut info = ffi::siginfo_::new(ffi::SIGTRAP_ as c_int, TRAP_BRKPT);
     info.set_fault_addr(pc);
     signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
 }
@@ -145,10 +141,7 @@ pub unsafe fn handle_int_undefined() {
     let task = current();
     let cpu = unsafe { (*task).cpu.get() };
     let pc = unsafe { (*cpu).pc };
-    let mut info = ffi::siginfo_ {
-        code: ILL_ILLOPC,
-        ..Default::default()
-    };
+    let mut info = ffi::siginfo_::new(0, ILL_ILLOPC);
     info.set_fault_addr(pc);
     if !signaldeliver::force_deliver_signal(ffi::SIGILL_ as c_int, info) {
         // The guest has a handler, and this is how some programs ask what the CPU has.

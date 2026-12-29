@@ -296,14 +296,14 @@ pub fn signal_kill_task_for_rs(
         // thread's: Linux's prepare_kill_siginfo uses task_tgid_vnr(current) on
         // both paths, and a multithreaded sender reported the sending thread's
         // tid.
-        let mut info = ffi::siginfo_ {
-            code: if thread_directed {
+        let mut info = ffi::siginfo_::new(
+            0,
+            if thread_directed {
                 ffi::SI_TKILL_ as c_int
             } else {
                 ffi::SI_USER_ as c_int
             },
-            ..Default::default()
-        };
+        );
         info.set_kill(
             taskview::current_tgid(),
             taskview::with_current_creds(|c| c.uid()).unwrap_or(0),

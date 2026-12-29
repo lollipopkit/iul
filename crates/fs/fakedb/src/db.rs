@@ -439,15 +439,10 @@ impl Db {
     /// left by then, [`Db::open`] has removed. Until 2026-12-26 each of those closes was a
     /// write transaction.
     pub fn inode_orphaned(&self, inode: InodeT) {
-        // Fast path: within the 100 ms `known()` freshness window, closing an
-        // inode that is known to still have a path needs neither `self.inner`
-        // nor a SQLite `PRAGMA data_version` round trip.
-        if self.known().may_be_unnamed(inode) == Some(false) {
-            return;
-        }
         {
-            // Re-check `PRAGMA data_version` under `inner` when the cache could
-            // not rule out an orphan, keeping lock order strictly `inner -> cache`.
+            // Re-check `PRAGMA data_version` under `inner` so unlinks made by
+            // another SQLite connection are always noticed before concluding an
+            // inode still has a name, keeping lock order strictly `inner -> cache`.
             let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             self.notice_others(&conn);
             let state = self

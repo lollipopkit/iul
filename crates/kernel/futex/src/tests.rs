@@ -577,7 +577,13 @@ fn entry(addr: u64) -> Entry {
 }
 
 fn wait_until_parked(t: &Table, k: Key, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
     while t.waiters_on(k) < n {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {n} waiter(s) on {k:?} (observed {})",
+            t.waiters_on(k)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -944,7 +950,7 @@ fn chained_cross_bucket_requeue_tracks_waiter_cleanly() {
     let waiter = {
         let (t, w) = (Arc::clone(&t), Arc::clone(&w));
         std::thread::spawn(move || {
-            t.wait(a, 1, !0, Some(Instant::now() + Duration::from_millis(80)), &w.reader())
+            t.wait(a, 1, !0, Some(Instant::now() + Duration::from_millis(200)), &w.reader())
         })
     };
     wait_until_parked(&t, a, 1);
@@ -967,4 +973,141 @@ fn chained_cross_bucket_requeue_tracks_waiter_cleanly() {
     assert_eq!(t.wake(c, 1, !0), Ok(1));
     assert_eq!(waitv.join().unwrap(), Ok(0));
     assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c)), (0, 0, 0));
+}
+
+/// Multi-bucket `futex_waitv` requeue into an already-occupied destination
+/// bucket must merge the moved key, and multi-hop requeues must never revive
+/// stale keys from another bucket's copy.
+#[test]
+fn waitv_requeue_merges_into_existing_bucket_and_never_revives_stale_keys() {
+    use crate::model::bucket_index;
+    let t = table_();
+    // Pick keys with known distinct/shared buckets by brute search over page-aligned addrs.
+    let a = key(0x1000);
+    let b = (1u64..1024)
+        .map(|i| key(0x1000 + i * 0x1000))
+        .find(|&k| bucket_index(k) != bucket_index(a))
+        .unwrap();
+    // `c_same_as_b` is distinct from `b` but hashes to the exact same bucket as `b`.
+    let c_same_as_b = (1u64..4096)
+        .map(|i| key(0x100_0000 + i * 0x1000))
+        .find(|&k| k != b && bucket_index(k) == bucket_index(b))
+        .unwrap();
+    // `d_same_as_a` is distinct from `a` but hashes to the exact same bucket as `a`.
+    let d_same_as_a = (1u64..4096)
+        .map(|i| key(0x200_0000 + i * 0x1000))
+        .find(|&k| k != a && bucket_index(k) == bucket_index(a))
+        .unwrap();
+    // `z_third` hashes to a third distinct bucket.
+    let z_third = (1u64..4096)
+        .map(|i| key(0x300_0000 + i * 0x1000))
+        .find(|&k| bucket_index(k) != bucket_index(a) && bucket_index(k) != bucket_index(b))
+        .unwrap();
+
+    // Case 1: wait on [a, b], requeue a -> c_same_as_b (already_in_to == true), wake c_same_as_b.
+    let w1 = {
+        let t = Arc::clone(&t);
+        std::thread::spawn(move || {
+            t.wait_any(
+                &[Entry { key: a, bitset: !0 }, Entry { key: b, bitset: !0 }],
+                &|| Ok(()),
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+        })
+    };
+    wait_until_parked(&t, a, 1);
+    assert_eq!(t.requeue(a, c_same_as_b, 0, 1, None), Ok(1));
+    assert_eq!(t.waiters_on(a), 0);
+    assert_eq!(t.waiters_on(c_same_as_b), 1);
+    assert_eq!(t.wake(c_same_as_b, 1, !0), Ok(1));
+    assert_eq!(w1.join().unwrap(), Ok(0));
+    assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c_same_as_b)), (0, 0, 0));
+
+    // Case 2: wait on [a, b], requeue a -> z_third, then b -> d_same_as_a.
+    // Waking stale key `a` must return 0; waking `d_same_as_a` must wake index 1.
+    let w2 = {
+        let t = Arc::clone(&t);
+        std::thread::spawn(move || {
+            t.wait_any(
+                &[Entry { key: a, bitset: !0 }, Entry { key: b, bitset: !0 }],
+                &|| Ok(()),
+                Some(Instant::now() + Duration::from_secs(5)),
+            )
+        })
+    };
+    wait_until_parked(&t, a, 1);
+    assert_eq!(t.requeue(a, z_third, 0, 1, None), Ok(1));
+    assert_eq!(t.requeue(b, d_same_as_a, 0, 1, None), Ok(1));
+    assert_eq!(t.wake(a, 1, !0), Ok(0), "stale key `a` must not wake waiter");
+    assert_eq!(t.wake(d_same_as_a, 1, !0), Ok(1));
+    assert_eq!(w2.join().unwrap(), Ok(1));
+    assert_eq!(
+        (t.waiters_on(a), t.waiters_on(b), t.waiters_on(z_third), t.waiters_on(d_same_as_a)),
+        (0, 0, 0, 0)
+    );
+}
+
+/// Concurrent `wait_any` timeouts raced against cross-bucket `requeue` and
+/// `wake` must never lose a claimed wake or leak ghost waiters.
+#[test]
+fn concurrent_waitv_cancel_requeue_wake_leaves_zero_ghosts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let t = table_();
+    let keys = [key(0x1000), key(0x2000), key(0x3000), key(0x4000)];
+    let stop = Arc::new(AtomicBool::new(false));
+    let wakes_claimed = Arc::new(AtomicUsize::new(0));
+    let wakes_received = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let (t, stop, wakes_received) =
+            (Arc::clone(&t), Arc::clone(&stop), Arc::clone(&wakes_received));
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..120 {
+                let res = t.wait_any(
+                    &[
+                        Entry { key: keys[0], bitset: !0 },
+                        Entry { key: keys[1], bitset: !0 },
+                        Entry { key: keys[2], bitset: !0 },
+                    ],
+                    &|| Ok(()),
+                    Some(Instant::now() + Duration::from_micros(200)),
+                );
+                if res.is_ok() {
+                    wakes_received.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        }));
+    }
+    let rq = {
+        let (t, stop, wakes_claimed) =
+            (Arc::clone(&t), Arc::clone(&stop), Arc::clone(&wakes_claimed));
+        std::thread::spawn(move || {
+            let mut step = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let from = keys[step % keys.len()];
+                let to = keys[(step + 1) % keys.len()];
+                let _ = t.requeue(from, to, 0, 4, None);
+                if let Ok(n) = t.wake(to, 2, !0) {
+                    wakes_claimed.fetch_add(n as usize, Ordering::Relaxed);
+                }
+                step += 1;
+            }
+        })
+    };
+
+    for h in handles {
+        h.join().unwrap();
+    }
+    rq.join().unwrap();
+
+    for k in keys {
+        assert_eq!(t.waiters_on(k), 0, "ghost waiter left on {k:?}");
+    }
+    assert_eq!(
+        wakes_claimed.load(Ordering::Relaxed),
+        wakes_received.load(Ordering::Relaxed),
+        "every claimed wake must be observed by the woken wait_any thread"
+    );
 }

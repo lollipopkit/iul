@@ -267,7 +267,13 @@ impl End {
     ///
     /// Locking both ends together before draining avoids losing bytes from
     /// `self` when `other` is full (`EAGAIN`) or has no readers (`EPIPE`).
-    pub fn splice(&self, other: &End, len: usize, nonblock: bool) -> Written {
+    pub fn splice(
+        &self,
+        other: &End,
+        len: usize,
+        in_nonblock: bool,
+        out_nonblock: bool,
+    ) -> Written {
         if !self.reading || !other.writing {
             return Written::from(EINVAL);
         }
@@ -300,7 +306,7 @@ impl End {
                 return Written { count: EPIPE, broken: true };
             }
             if src.buf.is_empty() {
-                if nonblock {
+                if in_nonblock {
                     return Written::from(EAGAIN);
                 }
                 drop(g2);
@@ -315,7 +321,7 @@ impl End {
             }
             let n = len.min(src.buf.len()).min(dst.room());
             if n == 0 {
-                if nonblock {
+                if out_nonblock {
                     return Written::from(EAGAIN);
                 }
                 drop(g2);
@@ -329,20 +335,34 @@ impl End {
                 continue;
             }
 
-            let moved: Vec<u8> = src.buf.drain(..n).collect();
-            let mut at = 0;
-            while at < n {
-                let Some(seg) = src.segments.front_mut() else {
-                    dst.push(&moved[at..n], false);
-                    break;
+            // Copy directly from `src.buf`'s ring slices into `dst.buf` without
+            // allocating a temporary buffer, then transfer segment boundaries.
+            let (s1, s2) = src.buf.as_slices();
+            let from_s1 = n.min(s1.len());
+            dst.buf.extend(&s1[..from_s1]);
+            if n > from_s1 {
+                dst.buf.extend(&s2[..n - from_s1]);
+            }
+            src.buf.drain(..n);
+            let mut rem = n;
+            while rem > 0 {
+                let (take, packet) = match src.segments.front_mut() {
+                    Some(seg) => {
+                        let take = seg.len.min(rem);
+                        let packet = seg.packet;
+                        seg.len -= take;
+                        if seg.len == 0 {
+                            src.segments.pop_front();
+                        }
+                        (take, packet)
+                    }
+                    None => (rem, false),
                 };
-                let take = seg.len.min(n - at);
-                dst.push(&moved[at..at + take], seg.packet);
-                seg.len -= take;
-                if seg.len == 0 {
-                    src.segments.pop_front();
+                match dst.segments.back_mut() {
+                    Some(last) if !last.packet && !packet => last.len += take,
+                    _ => dst.segments.push_back(Segment { len: take, packet }),
                 }
-                at += take;
+                rem -= take;
             }
             if self_is_first {
                 g1.owner().notify(WRITABLE);

@@ -379,7 +379,11 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
             if nonblock {
                 return EAGAIN as isize;
             }
-            if state.wait(PRODUCED, None) == Woke::Interrupted {
+            let woke = state.wait(PRODUCED, None);
+            if state.generation != generation {
+                return 0;
+            }
+            if woke == Woke::Interrupted {
                 return EINTR as isize;
             }
         } else {
@@ -426,7 +430,11 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
             let ended = match finish {
                 Some(e) => e,
                 None => {
-                    if state.wait(PRODUCED, wait_left) == Woke::Interrupted {
+                    let woke = state.wait(PRODUCED, wait_left);
+                    if state.generation != generation {
+                        return 0;
+                    }
+                    if woke == Woke::Interrupted {
                         Some(EINTR)
                     } else {
                         continue;

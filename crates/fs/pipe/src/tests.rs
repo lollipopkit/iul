@@ -532,10 +532,10 @@ fn splice_moves_bytes_between_distinct_pipes_and_preserves_on_eagain() {
     let (r2, w2) = pair();
     assert!(r1.same_pipe(&w1));
     assert!(!r1.same_pipe(&w2));
-    assert_eq!(r1.splice(&w1, 4, true).count, EINVAL);
+    assert_eq!(r1.splice(&w1, 4, true, true).count, EINVAL);
 
     assert_eq!(w1.write(b"abcdef", true).count, 6);
-    assert_eq!(r1.splice(&w2, 4, true), Written { count: 4, broken: false });
+    assert_eq!(r1.splice(&w2, 4, true, true), Written { count: 4, broken: false });
     assert_eq!(r1.queued(), 2);
     let mut got = [0u8; 4];
     assert_eq!(r2.read(&mut got, true), 4);
@@ -544,7 +544,7 @@ fn splice_moves_bytes_between_distinct_pipes_and_preserves_on_eagain() {
     // Full destination + nonblock must return EAGAIN without losing source bytes.
     w2.set_capacity(4096, false);
     assert_eq!(write(&w2, 4096), 4096);
-    assert_eq!(r1.splice(&w2, 2, true), Written { count: EAGAIN, broken: false });
+    assert_eq!(r1.splice(&w2, 2, true, true), Written { count: EAGAIN, broken: false });
     assert_eq!(r1.queued(), 2);
     let mut rest = [0u8; 2];
     assert_eq!(r1.read(&mut rest, true), 2);
@@ -553,7 +553,7 @@ fn splice_moves_bytes_between_distinct_pipes_and_preserves_on_eagain() {
     // Broken destination raises SIGPIPE (broken = true) and keeps source bytes.
     assert_eq!(w1.write(b"zz", true).count, 2);
     drop(r2);
-    assert_eq!(r1.splice(&w2, 2, true), Written { count: EPIPE, broken: true });
+    assert_eq!(r1.splice(&w2, 2, true, true), Written { count: EPIPE, broken: true });
     assert_eq!(r1.queued(), 2);
 }
 

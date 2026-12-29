@@ -86,25 +86,29 @@ fn writable(flags: u32) -> bool {
     flags & ffi::P_WRITE != 0 && flags & ffi::P_COW == 0
 }
 
-/// The host address for `addr`, or null — **without** changing anything.
-///
-/// The fast half, and what the JIT's TLB fill uses when it must not fault.
-fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
+/// The host address for `addr`, or null — **without** changing anything —
+/// alongside whether the page can be cached writable in the TLB (never true for
+/// a `P_CODE` page, so stores to compiled code always trap for W^X invalidation).
+fn nofault_with_writable(space: Space<'_>, addr: u64, kind: c_int) -> (*mut u8, bool) {
     let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), false);
     };
-    if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
-        return std::ptr::null_mut();
+    let flags = entry.flags();
+    if kind == ffi::MEM_WRITE as c_int && !writable(flags) {
+        return (std::ptr::null_mut(), false);
     }
     if kind == ffi::MEM_WRITE_PTRACE as c_int
-        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+        && flags & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
     {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), false);
     }
-    entry
+    let host = entry
         .host()
         .unwrap()
-        .wrapping_add((addr & PAGE_MASK) as usize)
+        .wrapping_add((addr & PAGE_MASK) as usize);
+    let can_cache_write =
+        kind == ffi::MEM_WRITE as c_int && writable(flags) && flags & ffi::P_CODE == 0;
+    (host, can_cache_write)
 }
 
 /// Is a fault at `page` the stack growing down, and is it within `RLIMIT_STACK`?
@@ -561,10 +565,11 @@ unsafe fn mem_ptr_slow(
             });
         }
 
-        if entry.flags() & ffi::P_COW == 0 {
+        let after_flags = entry.flags();
+        if after_flags & ffi::P_COW == 0 {
             entry.take_back();
             let host = entry.host().unwrap().wrapping_add((addr & PAGE_MASK) as usize);
-            return (host, !ptrace);
+            return (host, !ptrace && after_flags & ffi::P_CODE == 0);
         }
         cow_retries += 1;
         if !break_cow(&mut held, page) || cow_retries >= 16 {
@@ -572,8 +577,7 @@ unsafe fn mem_ptr_slow(
         }
     }
 
-    let host = nofault(held.space(), addr, kind);
-    (host, !host.is_null() && write && !ptrace)
+    nofault_with_writable(held.space(), addr, kind)
 }
 
 // ---------------------------------------------------------------------------

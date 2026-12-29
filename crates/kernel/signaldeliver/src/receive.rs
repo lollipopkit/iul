@@ -62,10 +62,7 @@ use guest_errno::Errno;
 /// `SIGINFO_NIL`: what a signal the kernel raises for its own reasons says
 /// about its sender. `si_code` is `SI_KERNEL` and everything else is zero.
 pub fn kernel_info() -> SigInfo {
-    SigInfo {
-        code: ffi::SI_KERNEL_ as c_int,
-        ..SigInfo::default()
-    }
+    SigInfo::new(0, ffi::SI_KERNEL_ as c_int)
 }
 
 /// What a parent's `SIGCHLD` says about a child that stopped or was trapped:
@@ -88,11 +85,7 @@ pub fn kernel_info() -> SigInfo {
 /// `task->group->leader` through three raw dereferences, which a leaderless
 /// group would have followed into null.
 fn child_info(me: &kernel_pids::Task<'_>, leader: Option<kernel_pids::Task<'_>>, code: c_int, status: c_int) -> SigInfo {
-    let mut info = SigInfo {
-        sig: leader.map_or(0, |l| l.exit_signal()),
-        code,
-        ..SigInfo::default()
-    };
+    let mut info = SigInfo::new(leader.map_or(0, |l| l.exit_signal()), code);
     info.set_child(leader.map_or(0, |l| l.pid()), me.uid(), status, 0, 0);
     info
 }
@@ -316,7 +309,8 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
     // it bailed, the GC re-signalled for ever, and the claude-cli startup
     // deadlocked.
     let altstack = *guard.queue().altstack();
-    if altstack.should_switch(flags, sp) {
+    let switched_altstack = altstack.should_switch(flags, sp);
+    if switched_altstack {
         let (stack, size) = altstack.bounds();
         sp = stack.wrapping_add(size);
     }
@@ -352,6 +346,9 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
         blocked |= mask_of(sig);
     }
     guard.queue_mut().set_blocked(blocked | action.mask);
+    if switched_altstack && altstack.autodisarm() {
+        guard.queue_mut().altstack_mut().disarm();
+    }
 
     // The registers for the handler. An exception clears the exclusive
     // monitor.
@@ -645,10 +642,10 @@ fn no_frame(addr: u64) -> Result<i64, Errno> {
         let held = pagetable::memlock::ReadGuard::current();
         held.is_none_or(|held| !pagetable::memlock::Held::mapped_from(&held, untagged >> ffi::PAGE_BITS))
     };
-    let mut info = ffi::siginfo_ {
-        code: if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,
-        ..Default::default()
-    };
+    let mut info = ffi::siginfo_::new(
+        0,
+        if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,
+    );
     info.set_fault_addr(addr);
     crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, info);
     Err(Errno::EFAULT)

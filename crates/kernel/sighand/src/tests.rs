@@ -234,10 +234,7 @@ fn the_two_unblockable_signals_are_dropped_from_a_mask_without_an_error() {
 // --- delivery -----------------------------------------------------------
 
 fn info_for(sig: c_int) -> kernel_sigqueue::SigInfo {
-    kernel_sigqueue::SigInfo {
-        sig,
-        ..Default::default()
-    }
+    kernel_sigqueue::SigInfo::new(sig, 0)
 }
 
 /// The rule the whole ordering exists for: **a blocked signal is never

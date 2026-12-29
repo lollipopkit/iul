@@ -271,11 +271,24 @@ fn a_new_thread_and_an_exec_both_start_with_none() {
 }
 
 #[test]
-fn altstack_handles_high_address_without_overflow_and_rejects_invalid_flags() {
+fn altstack_handles_high_address_without_overflow_and_validates_flags() {
+    const SS_AUTODISARM: u32 = 1 << 31;
     let mut s = AltStack::default();
-    assert_eq!(s.set(0x1000, MINSIGSTKSZ, SS_ONSTACK, 0), Err(-22));
+    // Invalid flag combinations must be rejected with EINVAL.
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, SS_ONSTACK | SS_DISABLE, 0), Err(-22));
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, SS_DISABLE | SS_AUTODISARM, 0), Err(-22));
     assert_eq!(s.set(0x1000, MINSIGSTKSZ, 0x100, 0), Err(-22));
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, 0x4 | SS_AUTODISARM, 0), Err(-22));
     assert_eq!(s.bounds(), (0, 0));
+
+    // Linux accepts `SS_ONSTACK` identically to `0`, and tracks `SS_AUTODISARM`.
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, SS_ONSTACK, 0), Ok(()));
+    assert_eq!(s.report(0), (0x1000, MINSIGSTKSZ, 0));
+    assert_eq!(s.set(0x2000, MINSIGSTKSZ, SS_ONSTACK | SS_AUTODISARM, 0), Ok(()));
+    assert_eq!(s.report(0), (0x2000, MINSIGSTKSZ, SS_AUTODISARM));
+    assert!(s.autodisarm());
+    s.disarm();
+    assert_eq!(s.report(0), (0, 0, SS_DISABLE));
 
     // Linux accepts a stack whose base + size exceeds u64::MAX without error;
     // `contains` must not panic or wrap around.
