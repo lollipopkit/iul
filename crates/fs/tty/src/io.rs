@@ -348,19 +348,19 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
             if let Some(mut line) = state.ldisc.buffer.canon_len() {
                 // A line ending in a null byte was terminated by end of file,
                 // which is not part of what the reader asked for.
-                if line > 0 && state.ldisc.buffer.at(line - 1) == Some(0) {
+                let ended_with_eof = line > 0 && state.ldisc.buffer.at(line - 1) == Some(0);
+                if ended_with_eof {
                     line -= 1;
                 }
                 let take = payload.len().min(line);
                 let taken = state.ldisc.buffer.read(&mut payload[..take]);
                 let mut consumed = taken > 0;
-                // A null byte alone on the queue is a typed end of file; take
-                // it off so the next read can succeed.
-                if state.ldisc.buffer.at(0) == Some(0) && state.ldisc.buffer.canon_len() == Some(1)
-                {
+                // Consume the EOF marker only when this read finished the line
+                // it terminated; do not swallow a standalone EOF belonging to
+                // the following line (e.g. `abc\n` followed by Ctrl-D).
+                if ended_with_eof && taken == line {
                     let mut dummy = [0u8; 1];
-                    state.ldisc.buffer.read(&mut dummy);
-                    consumed = true;
+                    consumed |= state.ldisc.buffer.read(&mut dummy) > 0;
                 }
                 if line == 0 {
                     break (0, consumed);

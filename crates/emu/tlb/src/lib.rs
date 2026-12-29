@@ -38,9 +38,9 @@
 //! a copy-on-write page does the copy inside the translate and bumps the
 //! generation itself, so the first pass essentially always retries once. The
 //! loop is bounded at eight, because a thread that keeps remapping could
-//! otherwise livelock this one — past the cap it takes the last translation and
-//! stamps the generation that goes with it, and the per-block coherence check
-//! catches anything later.
+//! otherwise livelock this one — past the cap it returns the last translation
+//! stamped with the pre-translate generation, so subsequent TLB lookups see the
+//! mismatch and miss rather than caching an unvalidated pointer as current.
 
 
 use std::ffi::{c_int, c_void};
@@ -496,8 +496,10 @@ unsafe fn retry_miss(
             return (at, tr);
         }
         if attempt >= 7 {
-            let at = unsafe { generation(mmu) };
-            unsafe { (*tlb).mem_changes = at };
+            // Leave `at` at the pre-translate generation (which is already
+            // known to differ from `generation(mmu)`), so the entry stamped by
+            // `tlb_handle_miss` will miss on the next lookup instead of caching
+            // an unvalidated translation under the newer generation.
             return (at, tr);
         }
         attempt += 1;
@@ -772,5 +774,30 @@ mod tests {
         // The entry has `addr & ~0xfff`, not `addr >> 12`, because the gadgets
         // subtract it from the address, and what is left is where in the page.
         assert_eq!(page_base(0x1234_5678), 0x1234_5000);
+    }
+
+    #[test]
+    fn exhausted_seqlock_retries_stamp_pre_translate_generation() {
+        unsafe fn churning_translate(mmu: *mut ffi::mmu, page: u64, _kind: c_int) -> Translation {
+            // Simulate a concurrent remap bumping `mmu->changes` during translation.
+            // SAFETY: test owns `mmu`.
+            space_changed(unsafe { &(*mmu).changes });
+            Translation { host: page as *mut c_void, writable: true }
+        }
+
+        with_tlb(|tlb, _| {
+            // SAFETY: `with_tlb` provides a live TLB and MMU owned by this thread.
+            unsafe {
+                let mmu = (*tlb).mmu;
+                let (stamped, tr) = retry_miss(churning_translate, tlb, mmu, 0x4000, 0);
+                let current = generation(mmu);
+                assert_eq!(tr.host, 0x4000 as *mut c_void);
+                assert_ne!(
+                    stamped, current,
+                    "exhausted retries must not stamp the post-translate generation"
+                );
+                assert_eq!((*tlb).mem_changes, stamped);
+            }
+        });
     }
 }

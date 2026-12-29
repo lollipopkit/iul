@@ -268,6 +268,7 @@ pub fn realfs_poll_fixup(fd: &ffi::fd, revents: c_int) -> c_int {
         // The local socket is still writable after SHUT_WR, which
         // distinguishes the half-close and matches Linux's RDHUP-only
         // result. A full close loses POLLOUT and keeps HUP.
+        #[cfg(target_vendor = "apple")]
         if fd.host().is_some_and(|host| ready_now(host, libc::POLLOUT) & libc::POLLOUT != 0) {
             return (revents as c_int & !(libc::POLLHUP as c_int)) | POLL_RDHUP;
         }

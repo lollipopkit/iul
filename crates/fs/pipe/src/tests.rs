@@ -557,6 +557,35 @@ fn splice_moves_bytes_between_distinct_pipes_and_preserves_on_eagain() {
     assert_eq!(r1.queued(), 2);
 }
 
+#[test]
+fn splice_state_precedence_matches_linux() {
+    // 1. Empty live source + broken destination + in_nonblock -> EAGAIN (ipipe_prep runs first).
+    let (r1, _w1) = pair();
+    let (r2, w2) = pair();
+    drop(r2);
+    assert_eq!(r1.splice(&w2, 4, true, false), Written { count: EAGAIN, broken: false });
+
+    // 2. Drained source (no writers) + broken destination -> EPIPE + SIGPIPE.
+    let (r1, w1) = pair();
+    let (r2, w2) = pair();
+    drop(w1);
+    drop(r2);
+    assert_eq!(r1.splice(&w2, 4, true, true), Written { count: EPIPE, broken: true });
+    assert_eq!(r1.splice(&w2, 4, false, false), Written { count: EPIPE, broken: true });
+
+    // 3. Drained source (no writers) + full destination + out_nonblock -> EAGAIN.
+    let (r1, w1) = pair();
+    let (r2, w2) = pair();
+    w2.set_capacity(4096, false);
+    assert_eq!(write(&w2, 4096), 4096);
+    drop(w1);
+    assert_eq!(r1.splice(&w2, 4, false, true), Written { count: EAGAIN, broken: false });
+
+    // Once destination has room, drained source reports 0 (EOF).
+    assert_eq!(read(&r2, 4096), 4096);
+    assert_eq!(r1.splice(&w2, 4, false, true), Written { count: 0, broken: false });
+}
+
 // ------------------------------------------------- the zero-length cases
 
 #[test]

@@ -1248,3 +1248,36 @@ fn tiocpkt_read_one_byte_waits_for_data_and_clears_status_flags() {
 
     tty::release(&master);
 }
+
+#[test]
+fn canonical_eof_after_newline_is_delivered_on_next_read() {
+    let _serial = setup();
+    let (master, slave) = pair();
+    let m = tty::Open::of(&master);
+    let s = tty::Open::of(&slave);
+    let mut out = [0u8; 16];
+
+    // `abc\n` followed by Ctrl-D: first read returns `abc\n`, second returns 0 (EOF).
+    assert_eq!(tty::write(&m, b"abc\n\x04", true), 5);
+    assert_eq!(tty::read(&s, &mut out, true), 4);
+    assert_eq!(&out[..4], b"abc\n");
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    // `abc` terminated by Ctrl-D, read with a shorter buffer: no extra 0 read.
+    assert_eq!(tty::write(&m, b"abc\x04", true), 4);
+    assert_eq!(tty::read(&s, &mut out[..2], true), 2);
+    assert_eq!(&out[..2], b"ab");
+    assert_eq!(tty::read(&s, &mut out, true), 1);
+    assert_eq!(&out[..1], b"c");
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    // `abc` followed by two Ctrl-Ds: first flushes `abc`, second yields 0 (EOF).
+    assert_eq!(tty::write(&m, b"abc\x04\x04", true), 5);
+    assert_eq!(tty::read(&s, &mut out, true), 3);
+    assert_eq!(&out[..3], b"abc");
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    tty::release(&master);
+}

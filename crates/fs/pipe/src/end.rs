@@ -299,13 +299,10 @@ impl End {
                 (&mut *g2, &mut *g1)
             };
 
-            if src.buf.is_empty() && src.writers == 0 {
-                return Written::from(0);
-            }
-            if dst.readers == 0 {
-                return Written { count: EPIPE, broken: true };
-            }
-            if src.buf.is_empty() {
+            // Match Linux's `splice_pipe_to_pipe` order: prepare the input pipe
+            // (`ipipe_prep`), then the output pipe (`opipe_prep`), and only
+            // report source EOF once the destination is open and has room.
+            if src.buf.is_empty() && src.writers > 0 {
                 if in_nonblock {
                     return Written::from(EAGAIN);
                 }
@@ -319,8 +316,10 @@ impl End {
                 }
                 continue;
             }
-            let n = len.min(src.buf.len()).min(dst.room());
-            if n == 0 {
+            if dst.readers == 0 {
+                return Written { count: EPIPE, broken: true };
+            }
+            if dst.room() == 0 {
                 if out_nonblock {
                     return Written::from(EAGAIN);
                 }
@@ -334,6 +333,10 @@ impl End {
                 }
                 continue;
             }
+            if src.buf.is_empty() {
+                return Written::from(0);
+            }
+            let n = len.min(src.buf.len()).min(dst.room());
 
             // Copy directly from `src.buf`'s ring slices into `dst.buf` without
             // allocating a temporary buffer, then transfer segment boundaries.
