@@ -14,6 +14,7 @@
 //! This is a host build script for a package cross-compiled to
 //! `aarch64-unknown-linux-musl`, which is fine — it only writes a list.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -45,8 +46,33 @@ fn main() {
     // the identical line and no assertion, so it printed "0 wired syscalls" and
     // exited 0 for five days. Two readers of one file, one loud and one silent.
     let dir = Path::new("../../crates/kernel/syscalltable/src");
+    let nr_path = Path::new("../../crates/kernel/syscallrestart/src/nr.rs");
     println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rerun-if-changed={}", nr_path.display());
     println!("cargo:rerun-if-changed=build.rs");
+
+    let mut nr_map: HashMap<String, i64> = HashMap::new();
+    for line in std::fs::read_to_string(nr_path)
+        .expect("the syscall numbers file")
+        .lines()
+    {
+        if let Some(rest) = line.trim().strip_prefix("pub const ")
+            && let Some((name, tail)) = rest.split_once(':')
+            && let Some((_, val)) = tail.split_once('=')
+        {
+            let val = val.trim().trim_end_matches(';');
+            let n: i64 = val
+                .parse()
+                .unwrap_or_else(|_| panic!("bad syscall constant {name}: {val:?}"));
+            nr_map.insert(name.trim().to_string(), n);
+        }
+    }
+    assert!(
+        nr_map.len() > 250,
+        "read only {} NR_* constants from {}",
+        nr_map.len(),
+        nr_path.display()
+    );
 
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .expect("the syscall table crate's sources")
@@ -91,12 +117,12 @@ fn main() {
         };
         let target = target.trim().to_string();
         if let Some((lo, hi)) = num.split_once("..=") {
-            let (lo, hi) = (parse(lo), parse(hi));
+            let (lo, hi) = (parse(lo, &nr_map), parse(hi, &nr_map));
             for n in lo..=hi {
                 entries.push((n, target.clone()));
             }
         } else {
-            entries.push((parse(num), target));
+            entries.push((parse(num, &nr_map), target));
         }
     }
     assert!(
@@ -140,6 +166,10 @@ fn main() {
     std::fs::write(Path::new(&dir).join("syscall_table.rs"), out).expect("write the list");
 }
 
-fn parse(s: &str) -> i64 {
-    s.trim().parse().unwrap_or_else(|_| panic!("not a syscall number: {s:?}"))
+fn parse(s: &str, nr_map: &HashMap<String, i64>) -> i64 {
+    let s = s.trim();
+    if let Some(&n) = nr_map.get(s) {
+        return n;
+    }
+    s.parse().unwrap_or_else(|_| panic!("not a syscall number: {s:?}"))
 }
