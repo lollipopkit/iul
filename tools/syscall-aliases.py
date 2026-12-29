@@ -38,6 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TABLE = ROOT / "crates/kernel/syscalltable/src/table.rs"
+NR_FILE = ROOT / "crates/kernel/syscallrestart/src/nr.rs"
 
 # An implementation deliberately registered at more than one number, **with the
 # reason**. The same rule as every other allowlist here: an entry that stops
@@ -82,18 +83,23 @@ def arity(name: str) -> int | None:
 
 def main() -> int:
     table = TABLE.read_text()
+    nr_map = {
+        name: int(val)
+        for name, val in re.findall(r"\bpub const (NR_\w+)\s*:\s*u64\s*=\s*(\d+);", NR_FILE.read_text())
+    }
     where: dict[str, list[int]] = {}
-    # `at!(t, 17, sys_getcwd);`, `at_res!(t, 57, sys_close, 1);` and
-    # `at_val!(t, 172, sys_getpid, 0);` -- the second being an implementation
+    # `at!(t, NR_GETCWD, sys_getcwd);`, `at_res!(t, NR_CLOSE, sys_close, 1);` and
+    # `at_val!(t, NR_GETPID, sys_getpid, 0);` -- the second being an implementation
     # that answers `Result<T, Errno>` and the third one that cannot fail, with
     # the trailing number the arity in both. A range --
-    # `at!(t, 5..=16, sys_xattr_stub)` -- is deliberately not matched: a range
+    # `at!(t, 294..=423, syscall_silent_stub)` -- is deliberately not matched: a range
     # is one implementation answering a block of numbers on purpose, which is
     # the thing this asks about only when somebody wrote the same name twice.
-    for num, fn in re.findall(r"at(?:_res|_val)?!\(t,\s*(\d+),\s*(\w+)\s*[,)]", table):
+    for tok, fn in re.findall(r"at(?:_res|_val)?!\(t,\s*(\d+|NR_\w+),\s*(\w+)\s*[,)]", table):
         if fn in STUBS:
             continue
-        where.setdefault(fn, []).append(int(num))
+        num = nr_map[tok] if tok.startswith("NR_") else int(tok)
+        where.setdefault(fn, []).append(num)
 
     # **Every line that registers a number must have been read.**
     #
@@ -118,7 +124,7 @@ def main() -> int:
     # The lesson for the next spelling: add it to `PREFIXES` **and** to the
     # regex, and check that both counts move.
     PREFIXES = ("at!(t,", "at_res!(t,", "at_val!(t,")
-    entry = re.compile(r"at(?:_res|_val)?!\(t,\s*[\d]+(?:\.\.=\d+)?,\s*(\w+)\s*[,)]")
+    entry = re.compile(r"at(?:_res|_val)?!\(t,\s*(?:[\d]+(?:\.\.=\d+)?|NR_\w+),\s*(\w+)\s*[,)]")
     unread = [
         line.strip()
         for line in table.splitlines()

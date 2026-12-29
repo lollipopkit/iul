@@ -21,13 +21,9 @@ fs-netlink = { path = "../netlink" }
 util-logchan = { path = "../../util/logchan" }
 fs-generic = { path = "../generic" }
 kernel-fdcalls = { path = "../../kernel/fdcalls" }
-kernel-sighand = { path = "../../kernel/sighand" }
 fs-inode = { path = "../../fs/inode" }
 fs-adhoc = { path = "../../fs/adhoc" }
-kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fs-mounttable = { path = "../../fs/mounttable" }
-kernel-procattr = { path = "../../kernel/procattr" }
-kernel-creds = { path = "../../kernel/creds" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }

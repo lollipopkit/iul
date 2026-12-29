@@ -8,6 +8,3 @@ publish.workspace = true
 [lib]
 name = "kernel_syscallrestart"
 crate-type = ["rlib"]
-
-[build-dependencies]
-iul-buildcfg = { path = "../../util/buildcfg" }

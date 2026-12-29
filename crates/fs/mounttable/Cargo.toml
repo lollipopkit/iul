@@ -15,4 +15,3 @@ util-errno = { path = "../../util/errno" }
 # until 2026-09-09 -- and depending on that crate for three field reads is
 # what made this crate unreachable from it.
 kernel-taskview = { path = "../../kernel/taskview" }
-libc.workspace = true

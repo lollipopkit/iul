@@ -30,7 +30,6 @@ kernel-rlimit = { path = "../rlimit" }
 fs-ttydev = { path = "../../fs/ttydev" }
 kernel-groupcalls = { path = "../../kernel/groupcalls" }
 kernel-tgroup = { path = "../../kernel/tgroup" }
-kernel-sigqueue = { path = "../../kernel/sigqueue" }
 fs-adhoc = { path = "../../fs/adhoc" }
 # The filesystem registry, seeded in `become_first_process`.
 # For the run-loop hooks installed in `become_first_process`.
@@ -46,8 +45,6 @@ kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fdtable = { path = "../../fs/fdtable" }
-kernel-hostthreads = { path = "../../kernel/hostthreads" }
-kernel-procattr = { path = "../../kernel/procattr" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }

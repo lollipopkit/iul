@@ -22,8 +22,6 @@ fs-fdobj = { path = "../../fs/fdobj" }
 kernel-taskview = { path = "../../kernel/taskview" }
 libc.workspace = true
 fs-locks = { path = "../../fs/locks" }
-# The `IN_*` bits a change to a descriptor's file is reported with.
-inotify = { path = "../../fs/inotify" }
 kernel-rwcalls = { path = "../rwcalls" }
 kernel-usercopy = { path = "../usercopy" }
 util-strace = { path = "../../util/strace" }

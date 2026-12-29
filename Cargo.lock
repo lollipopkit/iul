@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "asbestos-crypto"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "emu-abi",
 ]
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "asbestos-gen"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "asbestos-blockcache",
  "asbestos-crypto",
@@ -82,7 +82,6 @@ dependencies = [
  "asbestos-vector",
  "emu-abi",
  "emu-tlb",
- "libc",
  "util-currentpid",
  "util-logchan",
  "util-signpost",
@@ -179,7 +178,6 @@ name = "devpts"
 version = "0.2.1"
 dependencies = [
  "fs-devices",
- "fs-fdobj",
  "fs-tty",
  "kernel-taskview",
  "libc",
@@ -331,7 +329,6 @@ version = "0.2.1"
 dependencies = [
  "bindpath",
  "kernel-errno",
- "libc",
  "rustix",
 ]
 
@@ -498,7 +495,6 @@ dependencies = [
  "kernel-mmapcalls",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "proc",
  "tmpfs",
  "util-errno",
@@ -510,7 +506,6 @@ name = "fs-mounttable"
 version = "0.2.1"
 dependencies = [
  "kernel-taskview",
- "libc",
  "util-errno",
 ]
 
@@ -549,7 +544,6 @@ dependencies = [
  "fs-adhoc",
  "fs-fdobj",
  "fs-pipe",
- "kernel-creds",
  "kernel-errno",
  "kernel-taskview",
  "kernel-usercopy",
@@ -567,10 +561,7 @@ dependencies = [
  "kernel-ctty",
  "kernel-epoll",
  "kernel-errno",
- "kernel-groupexit",
  "kernel-pids",
- "kernel-proctree",
- "kernel-sighand",
  "kernel-taskview",
  "libc",
  "realfs",
@@ -607,12 +598,8 @@ dependencies = [
  "fs-sockrestart",
  "fs-unixname",
  "fs-unixpeer",
- "kernel-creds",
  "kernel-errno",
  "kernel-fdcalls",
- "kernel-fsinfo",
- "kernel-procattr",
- "kernel-sighand",
  "kernel-syscallrestart",
  "kernel-taskview",
  "kernel-usercopy",
@@ -656,7 +643,6 @@ dependencies = [
  "fs-devices",
  "fs-fdobj",
  "fs-generic",
- "fs-mount",
  "kernel-taskview",
  "kernel-usercopy",
  "statx",
@@ -694,7 +680,6 @@ dependencies = [
  "kernel-signaldeliver",
  "kernel-sigqueue",
  "kernel-taskview",
- "libc",
  "util-errno",
 ]
 
@@ -933,7 +918,6 @@ dependencies = [
  "devpts",
  "fs-devices",
  "fs-fake",
- "fs-fdobj",
  "fs-generic",
  "fs-mount",
  "fs-ttydev",
@@ -942,11 +926,9 @@ dependencies = [
  "kernel-boot",
  "kernel-execcalls",
  "kernel-exitcalls",
- "kernel-fsinfo",
  "kernel-offloadexec",
  "kernel-pagetable",
  "kernel-pids",
- "kernel-proctree",
  "kernel-taskcalls",
  "kernel-taskview",
  "libc",
@@ -1046,17 +1028,14 @@ dependencies = [
  "kernel-exitcalls",
  "kernel-fsinfo",
  "kernel-groupcalls",
- "kernel-hostthreads",
  "kernel-mmapcalls",
  "kernel-pagetable",
  "kernel-pids",
- "kernel-procattr",
  "kernel-proctree",
  "kernel-ptrace",
  "kernel-rlimit",
  "kernel-sighand",
  "kernel-signaldeliver",
- "kernel-sigqueue",
  "kernel-syscalldispatch",
  "kernel-taskcalls",
  "kernel-taskview",
@@ -1111,7 +1090,6 @@ dependencies = [
  "fs-poll",
  "fs-sockrestart",
  "kernel-epoll",
- "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-taskview",
  "kernel-usercopy",
@@ -1149,7 +1127,6 @@ dependencies = [
  "fs-fdobj",
  "kernel-eventfd",
  "kernel-taskview",
- "libc",
  "util-errno",
  "util-strace",
 ]
@@ -1167,7 +1144,6 @@ name = "kernel-execcalls"
 version = "0.2.1"
 dependencies = [
  "elf",
- "fdtable",
  "fs-fdobj",
  "fs-generic",
  "fs-inode",
@@ -1181,14 +1157,9 @@ dependencies = [
  "kernel-offloadexec",
  "kernel-pagetable",
  "kernel-pids",
- "kernel-posixtimers",
- "kernel-procattr",
- "kernel-proctree",
  "kernel-random",
- "kernel-rlimit",
  "kernel-shebang",
  "kernel-sigframe",
- "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-taskcalls",
  "kernel-taskview",
@@ -1207,30 +1178,19 @@ name = "kernel-exitcalls"
 version = "0.2.1"
 dependencies = [
  "asbestos-diag",
- "asbestos-dispatch",
- "fdtable",
  "fs-fdobj",
- "fs-mounttable",
  "fs-tty",
- "kernel-creds",
  "kernel-ctty",
- "kernel-fsinfo",
  "kernel-futexcalls",
  "kernel-groupcalls",
  "kernel-groupexit",
  "kernel-grouprusage",
- "kernel-groupstop",
  "kernel-hostrusage",
- "kernel-hostthreads",
  "kernel-itimer",
- "kernel-mmapcalls",
  "kernel-pidfd",
  "kernel-pids",
  "kernel-posixtimers",
- "kernel-procattr",
  "kernel-proctree",
- "kernel-rlimit",
- "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-sigqueue",
  "kernel-sysvsem",
@@ -1255,7 +1215,6 @@ dependencies = [
  "fs-locks",
  "fs-perm",
  "fs-xattrabi",
- "inotify",
  "kernel-creds",
  "kernel-rwcalls",
  "kernel-taskview",
@@ -1275,7 +1234,6 @@ dependencies = [
  "fs-locks",
  "fs-netlink",
  "fs-pipecalls",
- "kernel-creds",
  "kernel-memfdcalls",
  "kernel-rlimit",
  "kernel-taskview",
@@ -1302,7 +1260,6 @@ dependencies = [
  "kernel-fdcalls",
  "kernel-fsinfo",
  "kernel-futexcalls",
- "kernel-hostthreads",
  "kernel-mmapcalls",
  "kernel-observe",
  "kernel-pagetable",
@@ -1310,9 +1267,7 @@ dependencies = [
  "kernel-pidfdcalls",
  "kernel-pids",
  "kernel-proctree",
- "kernel-sighand",
  "kernel-signaldeliver",
- "kernel-sigqueue",
  "kernel-sysvsem",
  "kernel-taskcalls",
  "kernel-taskview",
@@ -1331,7 +1286,6 @@ name = "kernel-fsinfo"
 version = "0.2.1"
 dependencies = [
  "kernel-abi",
- "libc",
 ]
 
 [[package]]
@@ -1355,8 +1309,6 @@ dependencies = [
  "kernel-futex",
  "kernel-pagetable",
  "kernel-pids",
- "kernel-procattr",
- "kernel-proctree",
  "kernel-rescalls",
  "kernel-robustlist",
  "kernel-syscallrestart",
@@ -1377,7 +1329,6 @@ dependencies = [
  "fs-tty",
  "kernel-ctty",
  "kernel-pids",
- "kernel-proctree",
  "kernel-taskview",
  "util-errno",
  "util-strace",
@@ -1421,7 +1372,7 @@ dependencies = [
 
 [[package]]
 name = "kernel-hoststats"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "rustix",
@@ -1438,11 +1389,8 @@ version = "0.2.1"
 dependencies = [
  "kernel-creds",
  "kernel-pids",
- "kernel-procattr",
- "kernel-proctree",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "util-errno",
  "util-plain",
  "util-strace",
@@ -1468,7 +1416,6 @@ dependencies = [
  "inotify",
  "kernel-mmapcalls",
  "kernel-taskview",
- "libc",
  "path",
  "util-errno",
  "util-strace",
@@ -1488,7 +1435,6 @@ dependencies = [
  "kernel-pagetable",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "realfs",
  "rustix",
  "util-errno",
@@ -1569,7 +1515,6 @@ dependencies = [
  "kernel-usercopy",
  "libc",
  "util-errno",
- "util-identity",
  "util-strace",
  "util-timeabi",
 ]
@@ -1588,7 +1533,6 @@ version = "0.2.1"
 dependencies = [
  "asbestos-gadgets",
  "bindpath",
- "fdtable",
  "fs-fake",
  "fs-fakedb",
  "fs-fdobj",
@@ -1600,7 +1544,6 @@ dependencies = [
  "fs-ttydev",
  "iul",
  "kernel-boot",
- "kernel-creds",
  "kernel-exitcalls",
  "kernel-fdcalls",
  "kernel-fsinfo",
@@ -1608,10 +1551,7 @@ dependencies = [
  "kernel-hostsignal",
  "kernel-offloadreg",
  "kernel-pids",
- "kernel-posixtimers",
- "kernel-procattr",
  "kernel-sigdisp",
- "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-taskcalls",
  "kernel-taskview",
@@ -1637,7 +1577,6 @@ name = "kernel-offloadtest"
 version = "0.2.1"
 dependencies = [
  "asbestos-offloadsym",
- "libc",
 ]
 
 [[package]]
@@ -1649,7 +1588,6 @@ dependencies = [
  "emu-tlb",
  "iul",
  "kernel-taskview",
- "libc",
 ]
 
 [[package]]
@@ -1843,7 +1781,6 @@ dependencies = [
  "kernel-schedabi",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "util-errno",
  "util-iulenv",
  "util-strace",
@@ -1884,7 +1821,6 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "kernel-v8mute",
- "libc",
  "rwabi",
  "tmpfs",
  "util-errno",
@@ -1945,7 +1881,6 @@ dependencies = [
  "kernel-sigdisp",
  "kernel-sighand",
  "kernel-signaldeliver",
- "kernel-signalfd",
  "kernel-sigqueue",
  "kernel-taskview",
  "kernel-usercopy",
@@ -1959,7 +1894,6 @@ name = "kernel-signaldeliver"
 version = "0.2.1"
 dependencies = [
  "asbestos-dispatch",
- "kernel-creds",
  "kernel-groupstop",
  "kernel-pagetable",
  "kernel-pids",
@@ -1969,7 +1903,6 @@ dependencies = [
  "kernel-sighand",
  "kernel-signalfdcalls",
  "kernel-sigqueue",
- "kernel-syscallrestart",
  "kernel-taskcalls",
  "kernel-taskview",
  "kernel-tgroup",
@@ -1980,7 +1913,6 @@ dependencies = [
  "util-iulenv",
  "util-logline",
  "util-strace",
- "util-timeabi",
 ]
 
 [[package]]
@@ -2020,19 +1952,13 @@ dependencies = [
  "fs-fdobj",
  "iul",
  "kernel-boot",
- "kernel-creds",
  "kernel-exitcalls",
- "kernel-groupexit",
  "kernel-groupstop",
  "kernel-mmapcalls",
  "kernel-pagetable",
  "kernel-pids",
- "kernel-procattr",
- "kernel-proctree",
- "kernel-ptrace",
  "kernel-seccomp",
  "kernel-sigdisp",
- "kernel-sighand",
  "kernel-signaldeliver",
  "kernel-sigqueue",
  "kernel-syscallrestart",
@@ -2058,9 +1984,6 @@ version = "0.2.1"
 [[package]]
 name = "kernel-syscallrestart"
 version = "0.2.1"
-dependencies = [
- "iul-buildcfg",
-]
 
 [[package]]
 name = "kernel-syscalltable"
@@ -2101,6 +2024,7 @@ dependencies = [
  "kernel-signalcalls",
  "kernel-signaldeliver",
  "kernel-signalfdcalls",
+ "kernel-syscallrestart",
  "kernel-syslogcalls",
  "kernel-sysvmsg",
  "kernel-sysvsem",
@@ -2136,13 +2060,11 @@ dependencies = [
 name = "kernel-sysvmsg"
 version = "0.2.1"
 dependencies = [
- "kernel-creds",
  "kernel-sighand",
  "kernel-sigqueue",
  "kernel-sysvipc",
  "kernel-taskview",
  "kernel-usercopy",
- "util-errno",
  "util-guestlock",
  "util-strace",
 ]
@@ -2151,7 +2073,6 @@ dependencies = [
 name = "kernel-sysvsem"
 version = "0.2.1"
 dependencies = [
- "kernel-creds",
  "kernel-sighand",
  "kernel-sigqueue",
  "kernel-sysvipc",
@@ -2167,12 +2088,10 @@ name = "kernel-sysvshm"
 version = "0.2.1"
 dependencies = [
  "fs-fdobj",
- "kernel-creds",
  "kernel-memfdcalls",
  "kernel-mmapcalls",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "util-errno",
  "util-strace",
 ]
@@ -2183,25 +2102,17 @@ version = "0.2.1"
 dependencies = [
  "asbestos-dispatch",
  "emu-tlb",
- "fdtable",
  "fs-fdobj",
- "kernel-creds",
- "kernel-fsinfo",
- "kernel-groupexit",
  "kernel-hoststats",
- "kernel-hostthreads",
  "kernel-mmapcalls",
  "kernel-observe",
  "kernel-pagetable",
  "kernel-pidfd",
  "kernel-pids",
- "kernel-procattr",
  "kernel-proctree",
- "kernel-rlimit",
  "kernel-seccomp",
  "kernel-sighand",
  "kernel-sigqueue",
- "kernel-syscallrefs",
  "kernel-taskview",
  "kernel-vforkhandoff",
  "libc",
@@ -2252,7 +2163,6 @@ dependencies = [
  "kernel-itimer",
  "kernel-pids",
  "kernel-posixtimers",
- "kernel-procattr",
  "kernel-proctree",
  "kernel-rlimitstate",
  "kernel-taskview",
@@ -2322,7 +2232,6 @@ dependencies = [
  "kernel-pids",
  "kernel-taskview",
  "kernel-usercopy",
- "libc",
  "rustix",
  "util-errno",
  "util-strace",
@@ -2368,16 +2277,11 @@ dependencies = [
 name = "kernel-waitcalls"
 version = "0.2.1"
 dependencies = [
- "kernel-creds",
  "kernel-exitcalls",
- "kernel-groupexit",
  "kernel-grouprusage",
- "kernel-groupstop",
  "kernel-pidfdcalls",
  "kernel-pids",
- "kernel-procattr",
  "kernel-proctree",
- "kernel-signaldeliver",
  "kernel-sigqueue",
  "kernel-taskcalls",
  "kernel-taskview",
@@ -2542,7 +2446,6 @@ dependencies = [
  "fs-xattrabi",
  "kernel-errno",
  "kernel-pagetable",
- "kernel-sighand",
  "kernel-taskview",
  "libc",
  "rustix",
@@ -2794,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "util-iulenv"
-version = "0.1.0"
+version = "0.2.1"
 
 [[package]]
 name = "util-locks"

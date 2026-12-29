@@ -16,7 +16,6 @@ kernel-taskcalls = { path = "../taskcalls" }
 util-logline = { path = "../../util/logline" }
 kernel-vdso = { path = "../../kernel/vdso" }
 asbestos-dispatch = { path = "../../asbestos/dispatch" }
-kernel-creds = { path = "../../kernel/creds" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 kernel-pagetable = { path = "../../kernel/pagetable" }
@@ -27,10 +26,8 @@ kernel-sigdisp = { path = "../sigdisp" }
 kernel-sighand = { path = "../sighand" }
 kernel-sigqueue = { path = "../sigqueue" }
 kernel-proctree = { path = "../proctree" }
-util-timeabi = { path = "../../util/timeabi" }
 kernel-usercopy = { path = "../usercopy" }
 kernel-sigframe = { path = "../sigframe" }
-kernel-syscallrestart = { path = "../syscallrestart" }
 kernel-groupstop = { path = "../groupstop" }
 kernel-pids = { path = "../pids" }
 util-strace = { path = "../../util/strace" }

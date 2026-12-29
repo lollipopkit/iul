@@ -13,19 +13,16 @@ crate-type = ["rlib"]
 # The child's address space, locked to write CLONE_CHILD_SETTID into it.
 kernel-pagetable = { path = "../pagetable" }
 util-errno = { path = "../../util/errno" }
-kernel-sighand = { path = "../sighand" }
 kernel-pids = { path = "../pids" }
 # The fork-family ptrace events: auto-attach's `SIGSTOP` and the parent's stop.
 kernel-signaldeliver = { path = "../signaldeliver" }
 kernel-observe = { path = "../observe" }
 kernel-creds = { path = "../creds" }
 kernel-tgroup = { path = "../../kernel/tgroup" }
-kernel-sigqueue = { path = "../../kernel/sigqueue" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 fdtable = { path = "../../fs/fdtable" }
 kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
-kernel-hostthreads = { path = "../../kernel/hostthreads" }
 kernel-proctree = { path = "../../kernel/proctree" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }

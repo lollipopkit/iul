@@ -11,7 +11,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
-fs-mount = { path = "../../fs/mount" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.
 fs-fdobj = { path = "../../fs/fdobj" }

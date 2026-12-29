@@ -19,7 +19,6 @@ fs-fdobj = { path = "../../fs/fdobj" }
 fs-mounttable = { path = "../../fs/mounttable" }
 # The inode a memfd's locks hang off.
 fs-inode = { path = "../../fs/inode" }
-libc.workspace = true
 rustix.workspace = true
 kernel-usercopy = { path = "../usercopy" }
 # The creator's fs ids, which are the file's owner.

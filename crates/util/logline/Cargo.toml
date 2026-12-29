@@ -14,7 +14,7 @@ crate-type = ["rlib"]
 # which owned the ring, and through it `kernel-usercopy` and `kernel-taskview`:
 # every crate that prints depended on the syscall layer to do it.
 util-fifo = { path = "../fifo" }
-libc = "0.2"
+libc.workspace = true
 
 [build-dependencies]
 iul-buildcfg = { path = "../buildcfg" }

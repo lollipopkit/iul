@@ -12,9 +12,6 @@ crate-type = ["rlib"]
 [dependencies]
 util-errno = { path = "../../util/errno" }
 fs-tty = { path = "../../fs/tty" }
-# The descriptor object, called as Rust. `fs/fd.h` is still the C
-# declaration; nothing here goes through it.
-fs-fdobj = { path = "../../fs/fdobj" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 fs-devices = { path = "../devices" }

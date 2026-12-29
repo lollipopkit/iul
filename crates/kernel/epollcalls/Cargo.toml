@@ -12,7 +12,6 @@ crate-type = ["rlib"]
 [dependencies]
 util-errno = { path = "../../util/errno" }
 kernel-signaldeliver = { path = "../signaldeliver" }
-kernel-sighand = { path = "../sighand" }
 fs-adhoc = { path = "../../fs/adhoc" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C
 # declaration; nothing here goes through it.

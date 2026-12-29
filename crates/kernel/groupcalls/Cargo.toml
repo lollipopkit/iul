@@ -16,5 +16,4 @@ fs-tty = { path = "../../fs/tty" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 kernel-pids = { path = "../pids" }
-kernel-proctree = { path = "../proctree" }
 util-strace = { path = "../../util/strace" }

@@ -22,7 +22,6 @@ asbestos-dispatch = { path = "../../asbestos/dispatch" }
 # `struct cpu_state`, and the guest memory a spec_fn reads through.
 kernel-taskview = { path = "../taskview" }
 emu-tlb = { path = "../../emu/tlb" }
-libc = "0.2"
 
 [dev-dependencies]
 # For the gadget symbols and `iul_printk`, which any binary linking this crate

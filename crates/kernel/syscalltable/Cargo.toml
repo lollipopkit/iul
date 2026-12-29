@@ -11,6 +11,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
+kernel-syscallrestart = { path = "../syscallrestart" }
 # Every crate that implements a syscall. The table used to reach them through
 # `extern "C"` declarations generated from `kernel/calls.h`, which needs no
 # dependency edge -- so the graph that would report a layering mistake never saw

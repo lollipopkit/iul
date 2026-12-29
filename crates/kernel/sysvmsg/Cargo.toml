@@ -10,12 +10,9 @@ name = "sysvmsg"
 crate-type = ["rlib"]
 
 [dependencies]
-util-errno = { path = "../../util/errno" }
 # The key space, the id space, the mode check and the ipc_perm wire format,
 # which the message queues share.
 kernel-sysvipc = { path = "../sysvipc" }
-# The identity the mode check compares.
-kernel-creds = { path = "../creds" }
 kernel-taskview = { path = "../taskview" }
 kernel-usercopy = { path = "../usercopy" }
 util-guestlock = { path = "../../util/guestlock" }

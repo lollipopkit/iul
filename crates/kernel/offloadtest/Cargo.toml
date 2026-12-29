@@ -11,4 +11,3 @@ crate-type = ["rlib"]
 
 [dependencies]
 asbestos-offloadsym = { path = "../../asbestos/offloadsym" }
-libc = "0.2"

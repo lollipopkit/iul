@@ -23,7 +23,6 @@ libc.workspace = true
 fdtable = { path = "../../fs/fdtable" }
 kernel-usercopy = { path = "../usercopy" }
 util-plain = { path = "../../util/plain" }
-kernel-creds = { path = "../creds" }
 fs-inode = { path = "../../fs/inode" }
 util-strace = { path = "../../util/strace" }
 

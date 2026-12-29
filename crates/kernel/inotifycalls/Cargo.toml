@@ -21,7 +21,6 @@ kernel-mmapcalls = { path = "../../kernel/mmapcalls" }
 fs-fdobj = { path = "../../fs/fdobj" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
-libc.workspace = true
 inotify = { path = "../../fs/inotify" }
 util-strace = { path = "../../util/strace" }
 

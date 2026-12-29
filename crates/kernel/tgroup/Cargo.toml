@@ -20,7 +20,6 @@ kernel-rlimitstate = { path = "../../kernel/rlimitstate" }
 util-waitfor = { path = "../../util/waitfor" }
 kernel-hostthreads = { path = "../../kernel/hostthreads" }
 kernel-ctty = { path = "../../kernel/ctty" }
-kernel-procattr = { path = "../../kernel/procattr" }
 kernel-proctree = { path = "../../kernel/proctree" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }

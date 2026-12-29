@@ -12,7 +12,6 @@ name = "bindstash"
 crate-type = ["rlib"]
 
 [dependencies]
-libc.workspace = true
 # The *at() syscalls, for the same reason crates/tools/fakefsify takes it: every
 # operation here is relative to the fakefs root descriptor, and getting a path
 # wrong writes outside the fakefs.

@@ -20,7 +20,6 @@ fs-generic = { path = "../../fs/generic" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 kernel-v8mute = { path = "../v8mute" }
-libc.workspace = true
 rwabi = { path = "../rwabi" }
 # `NoSigpipe`, which is `RWF_NOSIGNAL`.
 kernel-errno = { path = "../errno" }
