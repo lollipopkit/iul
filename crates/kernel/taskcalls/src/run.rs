@@ -154,7 +154,6 @@ fn run_loop() -> ! {
         }
         let interrupt = unsafe {
             let _guard = pagetable::memlock::ReadGuard::new(mem);
-            emu_tlb::tlb_refresh(tlb, &raw mut (*mem).mmu);
             asbestos_dispatch::cpu_run_to_interrupt(cpu, tlb)
         };
         unsafe { (run_hooks().handle_interrupt)(interrupt) };

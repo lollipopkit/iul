@@ -96,9 +96,6 @@ const PAGE_BITS: u32 = 12;
 /// # Safety
 /// Called on a guest thread, with `cpu` and `tlb` its own.
 pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
-    // Marks this as a guest thread: a thread with no slot is an embedder's,
-    // which is what `iul_thread_marker` said with a variable of its own.
-    jitstate::install();
     // The flag another thread pokes to make this one leave. It lives in the
     // `cpu` unless something has pointed it elsewhere.
     unsafe {
@@ -114,12 +111,9 @@ pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
     // SAFETY: the running address space's JIT, which `mem_destroy` frees
     // only once nothing runs in it.
     let asbestos = unsafe { Asbestos::of((*(*cpu).mmu).asbestos) }.expect("a running address space has a JIT");
-    let active = &asbestos.active_threads;
-    active.fetch_add(1, Ordering::Relaxed);
     unsafe { emu_tlb::tlb_refresh(tlb, (*cpu).mmu) };
     let interrupt = unsafe { cpu_step_to_interrupt(cpu, tlb) };
     unsafe { (*cpu).trapno = interrupt as u32 };
-    active.fetch_sub(1, Ordering::Relaxed);
 
     asbestos.collect_jetsam();
     interrupt
