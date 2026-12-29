@@ -37,3 +37,10 @@ inotify = { path = "../../fs/inotify" }
 # The `POLL_*` bits, which are Rust constants in the crate that owns the
 # readiness model. `fs/poll.h` had them as `#define`s no C read.
 fs-poll = { path = "../../fs/poll" }
+
+[dev-dependencies]
+iul = { path = "../../iul" }
+kernel-boot = { path = "../boot" }
+kernel-mmapcalls = { path = "../mmapcalls" }
+tmpfs = { path = "../../fs/tmpfs" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }
