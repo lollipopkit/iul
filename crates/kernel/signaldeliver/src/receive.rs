@@ -322,9 +322,9 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
     let altstack = *guard.queue().altstack();
     if altstack.should_switch(flags, sp) {
         let (stack, size) = altstack.bounds();
-        sp = stack + size;
+        sp = stack.wrapping_add(size);
     }
-    sp -= FRAME_SIZE as u64;
+    sp = sp.wrapping_sub(FRAME_SIZE as u64);
     // ARM64 requires the stack to be 16-byte aligned.
     sp &= !0xf;
 

@@ -36,7 +36,7 @@ impl AltStack {
     /// Exclusive at the bottom and inclusive at the top, because a stack grows
     /// down and a freshly switched `sp` is one past the end.
     pub fn contains(&self, sp: u64) -> bool {
-        self.stack != 0 && sp > self.stack && sp <= self.stack + self.size
+        self.stack != 0 && sp > self.stack && sp - self.stack <= self.size
     }
 
     /// Whether a handler with these flags should run on it.
@@ -69,10 +69,15 @@ impl AltStack {
     /// is on that stack, and moving it out from under itself has nowhere to
     /// return to.
     pub fn set(&mut self, stack: u64, size: u64, flags: u32, sp: u64) -> Result<(), c_int> {
+        const SS_AUTODISARM: u32 = 1 << 31;
         if self.contains(sp) {
             return Err(-1); // _EPERM
         }
-        if flags & SS_DISABLE != 0 {
+        let mode = flags & !SS_AUTODISARM;
+        if mode != 0 && mode != SS_DISABLE {
+            return Err(-22); // _EINVAL
+        }
+        if mode == SS_DISABLE {
             *self = AltStack::default();
             return Ok(());
         }

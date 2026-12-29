@@ -140,7 +140,10 @@ pub(super) fn do_kill(
         return kill_everything(&guard, sig);
     }
     if pid < 0 {
-        return kill_group(&guard, -pid, sig, None);
+        let Some(pgid) = pid.checked_neg() else {
+            return Err(Errno::ESRCH);
+        };
+        return kill_group(&guard, pgid, sig, None);
     }
 
     // Zombies included. One is there until it is reaped, so a signal to it is

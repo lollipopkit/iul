@@ -270,6 +270,21 @@ fn a_new_thread_and_an_exec_both_start_with_none() {
     assert_eq!(s.bounds(), (0, 0));
 }
 
+#[test]
+fn altstack_handles_high_address_without_overflow_and_rejects_invalid_flags() {
+    let mut s = AltStack::default();
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, SS_ONSTACK, 0), Err(-22));
+    assert_eq!(s.set(0x1000, MINSIGSTKSZ, 0x100, 0), Err(-22));
+    assert_eq!(s.bounds(), (0, 0));
+
+    // Linux accepts a stack whose base + size exceeds u64::MAX without error;
+    // `contains` must not panic or wrap around.
+    assert_eq!(s.set(u64::MAX - 100, MINSIGSTKSZ, 0, 0x1000), Ok(()));
+    assert!(!s.contains(0x1000));
+    assert!(s.contains(u64::MAX));
+    assert!(!s.contains(u64::MAX - 100));
+}
+
 // `a_null_table_answers_rather_than_faulting` was here. It checked that the
 // C ABI's entry points survived a null `struct sigdisp *`, which every one
 // of them could be handed. There is no C ABI any more -- the callers hold a

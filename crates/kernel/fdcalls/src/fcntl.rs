@@ -365,7 +365,12 @@ pub fn sys_fcntl(f: c_int, cmd: c_uint, arg: u64) -> Ret {
             strace!("fcntl({f}, F_SETOWN, {arg})");
             // Truncated to 32 bits as Linux's `f_setown` takes an `int`, and
             // sign-extended back: a negative owner is a process group.
-            fd.set_owner_pid(arg as i32);
+            // `i32::MIN` cannot be negated into a positive pgid; Linux returns EINVAL.
+            let owner = arg as i32;
+            if owner == i32::MIN {
+                return Err(Errno::EINVAL);
+            }
+            fd.set_owner_pid(owner);
             Ok(0)
         }
         F_GETSIG => {
@@ -391,7 +396,7 @@ pub fn sys_fcntl(f: c_int, cmd: c_uint, arg: u64) -> Ret {
             // a group is negative and everything else is a process, which is
             // what `f_getown_ex` reports for an owner set by plain F_SETOWN.
             let (ty, pid) = if owner < 0 {
-                (F_OWNER_PGRP, -owner)
+                (F_OWNER_PGRP, owner.wrapping_neg())
             } else {
                 (F_OWNER_PID, owner)
             };
@@ -413,7 +418,12 @@ pub fn sys_fcntl(f: c_int, cmd: c_uint, arg: u64) -> Ret {
             let pid = i32::from_ne_bytes(buf[4..].try_into().unwrap());
             match ty {
                 F_OWNER_TID | F_OWNER_PID => fd.set_owner_pid(pid),
-                F_OWNER_PGRP => fd.set_owner_pid(-pid),
+                F_OWNER_PGRP => {
+                    let Some(neg) = pid.checked_neg() else {
+                        return Err(Errno::ESRCH);
+                    };
+                    fd.set_owner_pid(neg);
+                }
                 _ => return Err(Errno::EINVAL),
             }
             Ok(0)
