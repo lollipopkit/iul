@@ -51,7 +51,7 @@ use io::{
 };
 use tree::{
     Dirent, Inode, MAX_NAME, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
-    S_IFSOCK, Timespec, link_into, rename as tree_rename, unlink_from,
+    S_IFSOCK, Timespec, link_into, link_or_open, rename as tree_rename, unlink_from,
 };
 
 pub(crate) use xattr_ops::{tmpfs_fxattr, tmpfs_xattr};

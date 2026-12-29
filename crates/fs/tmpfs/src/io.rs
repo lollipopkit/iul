@@ -125,10 +125,18 @@ pub(crate) fn tmpfs_lseek(fd: &ffi::fd,
     if state.dirent.is_dir() {
         let current = lock(&state.dir_pos).to_cookie();
         let target = match whence as u32 {
-            ffi::LSEEK_SET => off as c_ulong,
-            ffi::LSEEK_CUR => current.wrapping_add(off as c_ulong),
+            ffi::LSEEK_SET => c_ulong::try_from(off).map_err(|_| EINVAL),
+            ffi::LSEEK_CUR => i64::try_from(current)
+                .ok()
+                .and_then(|cur| cur.checked_add(off))
+                .and_then(|pos| c_ulong::try_from(pos).ok())
+                .ok_or(EINVAL),
             // SEEK_END has no meaning for a cookie sequence.
-            _ => return EINVAL as ffi::off_t_,
+            _ => Err(EINVAL),
+        };
+        let target = match target {
+            Ok(t) => t,
+            Err(e) => return e as ffi::off_t_,
         };
         tmpfs_seekdir(fd, target);
         fd.set_offset(target as ffi::off_t_);

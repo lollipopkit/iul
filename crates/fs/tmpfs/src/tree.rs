@@ -357,23 +357,26 @@ impl Dirent {
     }
 }
 
-/// Attach `inode` to `parent` under `name`, as a new directory entry.
+/// Attach a newly made entry to `parent` under `name`, or return the existing
+/// entry when `!excl`.
 ///
-/// Fails with `EEXIST` if the name is taken. The caller holds no lock; this
-/// takes the parent's for the check and the insert together, so two threads
-/// racing to create one name cannot both win.
-pub(crate) fn link_into(
+/// Lookup and insertion happen under one hold of `parent.children()`, so two
+/// threads racing on `open(O_CREAT)` without `O_EXCL` cannot observe a
+/// spurious `EEXIST`, and `O_CREAT | O_EXCL` cannot let both win.
+pub(crate) fn link_or_open(
     parent: &Arc<Dirent>,
     name: &[u8],
-    inode: Arc<Inode>,
+    excl: bool,
+    make_inode: impl FnOnce() -> Arc<Inode>,
 ) -> Result<Arc<Dirent>> {
     if !parent.is_dir() {
         return Err(ENOTDIR);
     }
     let mut children = parent.children();
-    if children.lookup(name).is_some() {
-        return Err(EEXIST);
+    if let Some(existing) = children.lookup(name) {
+        return if excl { Err(EEXIST) } else { Ok(existing) };
     }
+    let inode = make_inode();
     let index = children.next_index;
     children.next_index += 1;
     inode.lock().nlink += 1;
@@ -390,6 +393,17 @@ pub(crate) fn link_into(
     drop(children);
     parent.inode.lock().touch_mtime();
     Ok(dirent)
+}
+
+/// Attach `inode` to `parent` under `name`, as a new directory entry.
+///
+/// Fails with `EEXIST` if the name is taken.
+pub(crate) fn link_into(
+    parent: &Arc<Dirent>,
+    name: &[u8],
+    inode: Arc<Inode>,
+) -> Result<Arc<Dirent>> {
+    link_or_open(parent, name, true, || inode)
 }
 
 /// Remove `name` from `parent`.
