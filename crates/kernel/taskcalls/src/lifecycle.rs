@@ -51,7 +51,7 @@ pub fn blank_task() -> ffi::task {
         // Registers, flags, and the pointer the gadgets reach the page table
         // through. `cpu_state::default()` names its own fields;
         // `task_create_` overwrites `excl_addr` and the poke flag after this.
-        cpu: std::cell::UnsafeCell::new(ffi::cpu_state::default()),
+        cpu: ffi::CpuFrame::new(),
         // The address space, installed by `construct_task`'s `task_set_mm`.
         mm: taskview::ArcSlot::empty(),
         // **Null means "no host thread has been created for this task"**, and
@@ -111,7 +111,7 @@ pub fn blank_task() -> ffi::task {
         io: kernel_observe::IoAccounting::new_process(),
         syscall: kernel_observe::SyscallState::default(),
         // Nothing to restart: this task has not made a syscall yet.
-        restart: std::cell::UnsafeCell::new(ffi::syscall_restart::default()),
+        restart: std::cell::RefCell::new(ffi::syscall_restart::default()),
         exit_code: std::sync::atomic::AtomicU32::new(0),
         zombie: ffi::Flag::new(false),
         exiting: ffi::Flag::new(false),
@@ -156,7 +156,7 @@ pub fn blank_task() -> ffi::task {
 /// # Safety
 /// `parent` is live and `pids_lock` is held, which keeps its group and its
 /// signal handle alive while they are read.
-pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
+pub(super) unsafe fn forked_task(parent: &ffi::task, copy_mm: bool) -> ffi::task {
     // SAFETY: the caller's contract. Each field is read through its own place,
     // never through a `&task`: when `become_new_init_child` is the caller the
     // parent is init, which may be running on another thread.
@@ -165,10 +165,16 @@ pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
             // The registers are the whole point of a fork; `task_create_`
             // copies them once the child has an address, and then clears the
             // exclusive monitor and points the poke flag at its own.
-            cpu: std::cell::UnsafeCell::new(ffi::cpu_state::default()),
-            // Shared or copied by `copy_task` according to `CLONE_VM`, and
-            // replaced by `become_new_init_child`.
-            mm: taskview::ArcSlot::new(parent.mm.clone_arc()),
+            cpu: ffi::CpuFrame::new(),
+            // Shared or copied by `copy_task` according to `CLONE_VM`. Left
+            // empty for `task_create_fresh` (e.g. `become_new_init_child`),
+            // where `parent` may concurrently `execve` without `pids_lock`
+            // and the caller replaces `mm` anyway.
+            mm: if copy_mm {
+                taskview::ArcSlot::new(parent.mm.clone_arc())
+            } else {
+                taskview::ArcSlot::empty()
+            },
             // Set by the child's own thread when it starts.
             thread: ffi::HostThread::none(),
             // Pointed at the old or the new group by `copy_task`.
@@ -228,7 +234,10 @@ pub(super) unsafe fn forked_task(parent: &ffi::task) -> ffi::task {
             // its own.
             io: parent.io.new_thread(),
             syscall: kernel_observe::SyscallState::default(),
-            restart: std::cell::UnsafeCell::new(*parent.restart.get()),
+            // A child never restarts its parent's in-flight syscall, and
+            // `become_new_init_child` constructs tasks while `init` runs on
+            // another thread, so never touch `parent.restart`.
+            restart: std::cell::RefCell::new(ffi::syscall_restart::default()),
             exit_code: std::sync::atomic::AtomicU32::new(0),
             zombie: ffi::Flag::new(false),
             // The parent's, so a thread forked while its group is being
@@ -402,18 +411,44 @@ impl Drop for Unstarted {
 /// goes with [`task_destroy`], which gives the reservation back.
 ///
 /// # Safety
-/// `parent` is live, or null.
+/// `parent` is live, or null. If non-null, `parent` must belong to the calling
+/// thread (not concurrently running in the JIT on another thread).
 pub unsafe fn task_create_(parent: *mut ffi::task) -> Result<NewTask, Errno> {
     // SAFETY: the caller's contract.
-    unsafe { task_create_at(parent, None) }
+    unsafe { task_create_inner(parent, None, true) }
+}
+
+/// [`task_create_`] for a brand-new process that will overwrite its registers
+/// (e.g. `become_first_process` / `become_new_init_child`), so it does not copy
+/// `parent.cpu` — safe even when `parent` is concurrently running on another
+/// thread.
+///
+/// # Safety
+/// `parent` is live, or null.
+pub unsafe fn task_create_fresh(parent: *mut ffi::task) -> Result<NewTask, Errno> {
+    // SAFETY: the caller's contract.
+    unsafe { task_create_inner(parent, None, false) }
 }
 
 /// [`task_create_`], at the pid `want` names if it is `Some`: `clone3`'s
 /// `set_tid`. `_EEXIST` when that number is in use.
 ///
 /// # Safety
-/// `parent` is live, or null.
+/// `parent` is live, or null. If non-null, `parent` must belong to the calling
+/// thread (not concurrently running in the JIT on another thread).
 pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Result<NewTask, Errno> {
+    // SAFETY: the caller's contract.
+    unsafe { task_create_inner(parent, want, true) }
+}
+
+/// # Safety
+/// `parent` is live, or null; when `copy_cpu` is true and `parent` is non-null,
+/// `parent` must not be executing concurrently on another thread.
+unsafe fn task_create_inner(
+    parent: *mut ffi::task,
+    want: Option<c_int>,
+    copy_cpu: bool,
+) -> Result<NewTask, Errno> {
     let pids = Pids::take();
     // SAFETY: the caller's contract -- live or null -- and `pids_lock` is held,
     // which keeps the parent and its group alive.
@@ -484,7 +519,9 @@ pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Res
     let value = match parent {
         None => blank_task(),
         // SAFETY: `pids_lock` is held, which `forked_task` reads under.
-        Some(p) => unsafe { forked_task(p) },
+        // `copy_cpu` is false when `parent` may run concurrently on another
+        // thread, so `mm` is left empty rather than cloned without `general_lock`.
+        Some(p) => unsafe { forked_task(p, copy_cpu) },
     };
     // **A `Box`, since 2026-10-01.** It was `std::alloc::alloc` with a null
     // test that answered `ENOMEM` and gave the pid and the per-user count
@@ -514,12 +551,12 @@ pub unsafe fn task_create_at(parent: *mut ffi::task, want: Option<c_int>) -> Res
     *t.pid.get_mut() = new_pid;
 
     let cpu = t.cpu.get_mut();
-    if let Some(parent) = parent {
+    if copy_cpu && let Some(parent) = parent {
         // Every register but the poke flag, which stays the child's own
         // `false`: a copied `true` seeds a permanent one-interrupt-per-block
         // storm in the child.
-        // SAFETY: `t` is this function's; the parent is live under
-        // `pids_lock`, and its registers are read through the cell.
+        // SAFETY: `t` is this function's; `copy_cpu` guarantees the parent is
+        // not executing concurrently on another thread.
         unsafe { ffi::copy_state(cpu, parent.cpu.get().cast_const()) };
     }
 

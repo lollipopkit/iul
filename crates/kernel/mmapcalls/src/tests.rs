@@ -128,6 +128,7 @@ fn a_forked_address_space_inherits_the_image_and_the_flag_rule() {
             code: (0xe000, 0xf000),
             data: (0x10000, 0x11000),
             exefile: None,
+            exefile_deny: None,
             exe_bias: 0xc000,
             exe_entry: 0xd000,
         };

@@ -175,6 +175,7 @@ pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
     };
     let shared = flags as u32 & ffi::MMAP_SHARED != 0;
     let writable = prot as u32 & ffi::P_WRITE != 0;
+    let _guard = m.seal_lock.lock().unwrap_or_else(|e| e.into_inner());
     let seals = m.seals.load(Ordering::Acquire);
     if mmap_refused(seals, shared, writable) {
         return EPERM;
@@ -182,9 +183,11 @@ pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
     let err = unsafe { realfs::map::realfs_mmap(fd, mem, start, pages, offset, prot, flags) };
     if err >= 0 && shared {
         m.shared_maps.fetch_add(1, Ordering::AcqRel);
-        if may_be_written(seals, allows(fd, true)) {
+        let may_write = may_be_written(seals, allows(fd, true));
+        if may_write {
             m.writable_maps.fetch_add(1, Ordering::AcqRel);
         }
+        crate::record_mmap_may_write(may_write);
     }
     err
 }

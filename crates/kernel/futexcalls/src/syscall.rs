@@ -183,9 +183,7 @@ pub fn sys_futex(
 /// deadline it became, for `restart_syscall` to wait out: Linux's
 /// `futex_wait_restart`. A `FUTEX_WAIT_BITSET` deadline is absolute already
 /// and restarts from the top (`kernel_syscallrestart::classify`).
-fn leave_wait_block(w: Word, val: u32, deadline: std::time::Instant) {
-    let left = deadline.saturating_duration_since(std::time::Instant::now());
-    let at = util_timeabi::monotonic_ns().saturating_add(left.as_nanos() as u64);
+fn leave_wait_block_at(w: Word, val: u32, at: u64) {
     let block = kernel_syscallrestart::Block {
         run: restart_wait,
         data: [w.addr, w.private as u64, val as u64, at],
@@ -193,16 +191,32 @@ fn leave_wait_block(w: Word, val: u32, deadline: std::time::Instant) {
     taskview::with_current_restart(|r| r.set_block(block));
 }
 
+fn leave_wait_block(w: Word, val: u32, deadline: std::time::Instant) {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    let left_ns = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+    let at = util_timeabi::monotonic_ns().saturating_add(left_ns);
+    leave_wait_block_at(w, val, at);
+}
+
 /// `restart_syscall` for an interrupted timed `FUTEX_WAIT`: the same wait, to
 /// the same instant, which re-reads the word first as any wait does.
 fn restart_wait(data: &[u64; 4]) -> i64 {
     let w = Word { addr: data[0], private: data[1] != 0 };
     let val = data[2] as u32;
-    let left = std::time::Duration::from_nanos(data[3].saturating_sub(util_timeabi::monotonic_ns()));
-    let deadline = std::time::Instant::now() + left;
-    let r = futex_wait(w, val, BITSET_MATCH_ANY, Some(deadline));
+    let deadline = if data[3] == u64::MAX {
+        None
+    } else {
+        let left = std::time::Duration::from_nanos(data[3].saturating_sub(util_timeabi::monotonic_ns()));
+        std::time::Instant::now().checked_add(left)
+    };
+    let r = futex_wait(w, val, BITSET_MATCH_ANY, deadline);
     if r == Errno::EINTR.as_i64() {
-        leave_wait_block(w, val, deadline);
+        match deadline {
+            Some(d) => leave_wait_block(w, val, d),
+            // Saturated >584-year deadline: preserve the restart block across
+            // subsequent restartable signals instead of dropping it.
+            None => leave_wait_block_at(w, val, u64::MAX),
+        }
     }
     r
 }

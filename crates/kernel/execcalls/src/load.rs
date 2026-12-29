@@ -91,7 +91,30 @@ type Loaded = Result<(), Failed>;
 /// `crates/kernel/fdattr`' `Fd`, which borrow one the syscall exit releases.
 /// A `usize` until 2026-09-16, a `NonNull` with its own `Deref` and `Drop`
 /// until 2026-09-29, and [`fs_fdobj::Owned`] -- which is those two -- since.
-pub struct File(fs_fdobj::Owned);
+/// RAII guard holding one `ETXTBSY` write denial on an executable's inode.
+///
+/// Paired with `inode_deny_write_access` on creation and released via
+/// `inode_allow_write_access` when the last `Arc` drops (after failed exec,
+/// `AT_EXECVE_CHECK`, interpreter load, or when the last `mm` running this
+/// image exits/execs). Avoids pinning a denial onto a caller's shared `fd`.
+struct WriteDenial(std::sync::Arc<ffi::inode_data>);
+
+impl std::fmt::Debug for WriteDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WriteDenial(..)")
+    }
+}
+
+impl Drop for WriteDenial {
+    fn drop(&mut self) {
+        fs_inode::inode_allow_write_access(&self.0);
+    }
+}
+
+pub struct File {
+    fd: fs_fdobj::Owned,
+    deny: Option<std::sync::Arc<WriteDenial>>,
+}
 
 impl File {
     /// `generic_open`, whose errors come back in the pointer.
@@ -115,7 +138,7 @@ impl File {
     fn openat_flags(at: ffi::At<'_>, path: &CStr, flags: c_int) -> Result<File, c_int> {
         let fd = fs_generic::generic_openat(at, path, flags, 0)
             .map_err(|e| e.as_c_int())?;
-        Ok(File(fd))
+        Ok(File { fd, deny: None })
     }
 
     /// Open a file **to run it**: Linux's `open_exec`, which is an open with
@@ -148,7 +171,7 @@ impl File {
         // caller could also read it decides only `dumpable`.
         let how = fs_generic::OpenHow { exec: true, ..Default::default() };
         let fd = fs_generic::generic_openat2(at, path, flags, 0, how).map_err(|e| e.as_c_int())?;
-        File(fd).checked_for_exec()
+        File { fd, deny: None }.checked_for_exec()
     }
 
     /// A descriptor the caller already holds, to run what it is open on:
@@ -161,43 +184,44 @@ impl File {
     /// Safe since 2026-09-30: it took a `*mut ffi::fd` and a contract saying
     /// the caller held a reference, which an [`fs_fdobj::FdRef`] is.
     pub fn from_descriptor(fd: fs_fdobj::FdRef) -> Result<(File, ffi::statbuf), c_int> {
-        File(fd.retain()).checked_for_exec()
+        File { fd: fd.retain(), deny: None }.checked_for_exec()
     }
 
     /// `may_open`'s two refusals and `open_exec`'s write denial, on an open
     /// file.
-    fn checked_for_exec(self) -> Result<(File, ffi::statbuf), c_int> {
-        let file = self;
-        let stat = file.stat()?;
+    fn checked_for_exec(mut self) -> Result<(File, ffi::statbuf), c_int> {
+        let stat = self.stat()?;
         const S_IFMT: u32 = 0o170000;
         const S_IFREG: u32 = 0o100000;
         if stat.mode & S_IFMT != S_IFREG {
             return Err(EACCES);
         }
-        // If nobody has permission to execute, it should be safe not to execute.
+        // If nobody has permission to execute, even root cannot execute it.
         if stat.mode & 0o111 == 0 {
             return Err(EACCES);
         }
+        // Enforce per-user `X_OK` (covers `execveat(fd, "", AT_EMPTY_PATH)`
+        // where `generic_openat2` was not invoked).
+        fs_perm::access_check(&stat, 1)?;
         // `path_noexec`: the mount says none of its files is a program, which
         // goes for a descriptor of one as much as for its name.
-        if file.mount().is_some_and(ffi::mount::noexec) {
+        if self.mount().is_some_and(ffi::mount::noexec) {
             return Err(EACCES);
         }
         // A file some process holds open for writing is ETXTBSY, and while
-        // this descriptor lives nobody may open it for writing: Linux's
-        // `exe_file_deny_write_access`. The program's descriptor is retained
-        // by the address space, so the denial lasts as long as the process
-        // runs it, and is shared unchanged by a fork; an interpreter's is
-        // dropped once the interpreter is loaded, which is when Linux allows
-        // writes to it again. `close` undoes it, by the marker.
-        if let Some(inode) = file.inode() {
-            let err = fs_inode::inode_deny_write_access(inode);
+        // this executable runs nobody may open it for writing: Linux's
+        // `exe_file_deny_write_access`. Owned by a refcounted `WriteDenial`
+        // rather than a boolean on `struct fd`, so failed execs,
+        // `AT_EXECVE_CHECK`, and repeated `execveat(AT_EMPTY_PATH)` calls
+        // always balance `write_count` without pinning a denial on a shared fd.
+        if let Some(inode) = self.inode_arc() {
+            let err = fs_inode::inode_deny_write_access(&inode);
             if err < 0 {
                 return Err(err);
             }
-            file.set_denies_write(true);
+            self.deny = Some(std::sync::Arc::new(WriteDenial(inode)));
         }
-        Ok((file, stat))
+        Ok((self, stat))
     }
 }
 
@@ -205,7 +229,7 @@ impl File {
 impl std::ops::Deref for File {
     type Target = ffi::fd;
     fn deref(&self) -> &ffi::fd {
-        &self.0
+        &self.fd
     }
 }
 
@@ -223,12 +247,19 @@ impl File {
     /// The description, as the pointer the callees that have not been
     /// converted still take.
     pub fn as_ptr(&self) -> *mut ffi::fd {
-        self.0.as_ptr()
+        self.fd.as_ptr()
     }
 
     /// Another reference to the description, for `mem.image.exefile`.
     pub fn share(&self) -> fs_fdobj::Owned {
-        self.0.clone()
+        self.fd.clone()
+    }
+
+    /// Another reference to the write-denial token, for `mem.image.exefile_deny`.
+    pub fn share_deny(&self) -> Option<std::sync::Arc<dyn std::fmt::Debug + Send + Sync>> {
+        self.deny
+            .as_ref()
+            .map(|d| std::sync::Arc::clone(d) as std::sync::Arc<dyn std::fmt::Debug + Send + Sync>)
     }
 
     /// The driver, if it can do what loading an image needs.
@@ -247,9 +278,16 @@ impl File {
     }
 
     /// Reads at most `buf.len()` bytes from `off`. Answers how many.
+    ///
+    /// Prefers positional `pread` so `execveat(fd, "", AT_EMPTY_PATH)` never
+    /// clobbers the caller's file offset on a shared open file description.
     fn read_at(&self, off: i64, buf: &mut [u8]) -> Result<usize, c_int> {
-        self.seek(off)?;
-        let n = self.driver(|c| c.read)?.read(self, buf);
+        let n = if let Ok(ops) = self.driver(|c| c.read_at) {
+            ops.pread(self, buf, off)
+        } else {
+            self.seek(off)?;
+            self.driver(|c| c.read)?.read(self, buf)
+        };
         if n < 0 {
             return Err(EIO);
         }

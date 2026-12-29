@@ -12,6 +12,8 @@ name = "fakedb"
 crate-type = ["rlib"]
 
 [dependencies]
+kernel-errno = { path = "../../kernel/errno" }
+libc.workspace = true
 util-errno = { path = "../../util/errno" }
 fs-fakeschema = { path = "../fakeschema" }
 util-logline = { path = "../../util/logline" }

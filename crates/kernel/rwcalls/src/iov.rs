@@ -9,10 +9,32 @@ use guest_errno::Errno;
 use crate::bounce;
 
 /// One entry of a guest `iovec` array: where and how much.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Vector {
     pub(crate) base: u64,
     pub(crate) len: usize,
+}
+
+const INLINE_IOV: usize = 8;
+
+/// Stack-backed iovec list for the common small-count case, spilling to the
+/// heap only when a call passes more than `INLINE_IOV` entries.
+pub(crate) enum Vectors {
+    Inline {
+        buf: [Vector; INLINE_IOV],
+        len: usize,
+    },
+    Heap(Vec<Vector>),
+}
+
+impl std::ops::Deref for Vectors {
+    type Target = [Vector];
+    fn deref(&self) -> &[Vector] {
+        match self {
+            Vectors::Inline { buf, len } => &buf[..*len],
+            Vectors::Heap(v) => v,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -38,16 +60,38 @@ pub(crate) struct Vector {
 /// because a buffer that big is not mapped — and not from a rule here. This
 /// answered `EINVAL`, for both a single huge vector and a total that added up
 /// to one.
-pub(crate) fn read_iovec(addr: u64, count: c_uint) -> Result<(Vec<Vector>, usize), Errno> {
+pub(crate) fn read_iovec(addr: u64, count: c_uint) -> Result<(Vectors, usize), Errno> {
     if count > rwabi::UIO_MAXIOV {
         return Err(Errno::EINVAL);
     }
     let count = count as usize;
+    if count <= INLINE_IOV {
+        let mut raw = [0u8; INLINE_IOV * 16];
+        let raw_slice = &mut raw[..count * 16];
+        if count > 0 && GuestMem.read(addr, raw_slice) != 0 {
+            return Err(Errno::EFAULT);
+        }
+        let mut buf = [Vector::default(); INLINE_IOV];
+        let mut total = 0u64;
+        for (i, slot) in buf[..count].iter_mut().enumerate() {
+            let at = i * 16;
+            let base = u64::from_le_bytes(raw_slice[at..at + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(raw_slice[at + 8..at + 16].try_into().unwrap());
+            let use_ = rwabi::iov_entry(len, &mut total).map_err(Errno::from_negative_or_eio)?;
+            *slot = Vector {
+                base,
+                len: use_ as usize,
+            };
+        }
+        return Ok((Vectors::Inline { buf, len: count }, total as usize));
+    }
+
     let mut raw = bounce(count * 16)?;
-    if count > 0 && GuestMem.read(addr, &mut raw) != 0 {
+    if GuestMem.read(addr, &mut raw) != 0 {
         return Err(Errno::EFAULT);
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     let mut total = 0u64;
     for i in 0..count {
         let at = i * 16;
@@ -59,7 +103,7 @@ pub(crate) fn read_iovec(addr: u64, count: c_uint) -> Result<(Vec<Vector>, usize
             len: use_ as usize,
         });
     }
-    Ok((out, total as usize))
+    Ok((Vectors::Heap(out), total as usize))
 }
 
 /// Scatters the first `count` bytes of `buf` across the vectors, which is as

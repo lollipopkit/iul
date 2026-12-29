@@ -195,9 +195,9 @@ mod read_held {
 ///
 /// `file` is the **caller's**, NUL-terminated, exactly as [`crate::mutex`]
 /// takes it -- see [`write_lock_at`] for what it used to be instead.
-fn note_holder(l: &wrlock_t, file: &'static str, line: u32) {
+fn note_holder(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
     l.set_writer(Some((
-        file.as_ptr().cast(),
+        file.as_ptr(),
         line as _,
         currentpid::current_pid(),
     )));
@@ -280,7 +280,7 @@ pub fn holder(l: &wrlock_t) -> String {
 /// [`holder`] is the reader.
 ///
 /// Safe for [`read_lock`]'s reason.
-pub fn write_lock_at(l: &wrlock_t, file: &'static str, line: u32) {
+pub fn write_lock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
     let waiting = l.writers_waiting();
     waiting.fetch_add(1, Ordering::Release);
     let mut ns: i64 = 1_000; // 1us, growing to a 100us steady sleep
@@ -302,8 +302,9 @@ pub fn write_lock_at(l: &wrlock_t, file: &'static str, line: u32) {
         if !reported && crate::slow_trace_on() && start.elapsed().as_millis() > 3000 {
             reported = true;
             eprintln!(
-                "[lockslow] pid={} waiting >3s at {file}:{line} for wrlock={:p}, held by {}, {} readers",
+                "[lockslow] pid={} waiting >3s at {}:{line} for wrlock={:p}, held by {}, {} readers",
                 currentpid::current_pid(),
+                file.to_string_lossy(),
                 std::ptr::from_ref(l),
                 holder(l),
                 l.val().load(Ordering::Relaxed),
@@ -322,7 +323,7 @@ fn try_take(l: &wrlock_t) -> bool {
 /// Take it for writing if it is free. False if it is not.
 ///
 /// Safe for [`read_lock`]'s reason.
-pub fn write_trylock_at(l: &wrlock_t, file: &'static str, line: u32) -> bool {
+pub fn write_trylock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) -> bool {
     if !try_take(l) {
         return false;
     }
@@ -359,7 +360,7 @@ pub unsafe fn write_unlock(l: &wrlock_t) {
 #[macro_export]
 macro_rules! write_wrlock {
     ($l:expr) => {
-        $crate::wrlock::write_lock_at($l, concat!(file!(), "\0"), line!())
+        $crate::wrlock::write_lock_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -370,7 +371,7 @@ pub struct WriteGuard<'a>(&'a wrlock_t, core::marker::PhantomData<*const ()>);
 
 impl<'a> WriteGuard<'a> {
     /// See [`write_tryguard!`]. An `if`, for the reason `mutex::Guard`'s is.
-    pub fn try_take_at(l: &'a wrlock_t, file: &'static str, line: u32) -> Option<WriteGuard<'a>> {
+    pub fn try_take_at(l: &'a wrlock_t, file: &'static core::ffi::CStr, line: u32) -> Option<WriteGuard<'a>> {
         if write_trylock_at(l, file, line) {
             Some(WriteGuard(l, core::marker::PhantomData))
         } else {
@@ -391,7 +392,7 @@ impl Drop for WriteGuard<'_> {
 #[macro_export]
 macro_rules! write_tryguard {
     ($l:expr) => {
-        $crate::wrlock::WriteGuard::try_take_at($l, concat!(file!(), "\0"), line!())
+        $crate::wrlock::WriteGuard::try_take_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -400,6 +401,6 @@ macro_rules! write_tryguard {
 #[macro_export]
 macro_rules! write_trywrlock {
     ($l:expr) => {
-        $crate::wrlock::write_trylock_at($l, concat!(file!(), "\0"), line!())
+        $crate::wrlock::write_trylock_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }

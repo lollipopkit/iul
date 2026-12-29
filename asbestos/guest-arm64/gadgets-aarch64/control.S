@@ -209,6 +209,26 @@ make_cbz cbz_64, x
 make_cbz cbz_32, w
 
 /*
+ * ADD/SUB Xd/Wd, Xn/Wn, #imm followed by CBZ/CBNZ Xd/Wd (with slots swapped
+ * for CBNZ). No flags touched.
+ * Code stream: [gadget][ops: base(Rn), -, dest(Rd), imm16][slot if zero][slot if not]
+ */
+.gadget fused_add_imm_cbz_64
+    first
+    add x10, x10, _ops, asr #48
+    ubfx x12, _ops, #40, #8
+    str x10, [_cpu, x12, lsl #3]
+    chain_if cbz x10,
+
+.gadget fused_add_imm_cbz_32
+    first
+    asr x11, _ops, #48
+    add w10, w10, w11
+    ubfx x12, _ops, #40, #8
+    str x10, [_cpu, x12, lsl #3]
+    chain_if cbz w10,
+
+/*
  * TBZ, and TBNZ with the slots swapped.
  * Code stream: [gadget][ops, with the bit as the immediate][slot if clear][slot if set]
  */
@@ -229,9 +249,8 @@ make_cbz cbz_32, w
  */
 .macro remember_call ret
     str \ret, [_cpu, #(CPU_x0 + 30*8)]
-    ubfx x12, \ret, #4, #12
-    add x13, _cpu, x12, lsl #3
-    str _pc, [x13, #LOCAL_ret_cache]
+    ubfx x12, \ret, #2, #12
+    str _pc, [_rcache, x12, lsl #3]
 .endm
 
 /*
@@ -274,7 +293,7 @@ make_cbz cbz_32, w
 .macro chain_to_address
     and x10, x10, #0x00ffffffffffffff
     eor x11, x10, x10, lsr #12
-    and x11, x11, #(FIBER_CACHE_SIZE - 1)
+    ubfx x11, x11, #2, #12
     ldr x9, [_bcache, x11, lsl #3]
     cbz x9, to_address
     ldr x11, [x9, #FIBER_BLOCK_addr]
@@ -332,9 +351,8 @@ to_address:
  */
 .gadget ret
     ldr _value, [_cpu, #(CPU_x0 + 30*8)]
-    ubfx x12, x10, #4, #12
-    add x13, _cpu, x12, lsl #3
-    ldr x14, [x13, #LOCAL_ret_cache]
+    ubfx x12, x10, #2, #12
+    ldr x14, [_rcache, x12, lsl #3]
     cbz x14, ret_elsewhere
     ldp x9, x11, [x14]              // the return address, and its slot
     cmp x9, x10

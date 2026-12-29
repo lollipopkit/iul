@@ -250,8 +250,11 @@ fn write_chunked(
         }
         let wrote = match positional {
             Some(off) => {
+                let Some(chunk_off) = off.checked_add(done as i64) else {
+                    return partial(done, Errno::EINVAL);
+                };
                 let _guard = fd.locked();
-                Errno::split(pwrite_at(fd, &buf[..chunk], off + done as i64))
+                Errno::split(pwrite_at(fd, &buf[..chunk], chunk_off))
             }
             None => {
                 strace!(
@@ -293,6 +296,7 @@ pub fn pread(fd_no: c_int, buf_addr: u64, size: u64, off: i64) -> Result<i64, Er
         return Err(Errno::EINVAL);
     }
     let fd = Fd::get_at(fd_no, false)?;
+    rwabi::verify_area(off, size).map_err(Errno::from_negative_or_eio)?;
     // No question about the destination here, and none about putting anything
     // back: a positional read consumes nothing. The offset is the caller's
     // argument rather than the descriptor's state, and a descriptor with no
@@ -327,7 +331,9 @@ pub fn pwrite_placed(
         return Err(Errno::EINVAL);
     }
     let fd = Fd::get_at(fd_no, true)?;
+    rwabi::verify_area(off, size).map_err(Errno::from_negative_or_eio)?;
     let at = placed(&fd, off, append)?;
+    rwabi::verify_area(at, size).map_err(Errno::from_negative_or_eio)?;
     write_chunked(fd_no, &fd, buf_addr, size, Some(at))
 }
 
@@ -530,13 +536,14 @@ pub fn pwritev_placed(
     // Chunked, with the offset advancing: a write must not be short, so a total
     // above the bounce buffer is looped rather than truncated.
     let mut at = placed(&fd, off, append)?;
+    rwabi::verify_area(at, io_size as u64).map_err(Errno::from_negative_or_eio)?;
     writev_chunked(&vectors, io_size, cap, |buf| {
         let n = Errno::split({
             let _guard = fd.locked();
             pwrite_at(&fd, buf, at)
         })?;
         if n > 0 {
-            at += n;
+            at = at.checked_add(n).ok_or(Errno::EINVAL)?;
         }
         Ok(n)
     })
@@ -632,8 +639,9 @@ fn pwritev2(
         })?
     };
     let n = pwritev_placed(fd_no, iovec_addr, count, at, rwabi::Append::Never)?;
+    let next = at.checked_add(n).ok_or(Errno::EINVAL)?;
     let _guard = fd.locked();
-    Errno::split(fd.driver().lseek(&fd, at + n, ffi::LSEEK_SET as c_int))?;
+    Errno::split(fd.driver().lseek(&fd, next, ffi::LSEEK_SET as c_int))?;
     Ok(n)
 }
 

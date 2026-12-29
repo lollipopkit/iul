@@ -77,39 +77,49 @@ pub fn mapping_live_count() -> usize {
 /// — concurrent fork, exec and `/proc` — lost enough updates in one run to
 /// reach zero early and take the emulator down on the `0 - 1` at exit, which
 /// in a release build would have been a double `munmap` instead.
+#[repr(C)]
 #[derive(Debug)]
 pub struct Data {
     /// The host address. **Not `munmap`ed when it is the vDSO**, which is in
     /// this binary's own data segment rather than a mapping.
     host: *mut c_void,
     size: usize,
-    /// The file this is a mapping of, with a reference held. Set once, after
-    /// the mapping is reachable -- see the module comment's table -- which is
-    /// what a `OnceLock` is: it was an `AtomicPtr` the reference was erased
-    /// into with `into_raw` and taken back out of in `Drop`, until 2026-10-17.
-    fd: std::sync::OnceLock<fs_fdobj::Owned>,
-    /// The file offset of `host`'s first byte; a page's is this plus its
-    /// entry's offset. See `WriteGuard::set_file_backing`.
-    file_offset: AtomicUsize,
+    /// Fast path flag set once any host page in this mapping has been given
+    /// back (`MADV_DONTNEED`); kept beside `host` in the first cache line so
+    /// the TLB-miss fast path avoids touching `given_back` or dividing by
+    /// `host_page_size()`.
+    has_given_back: AtomicBool,
+    /// Some page of it has been open to the guest, and so to the host. An
+    /// anonymous `PROT_NONE` mapping starts closed, and until it is not there
+    /// is nothing in it: the host page is `PROT_NONE` too.
+    opened: AtomicBool,
     /// A `MAP_SHARED` file mapping. The page table tells the descriptor when
     /// the last page of one goes, which is what lets a memfd refuse
     /// `F_SEAL_WRITE` with `EBUSY` while one exists.
     shared: AtomicBool,
     /// And one that an `mprotect` could make writable; see [`Sharing::Shared`].
     may_write: AtomicBool,
+    /// The file offset of `host`'s first byte; a page's is this plus its
+    /// entry's offset. See `WriteGuard::set_file_backing`.
+    file_offset: AtomicUsize,
     /// `[vdso]` or `[vvar]`, which `/proc/<pid>/maps` prints. Null,
     /// or a `&'static CStr` -- [`Data::set_name`] takes nothing else, which
     /// is what lets [`Data::name`] hand one back safely.
     name: AtomicPtr<c_char>,
+    /// For a copy-on-write copy, the host page its slot is in, which `host`
+    /// points into and which is not this mapping's to unmap. See
+    /// `crate::copies`.
+    chunk: Option<Arc<crate::copies::Chunk>>,
+    /// The file this is a mapping of, with a reference held. Set once, after
+    /// the mapping is reachable -- see the module comment's table -- which is
+    /// what a `OnceLock` is: it was an `AtomicPtr` the reference was erased
+    /// into with `into_raw` and taken back out of in `Drop`, until 2026-10-17.
+    fd: std::sync::OnceLock<fs_fdobj::Owned>,
     /// The file whose size bounds these pages, for a file mapping. See
     /// `crate::eof`.
     eof: std::sync::OnceLock<crate::eof::Eof>,
     /// For a private copy of a file page, the page it was copied from.
     origin: std::sync::OnceLock<Origin>,
-    /// For a copy-on-write copy, the host page its slot is in, which `host`
-    /// points into and which is not this mapping's to unmap. See
-    /// `crate::copies`.
-    chunk: Option<Arc<crate::copies::Chunk>>,
     /// How many entries show each page of private memory, across every address
     /// space; see [`PtEntry::only_owner`]. Made when an entry is first given a
     /// second page-table slot, which is the first `fork` for nearly all of it:
@@ -117,10 +127,6 @@ pub struct Data {
     ///
     /// The strong count cannot say it: it counts every page of the mapping.
     shares: std::sync::OnceLock<Box<[AtomicU32]>>,
-    /// Some page of it has been open to the guest, and so to the host. An
-    /// anonymous `PROT_NONE` mapping starts closed, and until it is not there
-    /// is nothing in it: the host page is `PROT_NONE` too.
-    opened: AtomicBool,
     /// Which of its *host* pages have been given back to the host and not
     /// written since; see `crate::discard`. Made by the first that is.
     ///
@@ -192,6 +198,7 @@ impl Data {
         LIVE.fetch_add(1, Relaxed);
         Arc::new(Data {
             host,
+            has_given_back: AtomicBool::new(false),
             size,
             fd: std::sync::OnceLock::new(),
             file_offset: AtomicUsize::new(0),
@@ -231,12 +238,28 @@ impl Data {
         for g in &given[offset / page..(offset + len).div_ceil(page)] {
             g.store(true, Release);
         }
+        self.has_given_back.store(true, Release);
+    }
+
+    /// Whether any page in this mapping has ever been given back to the host.
+    #[inline]
+    pub(crate) fn any_given_back(&self) -> bool {
+        self.has_given_back.load(Acquire)
     }
 
     /// Whether the host page `offset` is in has been given back and not
     /// written since.
     #[inline]
     pub(crate) fn is_given_back(&self, offset: usize) -> bool {
+        if !self.has_given_back.load(Acquire) {
+            return false;
+        }
+        self.is_given_back_slow(offset)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_given_back_slow(&self, offset: usize) -> bool {
         self.given_back.get().is_some_and(|given| given[offset / host_page_size()].load(Acquire))
     }
 
@@ -246,7 +269,9 @@ impl Data {
     /// of the first answer.
     #[inline]
     pub(crate) fn take_back(&self, offset: usize, len: usize) {
-        if let Some(given) = self.given_back.get() {
+        if self.has_given_back.load(Acquire)
+            && let Some(given) = self.given_back.get()
+        {
             self.take_back_pages(given, offset, len);
         }
     }

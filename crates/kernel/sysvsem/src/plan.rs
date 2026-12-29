@@ -120,29 +120,51 @@ pub fn undone(value: u16, adjustment: i32) -> u16 {
     i32::from(value).saturating_add(adjustment).clamp(0, SEMVMX) as u16
 }
 
+/// Outcome of evaluating a `semop` batch against the current semaphore values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every operation succeeded atomically; contains the resulting values.
+    Applied(Vec<u16>),
+    /// Blocked on operation `sem_num`; `wait_zero` distinguishes `sem_op == 0`
+    /// (`GETZCNT`) from `sem_op < 0` (`GETNCNT`), and `nowait` reflects that
+    /// blocking operation's own `IPC_NOWAIT` flag.
+    Blocked {
+        sem_num: usize,
+        wait_zero: bool,
+        nowait: bool,
+    },
+}
+
 /// Whether a set of values satisfies a batch, and what it would become.
 ///
-/// `None` means the batch would block: some operation cannot be applied yet.
-/// **All or nothing** -- Linux's `perform_atomic_semop` unwinds what it did on
-/// the first operation it cannot do, so a batch never leaves half its effect
-/// behind. That is what makes `semop` a way to take two locks at once without
-/// deadlocking.
-///
-/// An overflow past `SEMVMX` is `ERANGE`, which is not a block: waiting would
-/// not help.
-pub fn apply(values: &[u16], ops: &[Op]) -> Result<Option<Vec<u16>>, Errno> {
+/// Validates all `sem_num < values.len()` up front (matching Linux `do_semtimedop`
+/// so an out-of-range trailing operation returns `EFBIG` instead of blocking on an
+/// earlier operation), and checks `IPC_NOWAIT` on the specific blocking operation
+/// rather than the whole batch.
+pub fn apply(values: &[u16], ops: &[Op]) -> Result<Outcome, Errno> {
+    for o in ops {
+        check_sem_num_op(o.num, values.len())?;
+    }
     let mut next: Vec<u16> = values.to_vec();
     for o in ops {
-        let i = check_sem_num_op(o.num, values.len())?;
+        let i = o.num as usize;
         let cur = next[i] as i32;
         if o.op == 0 {
             if cur != 0 {
-                return Ok(None);
+                return Ok(Outcome::Blocked {
+                    sem_num: i,
+                    wait_zero: true,
+                    nowait: o.flags & IPC_NOWAIT_OP != 0,
+                });
             }
         } else {
             let want = cur + o.op as i32;
             if want < 0 {
-                return Ok(None);
+                return Ok(Outcome::Blocked {
+                    sem_num: i,
+                    wait_zero: false,
+                    nowait: o.flags & IPC_NOWAIT_OP != 0,
+                });
             }
             if want > SEMVMX {
                 return Err(Errno::ERANGE);
@@ -150,7 +172,7 @@ pub fn apply(values: &[u16], ops: &[Op]) -> Result<Option<Vec<u16>>, Errno> {
             next[i] = want as u16;
         }
     }
-    Ok(Some(next))
+    Ok(Outcome::Applied(next))
 }
 
 /// Whether a batch changes anything, which decides whether it needs write
@@ -211,17 +233,23 @@ mod tests {
         // The property that makes semop a way to take two locks at once: the
         // second cannot succeed while the first waits.
         let v = [1u16, 0];
-        assert_eq!(apply(&v, &[op(0, -1), op(1, -1)]).unwrap(), None);
+        assert_eq!(
+            apply(&v, &[op(0, -1), op(1, -1)]).unwrap(),
+            Outcome::Blocked { sem_num: 1, wait_zero: false, nowait: false }
+        );
         // Neither is applied, which a caller cannot see from the answer alone
         // -- the values are the input's, untouched.
-        assert_eq!(apply(&v, &[op(0, -1)]).unwrap(), Some(vec![0, 0]));
-        assert_eq!(apply(&v, &[op(0, -1), op(1, 1)]).unwrap(), Some(vec![0, 1]));
+        assert_eq!(apply(&v, &[op(0, -1)]).unwrap(), Outcome::Applied(vec![0, 0]));
+        assert_eq!(apply(&v, &[op(0, -1), op(1, 1)]).unwrap(), Outcome::Applied(vec![0, 1]));
     }
 
     #[test]
     fn waiting_for_zero_is_not_a_change() {
-        assert_eq!(apply(&[0u16], &[op(0, 0)]).unwrap(), Some(vec![0]));
-        assert_eq!(apply(&[1u16], &[op(0, 0)]).unwrap(), None);
+        assert_eq!(apply(&[0u16], &[op(0, 0)]).unwrap(), Outcome::Applied(vec![0]));
+        assert_eq!(
+            apply(&[1u16], &[op(0, 0)]).unwrap(),
+            Outcome::Blocked { sem_num: 0, wait_zero: true, nowait: false }
+        );
         assert!(
             !alters(&[op(0, 0)]),
             "a wait-for-zero needs only read permission"
@@ -233,9 +261,25 @@ mod tests {
     fn an_overflow_is_an_error_rather_than_a_wait() {
         // Waiting would not help: nothing another process does makes room.
         assert_eq!(apply(&[SEMVMX as u16], &[op(0, 1)]), Err(Errno::ERANGE));
-        assert_eq!(apply(&[0u16], &[op(0, 32767)]).unwrap(), Some(vec![32767]));
-        // And a bad sem_num inside a batch is checked before anything is kept.
+        assert_eq!(apply(&[0u16], &[op(0, 32767)]).unwrap(), Outcome::Applied(vec![32767]));
+        // And a bad sem_num inside a batch is checked before anything blocks or is kept.
         assert_eq!(apply(&[0u16], &[op(0, 1), op(9, 1)]), Err(Errno::EFBIG));
+        assert_eq!(apply(&[0u16], &[op(0, -1), op(9, 1)]), Err(Errno::EFBIG));
+    }
+
+    #[test]
+    fn nowait_applies_only_to_the_blocking_operation() {
+        let nowait_op = Op { num: 0, op: 1, flags: IPC_NOWAIT_OP };
+        let blocking_op = Op { num: 1, op: -1, flags: 0 };
+        assert_eq!(
+            apply(&[0u16, 0], &[nowait_op, blocking_op]).unwrap(),
+            Outcome::Blocked { sem_num: 1, wait_zero: false, nowait: false }
+        );
+        let blocking_nowait = Op { num: 1, op: -1, flags: IPC_NOWAIT_OP };
+        assert_eq!(
+            apply(&[0u16, 0], &[op(0, 1), blocking_nowait]).unwrap(),
+            Outcome::Blocked { sem_num: 1, wait_zero: false, nowait: true }
+        );
     }
 
     #[test]

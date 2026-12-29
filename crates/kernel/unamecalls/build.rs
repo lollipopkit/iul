@@ -16,6 +16,7 @@ use std::process::Command;
 /// the 3rd reads `Sep  3 2026` as it always did.
 fn build_stamp() -> String {
     Command::new("date")
+        .env("LC_ALL", "C")
         .args(["+%b %e %Y %H:%M:%S"])
         .output()
         .ok()
@@ -26,5 +27,6 @@ fn build_stamp() -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=IUL_BUILD_STAMP={}", build_stamp());
 }

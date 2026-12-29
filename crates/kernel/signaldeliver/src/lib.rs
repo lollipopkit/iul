@@ -665,6 +665,20 @@ pub fn sigmask_set_temp(mask: u64) {
     taskview::with_current_queue(|queue| queue.set_mask_temporarily(mask));
 }
 
+/// Restore the mask replaced by [`sigmask_set_temp`] unless `keep` is true
+/// (Linux's `restore_saved_sigmask_unless(keep)`).
+///
+/// Most syscalls (`epoll_pwait`, `ppoll`, `pselect6`) pass `ret == -EINTR` via
+/// [`sigmask_restore_temp`]. `io_pgetevents` in Linux's `fs/aio.c` passes
+/// `signal_pending(current)`, so a signal unblocked by `usig` is still
+/// delivered even when ready events were reaped (`aio_probe`).
+pub fn sigmask_restore_temp_unless(keep: bool) {
+    if keep || current().is_null() {
+        return;
+    }
+    taskview::with_current_queue(|queue| queue.restore_temporary_mask());
+}
+
 /// The end of a call that set a temporary mask: `epoll_pwait`, `ppoll`,
 /// `pselect6`. One that is returning `EINTR` leaves the saved mask for the
 /// delivery path, which runs the handler under the temporary mask and then
@@ -674,13 +688,7 @@ pub fn sigmask_set_temp(mask: u64) {
 /// answer was the first case: a zero-timeout `epoll_pwait` with a signal
 /// pending answered 0 and ran the handler (`epoll2_probe`).
 pub fn sigmask_restore_temp<T>(result: &Result<T, guest_errno::Errno>) {
-    if matches!(result, Err(e) if *e == guest_errno::Errno::EINTR) {
-        return;
-    }
-    if current().is_null() {
-        return;
-    }
-    taskview::with_current_queue(|queue| queue.restore_temporary_mask());
+    sigmask_restore_temp_unless(matches!(result, Err(e) if *e == guest_errno::Errno::EINTR));
 }
 
 #[path = "routing.rs"]

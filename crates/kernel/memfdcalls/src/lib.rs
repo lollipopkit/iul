@@ -121,6 +121,11 @@ struct Memfd {
     /// concurrent appenders never observe the same EOF offset and overwrite
     /// each other. Lock order: `Open::turn` -> `Memfd::append_lock`.
     append_lock: Mutex<()>,
+    /// Serialises `memfd_mmap` (checking seals + mapping + updating
+    /// `writable_maps`) against `memfd_add_seals`, preventing a concurrent
+    /// `F_SEAL_WRITE` from racing with an in-flight writable shared mapping.
+    /// Leaf lock: acquired only around in-memory checks and host `mmap`.
+    seal_lock: Mutex<()>,
     /// The owner: the creator's fs ids, or what `fchown` set since. Kept
     /// here rather than on the host file, whose owner a host user cannot
     /// change and which is the host's user anyway.
@@ -337,6 +342,7 @@ fn make(
         on_unmapped,
         owner,
         append_lock: Mutex::new(()),
+        seal_lock: Mutex::new(()),
         uid: AtomicU32::new(uid),
         gid: AtomicU32::new(gid),
         shared_maps: AtomicU32::new(0),
@@ -412,6 +418,29 @@ pub fn shared_write_sealed(fd: &ffi::fd) -> bool {
         .is_some_and(|m| m.seals.load(Ordering::Acquire) & (seal::WRITE | seal::FUTURE_WRITE) != 0)
 }
 
+// Per-thread `may_write` verdict recorded under `Memfd::seal_lock` by
+// `memfd_mmap` and immediately consumed by `mmapcalls::map_file_pages` so
+// `Data.may_write` matches `Memfd::writable_maps` 1-to-1 even under a
+// concurrent `F_SEAL_FUTURE_WRITE`.
+thread_local! {
+    static LAST_MMAP_MAY_WRITE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_mmap_may_write(may_write: bool) {
+    LAST_MMAP_MAY_WRITE.with(|cell| cell.set(Some(may_write)));
+}
+
+/// Consume the exact `may_write` decision recorded by `memfd_mmap` for a shared
+/// mapping on this thread, falling back to `!shared_write_sealed(fd)` for
+/// non-memfd descriptors.
+pub fn take_shared_may_write(fd: &ffi::fd) -> Option<bool> {
+    if state(fd).is_some() {
+        LAST_MMAP_MAY_WRITE.with(|cell| cell.take())
+    } else {
+        None
+    }
+}
+
 pub fn memfd_get_seals(fd: &ffi::fd) -> Result<c_int, Errno> {
     match state(fd) {
         Some(m) => Ok(m.seals.load(Ordering::Acquire) as c_int),
@@ -432,30 +461,11 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
     let executable = callbacks::mode_of(fd)
         .map(|m| m & 0o111 != 0)
         .unwrap_or(false);
-    // `try_update`'s closure can only say "no", so the reason comes back out
-    // through this rather than through its Err -- which carries the value the
-    // load saw and not why the rule refused.
-    let mut refused = None;
-    let updated = m
-        .seals
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            match add_seals(
-                cur,
-                seals,
-                executable,
-                m.writable_maps.load(Ordering::Acquire),
-            ) {
-                Ok(new) => Some(new),
-                Err(e) => {
-                    refused = Some(e);
-                    None
-                }
-            }
-        });
-    match (updated, refused) {
-        (Err(_), Some(e)) => Err(e),
-        _ => Ok(()),
-    }
+    let _guard = m.seal_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = m.seals.load(Ordering::Acquire);
+    let new = add_seals(cur, seals, executable, m.writable_maps.load(Ordering::Acquire))?;
+    m.seals.store(new, Ordering::Release);
+    Ok(())
 }
 
 /// The page table has dropped the last page of a `MAP_SHARED` mapping of

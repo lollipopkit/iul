@@ -134,6 +134,7 @@ pub fn text() -> String {
             ("mmu", offset_of!(ffi::tlb, mmu)),
             ("mem_changes", offset_of!(ffi::tlb, mem_changes)),
             ("segfault_addr", offset_of!(ffi::tlb, segfault_addr)),
+            ("segfault_was_align", offset_of!(ffi::tlb, segfault_was_align)),
             ("block_cache", offset_of!(ffi::tlb, block_cache)),
             ("block_cache_gen", offset_of!(ffi::tlb, block_cache_gen)),
         ],

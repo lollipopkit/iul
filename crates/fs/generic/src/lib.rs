@@ -83,52 +83,78 @@ fn is(mode: u32, kind: u32) -> bool {
  * see because the cases stop at `0xfff`. See
  * `docs/changelog/2026-09-01-proc-stat-packed-its-terminal-number-wrong.md`. */
 
-/// A `MAX_PATH` buffer that a mount's operation can be handed.
+/// A `MAX_PATH` length-tracked buffer that a mount's operation can be handed.
 ///
-/// The C did this with `char path[MAX_PATH]` and `strcpy`, which is where two
-/// of this tree's data-destroying bugs came from — a truncated path is not a
-/// shorter answer, it is a *different* one, and one that usually exists. This
-/// carries its length and refuses to overflow.
-struct PathBuf([u8; MAX_PATH]);
+/// Only the initialized prefix `0..=self.len` (with a trailing NUL byte at
+/// `self.len`) is touched, avoiding 4 KiB stack zeroing and 4 KiB clones on
+/// every path syscall.
+struct PathBuf {
+    buf: [std::mem::MaybeUninit<u8>; MAX_PATH],
+    len: usize,
+}
 
 impl PathBuf {
     fn new() -> PathBuf {
-        PathBuf([0u8; MAX_PATH])
+        let mut buf = [std::mem::MaybeUninit::uninit(); MAX_PATH];
+        buf[0].write(0);
+        PathBuf { buf, len: 0 }
+    }
+
+    fn as_bytes_with_nul(&self) -> &[u8] {
+        // SAFETY: invariant maintains `0..=self.len` initialized with `buf[self.len] == 0`.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len + 1) }
     }
 
     /// The path as a C string, which it always is.
-    ///
-    /// **No `unsafe`**: the buffer starts zeroed, [`PathBuf::set`] refuses
-    /// anything that would fill it, and the mount lookup's trim only moves
-    /// the contents down -- so there is always a NUL in it and
-    /// `from_bytes_until_nul` finds it. The empty path for the case that
-    /// cannot happen is the same answer the five `cstr(path)` helpers this
-    /// replaces gave for a null pointer.
     fn as_cstr(&self) -> &CStr {
-        CStr::from_bytes_until_nul(&self.0).unwrap_or(c"")
+        CStr::from_bytes_until_nul(self.as_bytes_with_nul()).unwrap_or(c"")
     }
 
     fn len(&self) -> usize {
-        self.0.iter().position(|&b| b == 0).unwrap_or(self.0.len())
+        self.len
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.0[..self.len()]
+        // SAFETY: `0..self.len` is initialized.
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), self.len) }
     }
 
     /// A copy, for the guest path an inotify watch is keyed on:
-    /// `find_mount_and_trim_path` rewrites its argument in place.
+    /// [`Mount::of`] trims its argument in place.
     fn clone_buf(&self) -> PathBuf {
-        PathBuf(self.0)
+        let mut out = PathBuf {
+            buf: [std::mem::MaybeUninit::uninit(); MAX_PATH],
+            len: self.len,
+        };
+        // SAFETY: `0..=self.len` is initialized in `self`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.buf.as_ptr(), out.buf.as_mut_ptr(), self.len + 1);
+        }
+        out
     }
 
     fn set(&mut self, bytes: &[u8]) -> Result<(), c_int> {
         if bytes.len() >= MAX_PATH {
             return Err(errno::ENAMETOOLONG);
         }
-        self.0 = [0u8; MAX_PATH];
-        self.0[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `bytes.len() < MAX_PATH`, so `0..=bytes.len()` fits in `self.buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.buf.as_mut_ptr().cast::<u8>(), bytes.len());
+        }
+        self.buf[bytes.len()].write(0);
+        self.len = bytes.len();
         Ok(())
+    }
+
+    fn trim_prefix(&mut self, trim: usize) {
+        debug_assert!(trim <= self.len);
+        let new_len = self.len - trim;
+        // SAFETY: `0..=self.len` is initialized; `ptr::copy` handles overlap.
+        unsafe {
+            let base = self.buf.as_mut_ptr().cast::<u8>();
+            std::ptr::copy(base.add(trim), base, new_len + 1);
+        }
+        self.len = new_len;
     }
 }
 
@@ -165,7 +191,9 @@ struct Mount(fs_mounttable::MountRef);
 
 impl Mount {
     fn of(path: &mut PathBuf) -> Mount {
-        Mount(fs_mounttable::find_mount_and_trim_path(&mut path.0))
+        let (mount, trim) = fs_mounttable::find_mount_for_bytes(path.bytes());
+        path.trim_prefix(trim);
+        Mount(mount)
     }
 
     fn as_ptr(&self) -> *mut ffi::mount {

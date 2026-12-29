@@ -156,8 +156,8 @@ pub mod sha512 {
 // ---------------------------------------------------------------------------
 
 pub mod crc32 {
-    const fn make_table(poly: u32) -> [u32; 256] {
-        let mut t = [0u32; 256];
+    const fn make_tables(poly: u32) -> [[u32; 256]; 8] {
+        let mut t = [[0u32; 256]; 8];
         let mut i = 0;
         while i < 256 {
             let mut c = i as u32;
@@ -166,26 +166,64 @@ pub mod crc32 {
                 c = if c & 1 != 0 { (c >> 1) ^ poly } else { c >> 1 };
                 b += 1;
             }
-            t[i] = c;
+            t[0][i] = c;
             i += 1;
+        }
+        let mut s = 1;
+        while s < 8 {
+            let mut i = 0;
+            while i < 256 {
+                let prev = t[s - 1][i];
+                t[s][i] = (prev >> 8) ^ t[0][(prev & 0xff) as usize];
+                i += 1;
+            }
+            s += 1;
         }
         t
     }
 
-    /// IEEE 802.3 (CRC-32, reversed polynomial 0xEDB88320).
-    static IEEE: [u32; 256] = make_table(0xedb8_8320);
-    /// Castagnoli (CRC-32C, reversed polynomial 0x82F63B78).
-    static CASTAGNOLI: [u32; 256] = make_table(0x82f6_3b78);
+    /// IEEE 802.3 (CRC-32, reversed polynomial 0xEDB88320), slice-by-8 tables.
+    static IEEE: [[u32; 256]; 8] = make_tables(0xedb8_8320);
+    /// Castagnoli (CRC-32C, reversed polynomial 0x82F63B78), slice-by-8 tables.
+    static CASTAGNOLI: [[u32; 256]; 8] = make_tables(0x82f6_3b78);
 
     /// Update `acc` with the low `bytes` (1, 2, 4 or 8) of `val`, LSB first.
     #[inline]
     pub fn update(mut acc: u32, mut val: u64, bytes: usize, castagnoli: bool) -> u32 {
-        let table = if castagnoli { &CASTAGNOLI } else { &IEEE };
-        for _ in 0..bytes {
-            acc = (acc >> 8) ^ table[((acc ^ val as u32) & 0xff) as usize];
-            val >>= 8;
+        let t = if castagnoli { &CASTAGNOLI } else { &IEEE };
+        match bytes {
+            8 => {
+                let lo = acc ^ val as u32;
+                let hi = (val >> 32) as u32;
+                t[7][(lo & 0xff) as usize]
+                    ^ t[6][((lo >> 8) & 0xff) as usize]
+                    ^ t[5][((lo >> 16) & 0xff) as usize]
+                    ^ t[4][(lo >> 24) as usize]
+                    ^ t[3][(hi & 0xff) as usize]
+                    ^ t[2][((hi >> 8) & 0xff) as usize]
+                    ^ t[1][((hi >> 16) & 0xff) as usize]
+                    ^ t[0][(hi >> 24) as usize]
+            }
+            4 => {
+                let lo = acc ^ val as u32;
+                t[3][(lo & 0xff) as usize]
+                    ^ t[2][((lo >> 8) & 0xff) as usize]
+                    ^ t[1][((lo >> 16) & 0xff) as usize]
+                    ^ t[0][(lo >> 24) as usize]
+            }
+            2 => {
+                let lo = acc ^ (val as u32 & 0xffff);
+                (acc >> 16) ^ t[1][(lo & 0xff) as usize] ^ t[0][((lo >> 8) & 0xff) as usize]
+            }
+            1 => (acc >> 8) ^ t[0][((acc ^ val as u32) & 0xff) as usize],
+            _ => {
+                for _ in 0..bytes {
+                    acc = (acc >> 8) ^ t[0][((acc ^ val as u32) & 0xff) as usize];
+                    val >>= 8;
+                }
+                acc
+            }
         }
-        acc
     }
 }
 

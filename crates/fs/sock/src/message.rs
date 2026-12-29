@@ -11,8 +11,8 @@ use usercopy::GuestMem;
 use crate::receive::{Ask, receive};
 use crate::send::{With, send};
 use crate::{
-    Errno, SOCKADDR_MAX, Sock, netlink_send, put_u32, read_addr, rights, rx_err, to_real_flags,
-    write_host_addr,
+    Errno, SOCKADDR_MAX, Sock, netlink_send, put_u32, put_u64, read_addr, rights, rx_err,
+    to_real_flags, write_host_addr,
 };
 
 // Descriptors in flight over a unix socket wait in `crates/fs/unixpeer`'s
@@ -378,7 +378,10 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     if hdr.name != 0 {
         put_u32(msghdr_addr + msghdr::NAMELEN_OFFSET, wrote_namelen)?;
     }
-    put_u32(msghdr_addr + msghdr::CONTROLLEN_OFFSET, wrote_controllen)?;
+    // `msg_controllen` is a 64-bit `size_t` on aarch64 Linux; writing only 32
+    // bits leaves stale high bytes intact when the caller passed a >4GiB or
+    // uninitialized upper half.
+    put_u64(msghdr_addr + msghdr::CONTROLLEN_OFFSET, u64::from(wrote_controllen))?;
     put_u32(msghdr_addr + msghdr::FLAGS_OFFSET, out_flags as u32)?;
     // Guest has been given the descriptors; keep them open.
     installed_guard.0.clear();

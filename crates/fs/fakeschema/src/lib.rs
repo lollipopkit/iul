@@ -39,11 +39,6 @@
 //! fakefs constrains it, and tying them would mean a change to one silently
 //! changing the other.
 //!
-//! `fake_db_create_schema` is still exported out of `libiul.a`, because
-//! `fs/fake-db.h` is a header an embedder compiles against. It was the only
-//! member of `libfakefs.a` until the schema became Rust; that archive was then
-//! kept empty for a consumer's link line and was removed on 2026-09-30.
-//!
 //! # What the C could not do
 //!
 //! `PRAGMA user_version` in the schema and `crates/fs/fakefs`'s `MIGRATIONS`
@@ -121,17 +116,6 @@ pub unsafe fn create(db: *mut rusqlite::ffi::sqlite3) -> c_int {
     } else {
         EIO
     }
-}
-
-/// The C entry point, for `fs/fake-db.h` — which
-/// `tests/integration/sbm_api_test.c` reaches, so an embedder may compile
-/// against it. Exported out of `libiul.a` since 2026-09-06.
-///
-/// # Safety
-/// As [`create`].
-pub unsafe fn fake_db_create_schema(db: *mut rusqlite::ffi::sqlite3) -> c_int {
-    // SAFETY: the caller's contract.
-    unsafe { create(db) }
 }
 
 #[cfg(test)]

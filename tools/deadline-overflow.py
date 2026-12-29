@@ -62,41 +62,8 @@ import re
 import sys
 
 # Bounded for a reason that is not visible in the expression. The reason is the
-# point of the entry.
-_MONOTONIC = (
-    "A CLOCK_MONOTONIC reading, whose seconds field is the machine's uptime. "
-    "Overflowing an i64 of nanoseconds would take 292 years of it."
-)
-ALLOWED = {
-    ("crates/kernel/waitcalls/src/wait.rs", "now_ns"): _MONOTONIC,
-    ("crates/kernel/epollcalls/src/lib.rs", "now_ns"): _MONOTONIC,
-    ("crates/fs/poll/src/lib.rs", "now_ns"): _MONOTONIC,
-    ("crates/fs/sock/src/lib.rs", "now_ns"): _MONOTONIC,
-    ("crates/kernel/tgroup/src/lib.rs", "now_ns"): _MONOTONIC,
-    ("crates/fs/sock/src/wait.rs", "monotonic_ms"): _MONOTONIC,
-    ("crates/kernel/syscalldispatch/src/lib.rs", "after_syscall"): _MONOTONIC,
-    ("crates/kernel/hostrusage/src/lib.rs", "rusage_get_thread"): (
-        "A host rusage, which counts CPU time actually spent. The seconds field "
-        "is bounded by how long the process has run."
-    ),
-    ("crates/kernel/rescalls/src/lib.rs", "add"): (
-        "A sum of host rusage seconds -- CPU time actually spent by this "
-        "process and its reaped children. Reaching the overflow would take "
-        "292,000 years of it."
-    ),
-    ("crates/kernel/epollcalls/src/lib.rs", "epoll_wait"): (
-        "`timeout` is `epoll_pwait`'s `int` milliseconds and the multiply is "
-        "guarded by `timeout >= 0`, so the product is at most 2^31 * 10^6, "
-        "about 2.1e15 -- three orders of magnitude below where a u64 stops "
-        "counting. The bound is the argument's *type*, which is why this is not "
-        "one of the family: a `timespec`'s `tv_sec` is 64 bits and has no bound "
-        "at all."
-    ),
-    ("crates/kernel/futexcalls/src/lib.rs", "futex_wait"): (
-        "IUL_FUTEX_DBG's seconds, parsed from an environment variable this "
-        "kernel's own operator sets, not from a guest."
-    ),
-}
+# point of the entry. Any entry that stops firing fails the check as stale.
+ALLOWED: dict[tuple[str, str], str] = {}
 
 PRUNE = {"build", "target", ".git", ".claude", "node_modules"}
 SCALES = ("1_000_000_000", "1000000000", "1_000_000", "1000000", "1_000", "1000")
@@ -153,12 +120,17 @@ def widened_to_i128(before, left):
     return left.startswith("from(") and before.endswith("i128::")
 
 
-def stale_allowlist(root):
-    """An entry naming a file that no longer exists suppresses nothing and is
-    waiting to cover whatever lands on the same name. The rule every allowlist
-    in this tree has."""
-    return [f"ALLOWED: {k} names {k[0]}, which does not exist"
-            for k in ALLOWED if not (root / k[0]).exists()]
+def stale_allowlist(root, fired):
+    """Entries naming a deleted file or a multiplication that no longer exists
+    suppress nothing and are waiting to cover whatever lands on the same name.
+    The rule every allowlist in this tree has."""
+    stale = []
+    for k in ALLOWED:
+        if not (root / k[0]).exists():
+            stale.append(f"ALLOWED: {k} names {k[0]}, which does not exist")
+        elif k not in fired:
+            stale.append(f"ALLOWED: {k} did not match any multiplication")
+    return stale
 
 
 def main():
@@ -166,6 +138,7 @@ def main():
     root = pathlib.Path(__file__).resolve().parent.parent
 
     findings, examined, exempt = [], 0, 0
+    fired = set()
     for path in walk(root / "crates"):
         rel = str(path.relative_to(root))
         if rel.endswith("tests.rs") or "/tests/" in rel or rel.endswith("build.rs"):
@@ -203,6 +176,7 @@ def main():
                         continue
                     key = (rel, fn)
                     if key in ALLOWED:
+                        fired.add(key)
                         if not quiet:
                             print(f"known    {rel}:{i} {fn}(): `{left} * {scale}`\n"
                                   f"         {ALLOWED[key]}\n")
@@ -218,7 +192,7 @@ def main():
     for rel, i, fn, left, scale in findings:
         print(f"OVERFLOW {rel}:{i} {fn}(): `{left} * {scale}` is not saturating")
 
-    stale = stale_allowlist(root)
+    stale = stale_allowlist(root, fired)
     for s in stale:
         print(f"stale: {s}")
 

@@ -70,14 +70,10 @@ pub use ffi::lock_t;
 /// behaviour: these are default mutexes, so it deadlocks, and `-DLOCK_DEBUG=1`
 /// is what names the site.
 ///
-/// **`file` must be NUL-terminated.** `lock_debug.file` is a `const char *`
-/// that a hang report reads as a C string, and `file!()` alone is a `&str`
-/// with no NUL — storing its pointer would read past the end of the literal.
-/// The macro appends one; a hand-written call must too.
 /// `pub`, not `pub(crate)`: `locks::lock!` expands to a call to this in
 /// the *caller's* crate, so a macro is a cross-crate use that no scan of
 /// identifiers can see.
-pub fn lock_at(l: &lock_t, file: &'static str, line: u32) {
+pub fn lock_at(l: &lock_t, file: &'static core::ffi::CStr, line: u32) {
     // Slow-lock tracing: with `-DLOCK_SLOW_TRACE=1` **and** `IUL_LOCK_TRACE`
     // set, `lock()` spins with `trylock` and reports any wait longer than three
     // seconds, with the lock and its holder. That is how a lock-order inversion
@@ -160,7 +156,7 @@ pub unsafe fn unlock(l: &lock_t) {
 /// `trylock`, whose callers test it against 0.
 ///
 /// Safe for the same reason [`lock_at`] is.
-pub fn trylock_at(l: &lock_t, file: &'static str, line: u32) -> std::ffi::c_int {
+pub fn trylock_at(l: &lock_t, file: &'static core::ffi::CStr, line: u32) -> std::ffi::c_int {
     // SAFETY: as `lock_at`.
     let rc = unsafe { libc::pthread_mutex_trylock(l.mutex()) };
     if rc == 0 {
@@ -178,7 +174,7 @@ pub fn trylock_at(l: &lock_t, file: &'static str, line: u32) -> std::ffi::c_int 
 /// This thread holds `l`, which is what makes the `debug` fields this thread's
 /// to read and write.
 #[allow(unused_variables)]
-unsafe fn note_held(l: &lock_t, file: &'static str, line: u32) {
+unsafe fn note_held(l: &lock_t, file: &'static core::ffi::CStr, line: u32) {
     #[cfg(iul_lock_debug)]
     // SAFETY: the caller's contract.
     unsafe {
@@ -190,7 +186,7 @@ unsafe fn note_held(l: &lock_t, file: &'static str, line: u32) {
             std::ffi::CStr::from_ptr((*d).file).to_string_lossy(),
             (*d).line
         );
-        (*d).file = file.as_ptr().cast();
+        (*d).file = file.as_ptr();
         (*d).line = line as _;
         (*d).pid = currentpid::current_pid();
     }
@@ -218,7 +214,7 @@ unsafe fn note_released(l: &lock_t) {
 /// wait is still happening.
 ///
 #[cfg(iul_lock_slow_trace)]
-fn lock_slowly(l: &lock_t, file: &'static str, line: u32) {
+fn lock_slowly(l: &lock_t, file: &'static core::ffi::CStr, line: u32) {
     let start = std::time::Instant::now();
     let mut reported = false;
     // SAFETY: as `lock_at`.
@@ -227,8 +223,9 @@ fn lock_slowly(l: &lock_t, file: &'static str, line: u32) {
         if !reported && start.elapsed().as_millis() > 3000 {
             reported = true;
             eprintln!(
-                "[lockslow] pid={} waiting >3s at {file}:{line} for lock={:p}",
+                "[lockslow] pid={} waiting >3s at {}:{line} for lock={:p}",
                 currentpid::current_pid(),
+                file.to_string_lossy(),
                 std::ptr::from_ref(l)
             );
         }
@@ -252,14 +249,14 @@ pub struct Guard<'a>(&'a lock_t, core::marker::PhantomData<*const ()>);
 
 impl<'a> Guard<'a> {
     /// See [`guard!`].
-    pub fn take_at(l: &'a lock_t, file: &'static str, line: u32) -> Guard<'a> {
+    pub fn take_at(l: &'a lock_t, file: &'static core::ffi::CStr, line: u32) -> Guard<'a> {
         lock_at(l, file, line);
         Guard(l, core::marker::PhantomData)
     }
 
     /// See [`try_guard!`]. **An `if`, not `then_some`**, which would build
     /// and drop a guard -- an unlock -- when the lock is not free.
-    pub fn try_take_at(l: &'a lock_t, file: &'static str, line: u32) -> Option<Guard<'a>> {
+    pub fn try_take_at(l: &'a lock_t, file: &'static core::ffi::CStr, line: u32) -> Option<Guard<'a>> {
         if trylock_at(l, file, line) == 0 {
             Some(Guard(l, core::marker::PhantomData))
         } else {
@@ -297,7 +294,7 @@ impl Drop for Guard<'_> {
 #[macro_export]
 macro_rules! guard {
     ($l:expr) => {
-        $crate::mutex::Guard::take_at($l, concat!(file!(), "\0"), line!())
+        $crate::mutex::Guard::take_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -305,7 +302,7 @@ macro_rules! guard {
 #[macro_export]
 macro_rules! try_guard {
     ($l:expr) => {
-        $crate::mutex::Guard::try_take_at($l, concat!(file!(), "\0"), line!())
+        $crate::mutex::Guard::try_take_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -313,8 +310,6 @@ macro_rules! try_guard {
 ///
 /// The C's `lock()` macro, and for the same reason: `file!()` and `line!()` are
 /// what `__FILE__` and `__LINE__` were, and a function cannot see its caller's.
-/// The `\0` is what makes the recorded name readable as a C string; see
-/// [`lock_at`].
 ///
 /// They take a `&lock_t`, and `lock!` and `trylock!` are **safe calls** since
 /// 2026-09-16 — see [`lock_at`] for what the borrow discharges. `unlock!` is
@@ -329,7 +324,7 @@ macro_rules! try_guard {
 #[macro_export]
 macro_rules! lock {
     ($l:expr) => {
-        $crate::mutex::lock_at($l, concat!(file!(), "\0"), line!())
+        $crate::mutex::lock_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -337,7 +332,7 @@ macro_rules! lock {
 #[macro_export]
 macro_rules! trylock {
     ($l:expr) => {
-        $crate::mutex::trylock_at($l, concat!(file!(), "\0"), line!())
+        $crate::mutex::trylock_at($l, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -451,12 +446,12 @@ impl<T: Default> Default for Mutex<T> {
 
 impl<T: ?Sized> Mutex<T> {
     /// See [`locked!`](crate::locked).
-    pub fn lock_at(&self, file: &'static str, line: u32) -> MutexGuard<'_, T> {
+    pub fn lock_at(&self, file: &'static core::ffi::CStr, line: u32) -> MutexGuard<'_, T> {
         MutexGuard { _held: Guard::take_at(&self.raw, file, line), value: &self.value }
     }
 
     /// See [`try_locked!`](crate::try_locked): `None` rather than a wait.
-    pub fn try_lock_at(&self, file: &'static str, line: u32) -> Option<MutexGuard<'_, T>> {
+    pub fn try_lock_at(&self, file: &'static core::ffi::CStr, line: u32) -> Option<MutexGuard<'_, T>> {
         Guard::try_take_at(&self.raw, file, line).map(|held| MutexGuard { _held: held, value: &self.value })
     }
 
@@ -492,7 +487,7 @@ impl<T: ?Sized> core::ops::DerefMut for MutexGuard<'_, T> {
 #[macro_export]
 macro_rules! locked {
     ($m:expr) => {
-        $crate::mutex::Mutex::lock_at($m, concat!(file!(), "\0"), line!())
+        $crate::mutex::Mutex::lock_at($m, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 
@@ -501,7 +496,7 @@ macro_rules! locked {
 #[macro_export]
 macro_rules! try_locked {
     ($m:expr) => {
-        $crate::mutex::Mutex::try_lock_at($m, concat!(file!(), "\0"), line!())
+        $crate::mutex::Mutex::try_lock_at($m, const { $crate::file_cstr(concat!(file!(), "\0")) }, line!())
     };
 }
 

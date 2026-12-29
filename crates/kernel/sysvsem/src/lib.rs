@@ -61,6 +61,10 @@ struct Sem {
     value: u16,
     /// The pid of the last process to change it, which `GETPID` answers.
     pid: i32,
+    /// Callers parked on a decrement or wait-for-zero on *this* semaphore,
+    /// reported per-semaphore by `GETNCNT` and `GETZCNT`.
+    ncnt: u32,
+    zcnt: u32,
 }
 
 /// A set, as everything but the waiting sees it.
@@ -72,10 +76,6 @@ struct SetState {
     ctime: i64,
     /// `IPC_RMID` has run. A waiter that sees this answers `EIDRM`.
     removed: bool,
-    /// How many callers are parked on a decrement and on a wait-for-zero,
-    /// which is what `GETNCNT` and `GETZCNT` answer.
-    ncnt: u32,
-    zcnt: u32,
 }
 
 /// A set and the lock that guards it.
@@ -179,8 +179,6 @@ pub fn sys_semget(key: i32, nsems: c_int, flags: c_int) -> Result<i64, Errno> {
         otime: 0,
         ctime: t_now,
         removed: false,
-        ncnt: 0,
-        zcnt: 0,
     };
     Ok(t.insert(key, SemSet { state: GuestLock::new(state, 1) }) as i64)
 }
@@ -259,8 +257,8 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
     match cmd {
         GETVAL => plan::check_sem_num_ctl(num, nsems).map(|i| s.sems[i].value as i64),
         GETPID => plan::check_sem_num_ctl(num, nsems).map(|i| s.sems[i].pid as i64),
-        GETNCNT => plan::check_sem_num_ctl(num, nsems).map(|_| s.ncnt as i64),
-        GETZCNT => plan::check_sem_num_ctl(num, nsems).map(|_| s.zcnt as i64),
+        GETNCNT => plan::check_sem_num_ctl(num, nsems).map(|i| s.sems[i].ncnt as i64),
+        GETZCNT => plan::check_sem_num_ctl(num, nsems).map(|i| s.sems[i].zcnt as i64),
         SETVAL => {
             let i = plan::check_sem_num_ctl(num, nsems)?;
             // The value is the *fourth* argument read as an int, sign extended

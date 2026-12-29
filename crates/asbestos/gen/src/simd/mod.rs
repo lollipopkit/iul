@@ -183,6 +183,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> c_int {
         .or_else(|| modimm::decode(g, insn))
         .or_else(|| element::decode(g, insn))
         .or_else(|| crypto::decode(g, insn))
+        .or_else(|| crate::features::simd_fp(g, insn))
         .unwrap_or_else(|| g.undefined())
 }
 

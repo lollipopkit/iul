@@ -877,59 +877,109 @@ pub struct Found {
     pub index: u16,
 }
 
-/// The table, to be asked. Sorted by word, for each set of bits that are not
-/// registers.
+/// Open-addressing hash table keyed by non-zero masked instruction word.
+struct FlatMap<V: Copy> {
+    mask: usize,
+    entries: Vec<(u32, V)>,
+}
+
+impl<V: Copy> FlatMap<V> {
+    fn from_pairs(pairs: &[(u32, V)], empty_val: V) -> Self {
+        let cap = (pairs.len().saturating_mul(2).max(8)).next_power_of_two();
+        let mask = cap - 1;
+        let mut entries = vec![(0u32, empty_val); cap];
+        for &(k, v) in pairs {
+            debug_assert!(k != 0, "SIMD instruction word cannot be zero");
+            let mut i = Self::slot(k, mask);
+            while entries[i].0 != 0 {
+                debug_assert!(entries[i].0 != k, "duplicate key {k:#010x}");
+                i = (i + 1) & mask;
+            }
+            entries[i] = (k, v);
+        }
+        Self { mask, entries }
+    }
+
+    #[inline]
+    fn slot(key: u32, mask: usize) -> usize {
+        ((key.wrapping_mul(0x9e37_79b1)) >> 16) as usize & mask
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<V> {
+        let mut i = Self::slot(key, self.mask);
+        loop {
+            let (k, v) = self.entries[i];
+            if k == 0 {
+                return None;
+            }
+            if k == key {
+                return Some(v);
+            }
+            i = (i + 1) & self.mask;
+        }
+    }
+}
+
+/// The table, to be asked. Open-addressed hash tables per fixed-bit mask,
+/// ordered largest-group first so the common two-register shapes hit first.
 pub struct Index {
-    by_fixed: Vec<(u32, Vec<(u32, Found)>)>,
-    by_amount: Vec<(u32, u16)>,
+    by_fixed: Vec<(u32, FlatMap<Found>)>,
+    by_amount: FlatMap<u16>,
+    counts: [usize; Shape::ALL.len()],
 }
 
 impl Index {
     pub fn new() -> Index {
-        let mut index = Index { by_fixed: Vec::new(), by_amount: Vec::new() };
+        let mut grouped: Vec<(u32, Vec<(u32, Found)>)> = Vec::new();
+        let mut amount_pairs: Vec<(u32, u16)> = Vec::new();
         let mut counts = [0u16; Shape::ALL.len()];
         for e in table() {
             let count = &mut counts[e.shape as usize];
             let found = Found { shape: e.shape, index: *count };
             *count += 1;
             if e.shape == Shape::ByAmount {
-                index.by_amount.push((e.word, found.index));
+                amount_pairs.push((e.word, found.index));
                 continue;
             }
             let fixed = e.shape.fixed();
-            let at = index.by_fixed.iter().position(|(f, _)| *f == fixed).unwrap_or_else(|| {
-                index.by_fixed.push((fixed, Vec::new()));
-                index.by_fixed.len() - 1
+            let at = grouped.iter().position(|(f, _)| *f == fixed).unwrap_or_else(|| {
+                grouped.push((fixed, Vec::new()));
+                grouped.len() - 1
             });
-            index.by_fixed[at].1.push((e.word, found));
+            grouped[at].1.push((e.word, found));
         }
-        for (_, words) in &mut index.by_fixed {
-            words.sort_unstable_by_key(|w| w.0);
-        }
-        index.by_amount.sort_unstable();
-        index
+        // Probe largest groups first so the commonest shapes hit immediately.
+        grouped.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
+        let sentinel = Found { shape: Shape::One, index: 0 };
+        let by_fixed = grouped
+            .into_iter()
+            .map(|(fixed, pairs)| (fixed, FlatMap::from_pairs(&pairs, sentinel)))
+            .collect();
+        let by_amount = FlatMap::from_pairs(&amount_pairs, 0);
+        Index { by_fixed, by_amount, counts: counts.map(usize::from) }
     }
 
     /// The gadget that is `insn`, whatever its registers.
+    #[inline]
     pub fn find(&self, insn: u32) -> Option<Found> {
-        self.by_fixed.iter().find_map(|(fixed, words)| {
-            let at = words.binary_search_by_key(&(insn & fixed), |w| w.0).ok()?;
-            Some(words[at].1)
-        })
+        for (fixed, map) in &self.by_fixed {
+            if let Some(found) = map.get(insn & *fixed) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// The gadget that is the register shift `word`, by an immediate.
+    #[inline]
     pub fn by_amount(&self, word: u32) -> Option<Found> {
-        let at = self.by_amount.binary_search_by_key(&word, |w| w.0).ok()?;
-        Some(Found { shape: Shape::ByAmount, index: self.by_amount[at].1 })
+        self.by_amount.get(word).map(|index| Found { shape: Shape::ByAmount, index })
     }
 
     /// How many gadgets there are of a shape.
     pub fn count(&self, shape: Shape) -> usize {
-        if shape == Shape::ByAmount {
-            return self.by_amount.len();
-        }
-        self.by_fixed.iter().flat_map(|(_, words)| words).filter(|(_, f)| f.shape == shape).count()
+        self.counts[shape as usize]
     }
 }
 
@@ -995,6 +1045,13 @@ mod tests {
                 assert_ne!((a.word ^ b.word) & common, 0, "overlapping encodings: {} and {}", a.text, b.text);
             }
         }
+    }
+
+    #[test]
+    fn zero_key_never_matches_empty_slot() {
+        let index = Index::new();
+        assert!(index.find(0).is_none(), "find(0) must return None, not the empty-slot sentinel");
+        assert!(index.by_amount(0).is_none(), "by_amount(0) must return None");
     }
 
     #[test]

@@ -62,7 +62,9 @@ pub fn select(types: &[i64], msgtyp: i64, except: bool) -> Option<usize> {
     }
     // The lowest type at most |msgtyp|, and among equals the first -- which is
     // what makes the queue a priority queue rather than a filter.
-    let bound = msgtyp.unsigned_abs() as i64;
+    // Clamp `i64::MIN.unsigned_abs()` to `i64::MAX` (matching Linux's `convert_mode`)
+    // so `msgtyp == LONG_MIN` selects the lowest positive `mtype` instead of wrapping.
+    let bound = msgtyp.unsigned_abs().min(i64::MAX as u64) as i64;
     types
         .iter()
         .enumerate()
@@ -90,6 +92,7 @@ mod tests {
         // Measured: a queue of 2, 3, 9 answers -4 with the type 2 message.
         let q = [2i64, 3, 9];
         assert_eq!(select(&q, -4, false), Some(0));
+        assert_eq!(select(&[5i64, 2, 9], i64::MIN, false), Some(1));
         assert_eq!(
             select(&q, -9, false),
             Some(0),

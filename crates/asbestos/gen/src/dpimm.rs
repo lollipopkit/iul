@@ -109,27 +109,45 @@ fn adr(g: &mut Gen, insn: u32) -> c_int {
         && rd != 31
         && let Some(next) = g.peek()
     {
-        // `ADRP Xd, #page` then `LDR Xt, [Xd, #imm12]`, which is how a
-        // global is read.
-        if next & 0xffc0_0000 == 0xf940_0000 {
+        // `ADRP Xd, #page` then unsigned-offset `LDR{,W,SW,H,B} Xt/Wt, [Xd, #imm12]`,
+        // which is how a global is read.
+        let ldr_match: Option<(Gadget, u32)> = match next & 0xffc0_0000 {
+            0xf940_0000 => Some((gadget_fused_adrp_ldr64, 3)),
+            0xb940_0000 => Some((gadget_fused_adrp_ldr32, 2)),
+            0xb980_0000 => Some((gadget_fused_adrp_ldrsw, 2)),
+            0x7940_0000 => Some((gadget_fused_adrp_ldr16, 1)),
+            0x3940_0000 => Some((gadget_fused_adrp_ldr8, 0)),
+            _ => None,
+        };
+        if let Some((gadget, scale)) = ldr_match {
             let ldr_rt = next & 0x1f;
             let ldr_rn = (next >> 5) & 0x1f;
-            let offset = ((next >> 10) & 0xfff) << 3; // scaled by 8
+            let offset = (((next >> 10) & 0xfff) as u64) << scale;
             if ldr_rn == rd {
                 g.consume(1);
                 g.faults_as_the_last();
-                g.op(gadget_fused_adrp_ldr64, slot::dest(rd), 0, slot::dest(ldr_rt), 0);
+                g.op(gadget, slot::dest(rd), 0, slot::dest(ldr_rt), 0);
                 g.emit(target);
                 // The top byte of an address is ignored.
-                g.emit(target.wrapping_add(offset as u64) & 0x00ff_ffff_ffff_ffff);
+                g.emit(target.wrapping_add(offset) & 0x00ff_ffff_ffff_ffff);
                 return DECODED;
             }
         }
-        // `ADRP Xd, #page` then `ADD Xd, Xd, #imm12`, which is how its
-        // address is taken: a constant. Same destination both times, no shift.
-        if next & 0xffc0_0000 == 0x9100_0000 && next & 0x1f == rd && (next >> 5) & 0x1f == rd {
+        // `ADRP Xd, #page` then `ADD Xm, Xd, #imm12{, LSL #12}` (same or
+        // different destination register).
+        if next & 0xff80_0000 == 0x9100_0000 && (next >> 5) & 0x1f == rd {
+            let add_rd = next & 0x1f;
+            let sh = (next >> 22) & 1;
+            let offset = (((next >> 10) & 0xfff) as u64) << (12 * sh);
+            let sum = target.wrapping_add(offset);
             g.consume(1);
-            g.constant(rd, target.wrapping_add((next >> 10) as u64 & 0xfff));
+            if add_rd == rd {
+                g.constant(rd, sum);
+            } else {
+                g.op(gadget_fused_adrp_add, slot::dest(rd), 0, slot::base(add_rd), 0);
+                g.emit(target);
+                g.emit(sum);
+            }
             return DECODED;
         }
     }
@@ -169,8 +187,16 @@ fn add_sub_imm(g: &mut Gen, insn: u32) -> c_int {
     let wide = sf != 0;
     if s == 0 {
         // Register 31 is `SP` on both sides.
-        let (rn, rd) = (slot::base(rn), slot::base(rd));
         let imm = if op != 0 { -imm } else { imm };
+        // `ADD`/`SUB Xd/Wd, Xn/Wn, #imm` followed by `CBZ`/`CBNZ Xd/Wd`: the
+        // flag-free loop counter idiom (`sub n, n, #1; cbnz n, loop`).
+        if rd != 31
+            && imm != 0
+            && let Some(r) = fuse::add_imm_cbz(g, wide, rd, rn, imm)
+        {
+            return r;
+        }
+        let (rn, rd) = (slot::base(rn), slot::base(rd));
         if imm == 0 {
             g.op(if wide { gadget_move_64 } else { gadget_move_32 }, rn, 0, rd, 0);
         } else if let Ok(imm) = i16::try_from(imm) {

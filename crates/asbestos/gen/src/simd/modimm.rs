@@ -83,8 +83,9 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             return Some(set(g, rd, elem, if q != 0 { elem } else { 0 }));
         }
         // The double form is 2D only: there is no 1D vector to put it in.
+        // Return `None` so later decoders (e.g. `features::simd_fp`) see it first.
         if q == 0 {
-            return Some(g.undefined());
+            return None;
         }
         return Some(set(g, rd, double, double));
     }

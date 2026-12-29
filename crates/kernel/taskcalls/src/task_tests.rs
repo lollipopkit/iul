@@ -206,7 +206,7 @@ fn a_fork_counts_the_signal_handle_and_takes_nothing_else_it_owns() {
     parent.tgid = 7.into();
 
     // SAFETY: `parent` is this test's and nothing else can reach it.
-    let child = unsafe { lifecycle::forked_task(&parent) };
+    let child = unsafe { lifecycle::forked_task(&parent, true) };
     assert_eq!(std::sync::Arc::strong_count(&hand), 3, "the test's, the parent's, the child's");
     assert!(child.hosts.as_ptr().is_null() && child.ptrace.is_none() && child.vfork.as_ptr().is_null());
     assert_eq!((child.pid(), child.tgid.load(Ordering::Relaxed)), (0, 7), "a pid is task_create_'s; tgid copy_task's");

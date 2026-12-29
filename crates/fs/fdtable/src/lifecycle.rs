@@ -65,7 +65,7 @@ impl<D: Descriptor> Table<D> {
         entries.resize_with(size, Entry::default);
         LIVE.fetch_add(1, Ordering::Relaxed);
         Some(Arc::new(Table {
-            state: Mutex::new(State { entries }),
+            state: RwLock::new(State { entries }),
             ops,
         }))
     }
@@ -78,7 +78,7 @@ impl<D: Descriptor> Table<D> {
     /// removed between being read and being counted.
     pub fn copy(&self) -> Option<Arc<Table<D>>> {
         let entries = {
-            let state = lock(self);
+            let state = read(self);
             let mut copied = Vec::new();
             copied.try_reserve(state.entries.len()).ok()?;
             // `clone` per entry rather than `extend_from_slice` and a retain
@@ -97,7 +97,7 @@ impl<D: Descriptor> Table<D> {
             release_entries(self, entries, false);
             return None;
         };
-        lock(&result).entries = entries;
+        write(&result).entries = entries;
         Some(result)
     }
 }

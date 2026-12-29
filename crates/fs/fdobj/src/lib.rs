@@ -195,14 +195,13 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
 
         if let Some(inode) = m.inode.take() {
             // What this descriptor held of the inode's writer count goes back
-            // before the reference does: a write-capable open took one, an
-            // exec took a denial, and the count is what makes the next exec or
-            // the next write-open of the file answer ETXTBSY or not.
+            // before the reference does: a write-capable open took one, and the
+            // count is what makes the next exec answer ETXTBSY or not.
+            // Executable write denials live on `execcalls::File` / `Image::exefile_deny`
+            // so `execveat(AT_EMPTY_PATH)` never leaks or pins a denial onto a
+            // caller's ordinary read-only descriptor.
             if m.holds_write_access {
                 fs_inode::inode_put_write_access(&inode);
-            }
-            if m.denies_write() {
-                fs_inode::inode_allow_write_access(&inode);
             }
         }
         if !mount.is_null() {

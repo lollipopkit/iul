@@ -127,7 +127,7 @@ pub fn task_cleanup_live_count() -> usize {
 /// Rust, the signature says what the function is — `-> !`, no parameters, no
 /// C ABI, and the compiler checks the "never returns" the doc used to assert.
 fn run_loop() -> ! {
-    let cpu = taskview::current_cpu();
+    let frame = taskview::current_frame();
     let tlb = unsafe { (*(*current()).cleanup.load(Ordering::Relaxed)).tlb };
     loop {
         // Before entering the JIT, because this catches a thread returning from
@@ -154,7 +154,7 @@ fn run_loop() -> ! {
         }
         let interrupt = unsafe {
             let _guard = pagetable::memlock::ReadGuard::new(mem);
-            asbestos_dispatch::cpu_run_to_interrupt(cpu, tlb)
+            asbestos_dispatch::cpu_run_frame(frame, tlb)
         };
         unsafe { (run_hooks().handle_interrupt)(interrupt) };
     }

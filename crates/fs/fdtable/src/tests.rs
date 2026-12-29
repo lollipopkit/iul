@@ -1,7 +1,7 @@
 //! Tests for descriptor table ownership, locking, and close semantics.
 
 use super::*;
-use std::sync::{Arc, Condvar};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::AtomicI64;
 
 static LOCK: Mutex<()> = Mutex::new(());

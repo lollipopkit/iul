@@ -77,10 +77,11 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     let out = &mut stat;
 
     // A hook-routed path bypasses meta.db, so it is answered from the host
-    // alone. Asked first, because the answer decides whether the database is
-    // consulted at all.
-    if let Some((host, true)) = translate(mount, path_c) {
-        let Some(host_stat) = host_lstat(&host, false) else {
+    // alone. Asked once and reused below for bind-mounted paths so we do not
+    // lock the bind-mount table twice per stat.
+    let translated = translate(mount, path_c);
+    if let Some((host, true)) = &translated {
+        let Some(host_stat) = host_lstat(host, false) else {
             return Err(kernel_errno::errno_map());
         };
         host_fields(out, &host_stat);
@@ -117,7 +118,7 @@ pub fn fakefs_rs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf, c
     // through realfs: realfs uses AT_SYMLINK_NOFOLLOW, which for the mount
     // point itself answers about the symlink that implements the graft rather
     // than about the directory it names.
-    if let Some((host, _)) = translate(mount, path_c) {
+    if let Some((host, _)) = translated {
         let Some(host_stat) = host_lstat(&host, true) else {
             return Err(kernel_errno::errno_map());
         };

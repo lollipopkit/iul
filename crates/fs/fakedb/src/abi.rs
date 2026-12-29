@@ -64,9 +64,9 @@ pub fn create_at(dir: &CStr) -> Result<(), c_int> {
         if let Err(e) = std::fs::create_dir(&path)
             && e.kind() != std::io::ErrorKind::AlreadyExists
         {
-            // The host's errno, negated into this kernel's convention. The two
-            // numberings agree for the ones `mkdir` answers.
-            return Err(-(e.raw_os_error().unwrap_or(-create_err::EIO)));
+            // Map the host errno onto Linux's numbering (Darwin diverges on
+            // ENAMETOOLONG=63 vs 36, ELOOP=62 vs 40, EOPNOTSUPP=45 vs 95, etc.).
+            return Err(kernel_errno::err_map(e.raw_os_error().unwrap_or(libc::EIO)));
         }
     }
 

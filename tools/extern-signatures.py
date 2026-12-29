@@ -213,7 +213,7 @@ def rust_definitions() -> dict[str, tuple[int, str]]:
     """
     out: dict[str, tuple[int, str]] = {}
     pattern = re.compile(
-        r'#\[(?:unsafe\()?no_mangle\)?\]\s*'
+        r'#\[(?:cfg_attr\(\w+,\s*)?(?:unsafe\(\s*)?no_mangle(?:\s*\))*\]\s*'
         r'(?:pub\s+)?(?:unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)\s*\(',
         re.MULTILINE,
     )

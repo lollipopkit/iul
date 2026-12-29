@@ -180,21 +180,29 @@ pub struct Interpose {
 // modified. `Sync` is what a `static` of them needs.
 unsafe impl Sync for Interpose {}
 
-/// `interpose!(my_unlink => unlink)`: the entry, and nothing else.
+/// `interpose!(my_unlink => libc::unlink : unsafe extern "C" fn(...) -> ..., I_UNLINK)`:
+/// the entry, checked at compile time so both sides share the exact `extern "C"`
+/// signature.
 ///
 /// The section name carries a third field — `interposing` is the section
 /// *type*, which is what makes dyld read it.
-///
-/// **Every replacement must be `extern "C"`, and this macro cannot check it.**
-/// `$replacement as *const c_void` erases the calling convention, so a
-/// replacement written with the Rust ABI compiles, links and is loaded — and
-/// is called by dyld on the target binary's behalf with the C one. The
-/// `wrap!` macro below writes the attribute for the thirteen it generates;
-/// `my_rename` and `my_faccessat` are hand-written and it is theirs to carry.
-/// The 2026-09-11 sweep that took `extern "C"` off 200 Rust-only functions
-/// stripped both, and the whole workspace still compiled and tested clean.
 macro_rules! interpose {
-    ($replacement:path => $replacee:path, $name:ident) => {
+    ($replacement:path => $replacee:path : $sig:ty, $name:ident) => {
+        const _: () = {
+            let _: $sig = $replacement;
+            let _: $sig = $replacee;
+        };
+        #[used]
+        #[unsafe(link_section = "__DATA,__interpose,interposing")]
+        static $name: Interpose = Interpose {
+            replacement: $replacement as $sig as *const c_void,
+            replacee: $replacee as $sig as *const c_void,
+        };
+    };
+    (variadic $replacement:path => $replacee:path, $name:ident) => {
+        const _: () = {
+            let _: unsafe extern "C" fn() = $replacement;
+        };
         #[used]
         #[unsafe(link_section = "__DATA,__interpose,interposing")]
         static $name: Interpose = Interpose {
@@ -204,7 +212,8 @@ macro_rules! interpose {
     };
 }
 
-/// One interposed call over a single path.
+/// One interposed call over a single path, emitting both the wrapper and its
+/// type-checked `__DATA,__interpose` table entry.
 ///
 /// The shape is always the same: rewrite, or answer `ENAMETOOLONG` without
 /// calling anything. Writing it out sixteen times is what the C did, and each
@@ -213,7 +222,7 @@ macro_rules! wrap {
     (
         $(#[$meta:meta])*
         fn $name:ident ( $path:ident $(, $arg:ident : $ty:ty)* ) -> $ret:ty
-            = $real:path, $fail:expr
+            = $real:path, $fail:expr, $entry:ident
     ) => {
         $(#[$meta])*
         unsafe extern "C" fn $name(path: *const c_char $(, $arg: $ty)*) -> $ret {
@@ -224,38 +233,28 @@ macro_rules! wrap {
             };
             unsafe { $real($path $(, $arg)*) }
         }
+        interpose!(
+            $name => $real : unsafe extern "C" fn(*const c_char $(, $ty)*) -> $ret,
+            $entry
+        );
     };
 }
 
-wrap!(fn my_stat(p, sb: *mut libc::stat) -> c_int = libc::stat, -1);
-wrap!(fn my_lstat(p, sb: *mut libc::stat) -> c_int = libc::lstat, -1);
-wrap!(fn my_access(p, mode: c_int) -> c_int = libc::access, -1);
-wrap!(fn my_opendir(p) -> *mut libc::DIR = libc::opendir, std::ptr::null_mut());
-wrap!(fn my_unlink(p) -> c_int = libc::unlink, -1);
-wrap!(fn my_mkdir(p, mode: libc::mode_t) -> c_int = libc::mkdir, -1);
-wrap!(fn my_rmdir(p) -> c_int = libc::rmdir, -1);
-wrap!(fn my_chdir(p) -> c_int = libc::chdir, -1);
-wrap!(fn my_truncate(p, len: libc::off_t) -> c_int = libc::truncate, -1);
-wrap!(fn my_chmod(p, mode: libc::mode_t) -> c_int = libc::chmod, -1);
-wrap!(fn my_fopen(p, mode: *const c_char) -> *mut libc::FILE = libc::fopen, std::ptr::null_mut());
+wrap!(fn my_stat(p, sb: *mut libc::stat) -> c_int = libc::stat, -1, I_STAT);
+wrap!(fn my_lstat(p, sb: *mut libc::stat) -> c_int = libc::lstat, -1, I_LSTAT);
+wrap!(fn my_access(p, mode: c_int) -> c_int = libc::access, -1, I_ACCESS);
+wrap!(fn my_opendir(p) -> *mut libc::DIR = libc::opendir, std::ptr::null_mut(), I_OPENDIR);
+wrap!(fn my_unlink(p) -> c_int = libc::unlink, -1, I_UNLINK);
+wrap!(fn my_mkdir(p, mode: libc::mode_t) -> c_int = libc::mkdir, -1, I_MKDIR);
+wrap!(fn my_rmdir(p) -> c_int = libc::rmdir, -1, I_RMDIR);
+wrap!(fn my_chdir(p) -> c_int = libc::chdir, -1, I_CHDIR);
+wrap!(fn my_truncate(p, len: libc::off_t) -> c_int = libc::truncate, -1, I_TRUNCATE);
+wrap!(fn my_chmod(p, mode: libc::mode_t) -> c_int = libc::chmod, -1, I_CHMOD);
+wrap!(fn my_fopen(p, mode: *const c_char) -> *mut libc::FILE = libc::fopen, std::ptr::null_mut(), I_FOPEN);
 wrap!(fn my_realpath(p, resolved: *mut c_char) -> *mut c_char
-    = libc::realpath, std::ptr::null_mut());
+    = libc::realpath, std::ptr::null_mut(), I_REALPATH);
 wrap!(fn my_readlink(p, buf: *mut c_char, sz: libc::size_t) -> libc::ssize_t
-    = libc::readlink, -1);
-
-interpose!(my_stat => libc::stat, I_STAT);
-interpose!(my_lstat => libc::lstat, I_LSTAT);
-interpose!(my_access => libc::access, I_ACCESS);
-interpose!(my_opendir => libc::opendir, I_OPENDIR);
-interpose!(my_unlink => libc::unlink, I_UNLINK);
-interpose!(my_mkdir => libc::mkdir, I_MKDIR);
-interpose!(my_rmdir => libc::rmdir, I_RMDIR);
-interpose!(my_chdir => libc::chdir, I_CHDIR);
-interpose!(my_truncate => libc::truncate, I_TRUNCATE);
-interpose!(my_chmod => libc::chmod, I_CHMOD);
-interpose!(my_fopen => libc::fopen, I_FOPEN);
-interpose!(my_realpath => libc::realpath, I_REALPATH);
-interpose!(my_readlink => libc::readlink, I_READLINK);
+    = libc::readlink, -1, I_READLINK);
 
 /// `rename` takes two paths, so it is the one that does not fit [`wrap!`].
 unsafe extern "C" fn my_rename(old: *const c_char, new: *const c_char) -> c_int {
@@ -268,7 +267,10 @@ unsafe extern "C" fn my_rename(old: *const c_char, new: *const c_char) -> c_int 
     };
     unsafe { libc::rename(old, new) }
 }
-interpose!(my_rename => libc::rename, I_RENAME);
+interpose!(
+    my_rename => libc::rename : unsafe extern "C" fn(*const c_char, *const c_char) -> c_int,
+    I_RENAME
+);
 
 /// `faccessat` redirects only for `AT_FDCWD`: with a real directory descriptor
 /// the path is relative to it and is not a guest absolute path at all.
@@ -290,7 +292,11 @@ unsafe extern "C" fn my_faccessat(
     };
     unsafe { libc::faccessat(fd, path, mode, flag) }
 }
-interpose!(my_faccessat => libc::faccessat, I_FACCESSAT);
+interpose!(
+    my_faccessat => libc::faccessat
+        : unsafe extern "C" fn(c_int, *const c_char, c_int, c_int) -> c_int,
+    I_FACCESSAT
+);
 
 // ---------------------------------------------------------------------------
 // The two variadic calls
@@ -387,8 +393,8 @@ unsafe extern "C" fn my_openat_impl(
     unsafe { libc::openat(fd, path, flags, mode_for(flags, mode) as c_int) }
 }
 
-interpose!(fakefs_open_tramp => libc::open, I_OPEN);
-interpose!(fakefs_openat_tramp => libc::openat, I_OPENAT);
+interpose!(variadic fakefs_open_tramp => libc::open, I_OPEN);
+interpose!(variadic fakefs_openat_tramp => libc::openat, I_OPENAT);
 
 #[cfg(test)]
 mod tests;

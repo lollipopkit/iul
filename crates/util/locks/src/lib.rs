@@ -47,6 +47,17 @@ mod ffi {
 pub mod mutex;
 pub mod wrlock;
 
+/// Convert a NUL-terminated static file literal (`concat!(file!(), "\0")`)
+/// into a `&'static CStr` at compile time so lock-site metadata cannot miss
+/// its terminator.
+#[doc(hidden)]
+pub const fn file_cstr(s: &'static str) -> &'static core::ffi::CStr {
+    match core::ffi::CStr::from_bytes_with_nul(s.as_bytes()) {
+        Ok(c) => c,
+        Err(_) => panic!("lock file path must be NUL-terminated with no interior NUL"),
+    }
+}
+
 /// `IUL_LOCK_TRACE=1`, read once. `util/sync.c`'s `g_lock_slow_trace`.
 ///
 /// Here rather than in [`mutex`] since 2026-09-16, because [`wrlock`] reports

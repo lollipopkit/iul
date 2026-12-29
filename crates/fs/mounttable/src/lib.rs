@@ -38,7 +38,7 @@
 
 
 use std::ffi::{CStr, c_int};
-use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::{Arc, Mutex, RwLock};
 
 use taskview::ffi;
@@ -136,16 +136,17 @@ pub fn sweep_parked() {
         .retain(|m| busy(m));
 }
 
+#[cfg(test)]
 fn current_mounts() -> Arc<Mounts> {
     taskview::with_current_nsproxy(|ns| ns.mnt.inherited::<Mounts>())
 }
 
 fn with_read<T>(f: impl FnOnce(&Table) -> T) -> T {
-    current_mounts().read(f)
+    taskview::with_current_nsproxy(|ns| ns.mnt.with_inherited::<Mounts, _>(|m| m.read(f)))
 }
 
 fn with_write<T>(f: impl FnOnce(&mut Table) -> T) -> T {
-    current_mounts().write(f)
+    taskview::with_current_nsproxy(|ns| ns.mnt.with_inherited::<Mounts, _>(|m| m.write(f)))
 }
 
 fn point_of(mount: &ffi::mount) -> &[u8] {
@@ -153,7 +154,7 @@ fn point_of(mount: &ffi::mount) -> &[u8] {
 }
 
 fn busy(mount: &ffi::mount) -> bool {
-    mount.refcount.load(SeqCst) != 0
+    mount.refcount.load(Acquire) != 0
 }
 
 /// Does `point` own `path`? A prefix, ending on a component boundary.
@@ -188,7 +189,7 @@ impl MountRef {
     /// A reference to a mount whose memory the caller can show is live: the
     /// table lock is held, or the mount is in no table.
     fn of(mount: &ffi::mount) -> Self {
-        mount.refcount.fetch_add(1, SeqCst);
+        mount.refcount.fetch_add(1, Relaxed);
         Self(std::ptr::NonNull::from(mount))
     }
 
@@ -246,8 +247,9 @@ impl std::ops::Deref for MountRef {
 impl Drop for MountRef {
     fn drop(&mut self) {
         // No lock. See the module comment: a release only ever decreases, and
-        // the path walk does one per component.
-        self.refcount.fetch_sub(1, SeqCst);
+        // the path walk does one per component. `Release` pairs with `busy()`'s
+        // `Acquire` load under the table write lock during unmount.
+        self.refcount.fetch_sub(1, Release);
     }
 }
 

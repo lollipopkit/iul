@@ -20,7 +20,8 @@
 //! removed, along with `struct newstat64` in `fs/stat.h`. Both are gone.
 
 
-use std::ffi::{CStr, CString, c_int, c_uint};
+use std::cell::Cell;
+use std::ffi::{CStr, c_int, c_uint};
 
 use fs_devices::{dev_major, dev_minor};
 use statx::{FileInfo, Timestamp};
@@ -80,17 +81,41 @@ fn put_stat(addr: u64, st: &ffi::statbuf) -> Result<(), Errno> {
     Ok(())
 }
 
-/// The guest path at `addr`, at most `MAX_PATH` bytes, which is what the C's
-/// stack array was. A `CString`, where it was a `Vec<c_char>` handed on as a
-/// pointer: `read_string` stops at the terminator, so there is no interior NUL
-/// to refuse.
-fn read_path(addr: u64) -> Result<CString, Errno> {
-    let mut buf = vec![0u8; ffi::MAX_PATH as usize];
+thread_local! {
+    /// Reusable per-thread path buffer so `stat`/`lstat`/`fstatat`/`statx` do
+    /// not allocate and zero 4 KiB on the heap for every call.
+    static PATH_SCRATCH: Cell<Option<Box<[u8; ffi::MAX_PATH as usize]>>> =
+        const { Cell::new(None) };
+}
+
+/// Read the guest path at `addr` into a reusable per-thread buffer and invoke
+/// `f` with the resulting `&CStr` (zero heap allocation / 4 KiB zeroing).
+fn with_guest_path<R>(addr: u64, f: impl FnOnce(&CStr) -> Result<R, Errno>) -> Result<R, Errno> {
+    struct Guard(Option<Box<[u8; ffi::MAX_PATH as usize]>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(buf) = self.0.take() {
+                let _ = PATH_SCRATCH.try_with(|c| {
+                    let prev = c.take();
+                    c.set(prev.or(Some(buf)));
+                });
+            }
+        }
+    }
+    let mut guard = Guard(Some(
+        PATH_SCRATCH
+            .with(|c| c.take())
+            .unwrap_or_else(|| Box::new([0u8; ffi::MAX_PATH as usize])),
+    ));
+    let buf = guard.0.as_deref_mut().expect("live until Drop");
     let n = GuestMem::current()
-        .read_string(addr, &mut buf)
+        .read_string(addr, buf)
         .map_err(Errno::from_negative_or_eio)?;
-    buf.truncate(n);
-    CString::new(buf).map_err(|_| Errno::EINVAL)
+    if n >= buf.len() {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    let cstr = CStr::from_bytes_with_nul(&buf[..=n]).map_err(|_| Errno::EINVAL)?;
+    f(cstr)
 }
 
 fn as_str(path: &CStr) -> String {
@@ -102,20 +127,21 @@ fn as_str(path: &CStr) -> String {
 // ---------------------------------------------------------------------------
 
 fn stat_path(at_f: c_int, path_addr: u64, statbuf_addr: u64, follow: bool) -> Result<(), Errno> {
-    let path = read_path(path_addr)?;
-    strace!(
-        "stat(at={at_f}, path={:?}, statbuf={statbuf_addr:#x}, follow_links={follow})",
-        as_str(&path)
-    );
-    let Some(at) = fs_fdobj::at_fd(at_f, &path) else {
-        return Err(Errno::EBADF);
-    };
-    let mut st = ffi::statbuf::default();
-    let err = fs_generic::generic_statat(at.at(), &path, &mut st, follow);
-    if err < 0 {
-        return Err(Errno::from_negative_or_eio(err));
-    }
-    put_stat(statbuf_addr, &st)
+    with_guest_path(path_addr, |path| {
+        strace!(
+            "stat(at={at_f}, path={:?}, statbuf={statbuf_addr:#x}, follow_links={follow})",
+            as_str(path)
+        );
+        let Some(at) = fs_fdobj::at_fd(at_f, path) else {
+            return Err(Errno::EBADF);
+        };
+        let mut st = ffi::statbuf::default();
+        let err = fs_generic::generic_statat(at.at(), path, &mut st, follow);
+        if err < 0 {
+            return Err(Errno::from_negative_or_eio(err));
+        }
+        put_stat(statbuf_addr, &st)
+    })
 }
 
 pub fn sys_fstatat64(
@@ -215,16 +241,24 @@ pub fn sys_statx(
     statx_addr: u64,
 ) -> Result<(), Errno> {
     // NULL is the empty path under `AT_EMPTY_PATH`, as for `fstatat` above.
-    let path = if path_addr == 0 && flags & AT_EMPTY_PATH != 0 {
-        CString::default()
-    } else {
-        read_path(path_addr)?
-    };
+    if path_addr == 0 && flags & AT_EMPTY_PATH != 0 {
+        return statx_with_path(at_f, c"", flags, mask, statx_addr);
+    }
+    with_guest_path(path_addr, |path| statx_with_path(at_f, path, flags, mask, statx_addr))
+}
+
+fn statx_with_path(
+    at_f: c_int,
+    path: &CStr,
+    flags: c_int,
+    mask: c_uint,
+    statx_addr: u64,
+) -> Result<(), Errno> {
     strace!(
         "statx(at={at_f}, path={:?}, flags={flags}, mask={mask}, statx={statx_addr:#x})",
-        as_str(&path)
+        as_str(path)
     );
-    let Some(at) = fs_fdobj::at_fd(at_f, &path) else {
+    let Some(at) = fs_fdobj::at_fd(at_f, path) else {
         return Err(Errno::EBADF);
     };
 
@@ -254,7 +288,7 @@ pub fn sys_statx(
                 .map_err(Errno::from_negative_or_eio)?,
         }
     } else {
-        fs_generic::generic_statat_root(at.at(), &path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        fs_generic::generic_statat_root(at.at(), path, flags & AT_SYMLINK_NOFOLLOW == 0)
             .map_err(Errno::from_negative_or_eio)?
     };
 

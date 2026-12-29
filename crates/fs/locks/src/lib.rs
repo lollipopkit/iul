@@ -33,13 +33,6 @@ mod flock;
 pub use fcntl::*;
 pub use flock::*;
 
-#[allow(
-    non_upper_case_globals,
-    non_camel_case_types,
-    non_snake_case,
-    dead_code,
-    clippy::all
-)]
 /// Public since 2026-09-06 so that `crates/kernel/fdcalls` can import
 /// `flock_` from here instead of generating a second one. The two met over a C
 /// ABI call that reinterpreted and checked nothing; rustc says they are

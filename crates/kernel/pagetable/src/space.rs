@@ -209,7 +209,7 @@ pub struct SpaceMut<'a> {
     /// The block cache, whose pages an unmap or a store invalidates. It is set
     /// by `mem_init` and cleared by `mem_destroy`, neither of which can run
     /// while the write lock is held by someone else.
-    asbestos: Option<&'a asbestos_blockcache::Asbestos>,
+    pub(crate) asbestos: Option<&'a asbestos_blockcache::Asbestos>,
 }
 
 impl<'a> SpaceMut<'a> {

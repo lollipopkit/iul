@@ -10,6 +10,7 @@
 //! advertised is one that never runs — which is how four of these went
 //! untested for as long as they existed. See `crates/kernel/initstack`.
 
+use super::VECTORS;
 use crate::gadgets::*;
 use crate::{DECODED, Gadget, Gen, slot};
 use asbestos_crypto::slow;
@@ -17,8 +18,8 @@ use emu_tlb::access::SlowFn;
 use std::ffi::c_int;
 
 /// Fixed-pattern crypto instructions run in Rust through `slow_call` (see
-/// `asbestos_crypto::slow`): the four SHA-512 instructions, `RAX1`,
-/// `SM3PARTW1` and `SM4E`.
+/// `asbestos_crypto::slow`): the four SHA-512 instructions, `SM3PARTW1` and
+/// `SM4E`.
 ///
 /// SHA-512, SM3 and `RAX1` share the `011` group, so each needs the full mask
 /// — the three-register SHA-512 instructions differ from `RAX1` only in bits
@@ -29,11 +30,26 @@ static SLOW_OPS: &[(u32, u32, SlowFn)] = &[
     (0xffe0_fc00, 0xce60_8000, slow::slow_sha512h),
     (0xffe0_fc00, 0xce60_8400, slow::slow_sha512h2),
     (0xffe0_fc00, 0xce60_8800, slow::slow_sha512su1),
-    (0xffe0_fc00, 0xce60_8c00, slow::slow_rax1),
     (0xffe0_fc00, 0xce60_c000, slow::slow_sm3partw1),
     (0xffff_fc00, 0xcec0_8000, slow::slow_sha512su0),
     (0xffff_fc00, 0xcec0_8400, slow::slow_sm4e),
 ];
+
+/// Emit inline ARMv8.0-A `XAR` (`ror64(Vn ^ Vm, imm & 63)`). Shared by the
+/// Advanced SIMD and SVE encodings.
+pub(crate) fn emit_xar(g: &mut Gen, rd: u32, rn: u32, rm: u32, imm: u32) {
+    let r = imm & 63;
+    if r == 0 {
+        let eor = VECTORS.index.find(0x6e20_1c00).expect("eor v.16b");
+        VECTORS.run(g, eor, slot::vector(rn), slot::vector(rm), slot::vector(rd), 0);
+        return;
+    }
+    let packed = u16::from_le_bytes([(-(r as i8)) as u8, (64 - r) as u8]);
+    g.start(
+        gadget_vector_xar,
+        slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, packed),
+    );
+}
 
 /// `TBL` and `TBX` over two to four registers: by which, how many and `Q`.
 static TABLE: [[[Gadget; 2]; 3]; 2] = [
@@ -50,9 +66,9 @@ static TABLE: [[[Gadget; 2]; 3]; 2] = [
 ];
 
 pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
-    let rd = (insn & 0x1f) as u64;
-    let rn = ((insn >> 5) & 0x1f) as u64;
-    let rm = ((insn >> 16) & 0x1f) as u64;
+    let rd = insn & 0x1f;
+    let rn = (insn >> 5) & 0x1f;
+    let rm = (insn >> 16) & 0x1f;
     let q = (insn >> 30) & 1;
 
     // `0 Q 001110000 Rm 0 len op 00 Rn Rd`: a table lookup over one to four
@@ -65,46 +81,56 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
         if len == 0 {
             return None;
         }
-        if rn as u32 + len > 31 {
+        if rn + len > 31 {
             let f: SlowFn = if op != 0 { slow::slow_tbx } else { slow::slow_tbl };
-            g.slow_call(f, rd | (rn << 8) | (rm << 16) | ((len as u64) << 24) | ((q as u64) << 28));
+            g.slow_call(
+                f,
+                rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16) | ((len as u64) << 24) | ((q as u64) << 28),
+            );
             return Some(DECODED);
         }
         let gadget = TABLE[op as usize][len as usize - 1][q as usize];
-        g.start(gadget, slot::ops(slot::vector(rn as u32), slot::vector(rm as u32) / 2, slot::vector(rd as u32) / 2, 0));
+        g.start(gadget, slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, 0));
+        return Some(DECODED);
+    }
+
+    // Inline ARMv8.0-A SHA-3: RAX1.
+    if insn & 0xffe0_fc00 == 0xce60_8c00 {
+        g.start(
+            gadget_vector_rax1,
+            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, 0),
+        );
         return Some(DECODED);
     }
 
     if let Some(&(_, _, f)) = SLOW_OPS.iter().find(|(mask, v, _)| *v == insn & *mask) {
-        g.slow_call(f, rd | (rn << 8) | (rm << 16));
+        g.slow_call(f, rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16));
         return Some(DECODED);
     }
 
-    // XAR: exclusive-or two vectors and rotate the result, which is the whole
-    // of a Keccak round's final step.
-    //
-    // Nothing decoded it until 2026-09-02, though the helper and the gadget
-    // were both here — only the *SVE* encoding was, which is a different
-    // instruction that happens to share the mnemonic. Every Keccak
-    // implementation on aarch64 uses this one, so a guest computing SHA-3 died
-    // on an illegal instruction. `tests/guest/src/bin/crypto_probe.rs` is what
-    // found it.
+    // XAR: exclusive-or two vectors and rotate the result, inline in ARMv8.0-A.
     if insn & 0xffe0_0000 == 0xce80_0000 {
-        let imm = ((insn >> 10) & 0x3f) as u64;
-        g.slow_call(slow::slow_xar, rd | (rn << 8) | (rm << 16) | (imm << 24));
+        let imm = (insn >> 10) & 0x3f;
+        emit_xar(g, rd, rn, rm, imm);
         return Some(DECODED);
     }
 
-    // EOR3 and BCAX, the two four-register SHA-3 instructions. They are one
-    // bit of the group field apart and both were needed before a Keccak round
-    // would run at all.
-    let four_reg: [(u32, SlowFn); 2] = [(0xce00_0000, slow::slow_eor3), (0xce20_0000, slow::slow_bcax)];
-    for (value, f) in four_reg {
-        if insn & 0xffe0_8000 == value {
-            let ra = ((insn >> 10) & 0x1f) as u64;
-            g.slow_call(f, rd | (rn << 8) | (rm << 16) | (ra << 24));
-            return Some(DECODED);
-        }
+    // EOR3 and BCAX, the two four-register SHA-3 instructions, inline in ARMv8.0-A.
+    if insn & 0xffe0_8000 == 0xce00_0000 {
+        let ra = (insn >> 10) & 0x1f;
+        g.start(
+            gadget_vector_eor3,
+            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, (slot::vector(ra) / 16) as u16),
+        );
+        return Some(DECODED);
+    }
+    if insn & 0xffe0_8000 == 0xce20_0000 {
+        let ra = (insn >> 10) & 0x1f;
+        g.start(
+            gadget_vector_bcax,
+            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, (slot::vector(ra) / 16) as u16),
+        );
+        return Some(DECODED);
     }
 
     None
@@ -140,16 +166,16 @@ mod tests {
         }
     }
 
-    /// `RAX1` shares its eleven top bits with the three SHA-512 instructions,
-    /// which is why it cannot be matched on those alone. This is the check
-    /// that the four are distinguishable at all.
+    /// `RAX1` shares its eleven top bits with the three SHA-512 instructions
+    /// and SM3PARTW1, which is why none of them can be matched on those alone.
     #[test]
     fn rax1_and_the_sha512_group_need_the_low_bits() {
-        let group: Vec<u32> = SLOW_OPS
+        let mut group: Vec<u32> = SLOW_OPS
             .iter()
             .map(|(_, v, _)| *v)
             .filter(|v| v & 0xffe0_0000 == 0xce60_0000)
             .collect();
+        group.push(0xce60_8c00); // RAX1 (inline gadget)
         assert_eq!(group.len(), 5, "four SHA-512/RAX1 and SM3PARTW1");
         // Under the eleven-bit mask they are one value.
         for v in &group {

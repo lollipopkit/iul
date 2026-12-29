@@ -267,7 +267,11 @@ pub mod share {
                 return EINVAL;
             }
             let page = page_of(addr);
-            if !replace && !guard.is_hole(page, pages) {
+            if replace {
+                if advise::refuse_sealed(&guard, page, pages).is_err() {
+                    return guest_errno::i64_::EPERM;
+                }
+            } else if !guard.is_hole(page, pages) {
                 return EINVAL;
             }
             page
@@ -327,7 +331,8 @@ pub mod share {
     /// Unmap what is left of the `pages` pages of `fd` that [`map`] put at
     /// `addr`. A page the guest has mapped something else over since is not of
     /// them and stays, which is `shmdt`'s rule; it went too until 2026-12-26.
-    pub fn detach(fd: &fs_fdobj::Owned, addr: u64, pages: u64) {
+    /// Returns `EPERM` if any page belonging to the segment is `mseal`ed.
+    pub fn detach(fd: &fs_fdobj::Owned, addr: u64, pages: u64) -> Result<(), Errno> {
         let mut guard = mem_write();
         let first = page_of(addr);
         let theirs = |guard: &WriteGuard, i: u64| {
@@ -339,6 +344,15 @@ pub mod share {
                 })
             })
         };
+        // Check `mseal` before unmapping anything so a sealed segment is never
+        // partially detached.
+        for i in 0..pages {
+            if theirs(&guard, i)
+                && guard.pt(first + i).is_some_and(|e| e.flags() & ffi::P_SEALED != 0)
+            {
+                return Err(Errno::EPERM);
+            }
+        }
         let mut at = 0;
         while at < pages {
             let from = at;
@@ -350,6 +364,7 @@ pub mod share {
             }
             at += 1;
         }
+        Ok(())
     }
 }
 
@@ -474,9 +489,11 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
             return Err(Errno::EINVAL);
         }
         // Before the destination goes. A move that changes no length may take holes with
-        // it, behind the first page, and one that does is of one mapping. Nothing was
-        // asked until 2026-12-26: the destination was unmapped and its address answered.
-        if !guard.covered(start, 1) || new_pages != old_pages && uniform_flags(&guard, start, old_pages).is_none() {
+        // it, behind the first page; a growth requires one uniform source mapping;
+        // a shrink only moves the prefix `[start, start + new_pages)` and allows
+        // holes in the discarded tail (matching Linux `do_munmap`).
+        let check_pages = old_pages.min(new_pages);
+        if !guard.covered(start, 1) || new_pages != old_pages && uniform_flags(&guard, start, check_pages).is_none() {
             return Err(Errno::EFAULT);
         }
         let growth = if new_pages > old_pages {
@@ -496,9 +513,9 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         };
         let moved = old_pages.min(new_pages);
         // Shrinking: the tail goes before the move, so what is moved is
-        // exactly the new length.
+        // exactly the new length. Holes in the discarded tail are allowed.
         if new_pages < old_pages {
-            guard.unmap(start + new_pages, old_pages - new_pages).map_err(|_| Errno::EFAULT)?;
+            guard.unmap_always(start + new_pages, old_pages - new_pages);
         }
         // The destination is replaced, as `MAP_FIXED` replaces, and a hole
         // there is not an error. This was `unmap`, which refuses a range with
@@ -516,15 +533,14 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         return Ok(new_addr as i64);
     }
 
-    // Shrinking always works once the starting page is mapped.
+    // Shrinking always works once the starting page is mapped; holes in the
+    // truncated tail are ignored just as Linux's `do_munmap` ignores them.
     if new_pages <= old_pages {
         if !guard.covered(start, 1) {
             return Err(Errno::EFAULT);
         }
-        return guard
-            .unmap(start + new_pages, old_pages - new_pages)
-            .map(|()| addr as i64)
-            .map_err(|_| Errno::EFAULT);
+        guard.unmap_always(start + new_pages, old_pages - new_pages);
+        return Ok(addr as i64);
     }
 
     // One mapping, and which: the *mapping* bits of every page agree. The

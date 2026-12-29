@@ -52,8 +52,6 @@ pub type uid_t_ = dword_t;
 pub type mode_t_ = word_t;
 pub type off_t_ = sqword_t;
 pub type time_t_ = sqword_t;
-pub type atomic_int = std::ffi::c_int;
-pub type atomic_uint = std::ffi::c_uint;
 /* `lock_t`, `lock_t_lock_debug`, `cond_t` and `wrlock_t` were here until
  * 2026-09-09. They are `util/sync.h`'s types, not the kernel's, and keeping
  * them in this crate is what made `crates/util/locks`, `crates/util/waitfor`
@@ -66,26 +64,6 @@ pub type atomic_uint = std::ffi::c_uint;
 #[cfg(iul_lock_debug)]
 pub use util_synctypes::lock_t_lock_debug;
 pub use util_synctypes::{cond_t, lock_t, wrlock_t};
-
-pub type pollset_callback_t = Option<
-    unsafe extern "C" fn(
-        context: *mut std::ffi::c_void,
-        types: std::ffi::c_int,
-        info: u64,
-    ) -> std::ffi::c_int,
->;
-// `adhoc_kind` and its three constants were here until 2026-09-15 -- a
-// `c_uint` with `ADHOC_ANON = 0`, `ADHOC_PIPE = 1`, `ADHOC_SOCKET = 2`, which
-// four `match`es read with a `_ =>` arm each. It is `fs_adhoc::Kind` now, an
-// enum with the per-kind facts on it, and nothing outside that crate names the
-// integers. No header ever did: `iul.h` does not mention it.
-/// What the machine's CPUs have been doing, in **ticks of 10ms**.
-///
-/// `/proc/stat`'s unit, which Linux fixes at `USER_HZ = 100` whatever the
-/// kernel's own `HZ` is. `platform/platform.h` said "for some reason a tick is
-/// always 10ms" and was deleted on 2026-09-08; `crates/kernel/hoststats` is
-/// what fills this, from Mach on Apple and `/proc/stat` elsewhere.
-pub type __uint128_t = u128;
 
 #[cfg(test)]
 mod tests {
@@ -170,7 +148,7 @@ mod tests {
     /// `crates/util/synctypes` and `crates/emu/abi`, are re-exported, and their
     /// layouts are contracts in exactly the same way — `cpu_state`'s with the
     /// gadgets, `lock_t`'s with a `-DLOCK_DEBUG=1` build.
-    const SOURCES: [&str; 18] = [
+    const SOURCES: [&str; 17] = [
         include_str!("tty_types.rs"),
         include_str!("filesystem_types.rs"),
         // Here since 2026-09-11 because `FsHandle` is what `iul.h`'s four
@@ -181,7 +159,6 @@ mod tests {
         include_str!("io_types.rs"),
         include_str!("memory_types.rs"),
         include_str!("reservations.rs"),
-        include_str!("network_types.rs"),
         include_str!("register_types.rs"),
         include_str!("../../siginfo/src/lib.rs"),
         include_str!("abi.rs"),

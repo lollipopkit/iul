@@ -1,50 +1,6 @@
 //! Guest I/O wire layouts used by syscall and descriptor operations.
 
-use crate::{addr_t, dword_t, off_t_, pid_t_, uint_t, word_t};
-
-/// The **internal** form: a 32-bit length, which is what the older calls take.
-/// `read_iovec` pulls an array of [`iovec64_`] out of guest memory and converts
-/// into these; `iovec64_` is the wire format `readv` and `writev` read.
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct iovec_ {
-    pub base: addr_t,
-    pub len: uint_t,
-}
-const _: () = {
-    assert!(std::mem::size_of::<iovec_>() == 16, "Size of iovec_");
-    assert!(std::mem::align_of::<iovec_>() == 8, "Alignment of iovec_");
-    assert!(
-        std::mem::offset_of!(iovec_, base) == 0,
-        "Offset of field: iovec_::base"
-    );
-    assert!(
-        std::mem::offset_of!(iovec_, len) == 8,
-        "Offset of field: iovec_::len"
-    );
-};
-
-#[repr(C)]
-#[derive(Debug, Default, Copy, Clone)]
-pub struct iovec64_ {
-    pub base: u64,
-    pub len: u64,
-}
-const _: () = {
-    assert!(std::mem::size_of::<iovec64_>() == 16, "Size of iovec64_");
-    assert!(
-        std::mem::align_of::<iovec64_>() == 8,
-        "Alignment of iovec64_"
-    );
-    assert!(
-        std::mem::offset_of!(iovec64_, base) == 0,
-        "Offset of field: iovec64_::base"
-    );
-    assert!(
-        std::mem::offset_of!(iovec64_, len) == 8,
-        "Offset of field: iovec64_::len"
-    );
-};
+use crate::{dword_t, off_t_, pid_t_, word_t};
 
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]

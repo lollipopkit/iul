@@ -412,25 +412,25 @@ unsafe fn mem_ptr_with_writable(mem: *mut ffi::mem, addr: u64, kind: c_int) -> (
         && let Some(data) = entry.data()
     {
         let flags = entry.flags.load(Ordering::Acquire);
-        if (flags & (ffi::P_GUARD | ffi::P_NOACCESS | ffi::P_ANONYMOUS)) == ffi::P_ANONYMOUS {
-            let offset = entry.offset();
-            let can_write = (flags & (ffi::P_WRITE | ffi::P_COW | ffi::P_CODE)) == ffi::P_WRITE
-                && !data.is_given_back(offset);
+        if (flags & (ffi::P_GUARD | ffi::P_NOACCESS | ffi::P_ANONYMOUS)) == ffi::P_ANONYMOUS
+            && !data.any_given_back()
+        {
+            let can_write = (flags & (ffi::P_WRITE | ffi::P_COW | ffi::P_CODE)) == ffi::P_WRITE;
             if kind == ffi::MEM_READ as c_int {
                 let host = data
                     .host()
                     .cast::<u8>()
-                    .wrapping_add(offset + (addr & PAGE_MASK) as usize);
+                    .wrapping_add(entry.offset() + (addr & PAGE_MASK) as usize);
                 return (host, can_write);
             }
             if kind == ffi::MEM_WRITE as c_int
                 && can_write
-                && asbestos_diag::watch_pages()[0] == 0
+                && !asbestos_diag::watch_armed()
             {
                 let host = data
                     .host()
                     .cast::<u8>()
-                    .wrapping_add(offset + (addr & PAGE_MASK) as usize);
+                    .wrapping_add(entry.offset() + (addr & PAGE_MASK) as usize);
                 return (host, true);
             }
         }

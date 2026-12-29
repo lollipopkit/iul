@@ -398,6 +398,8 @@ version = "0.2.1"
 dependencies = [
  "fakefs",
  "fs-fakeschema",
+ "kernel-errno",
+ "libc",
  "rusqlite",
  "rustix",
  "util-errno",
@@ -1078,6 +1080,7 @@ dependencies = [
  "kernel-errno",
  "libc",
  "rustix",
+ "util-plain",
 ]
 
 [[package]]
@@ -1147,6 +1150,7 @@ dependencies = [
  "fs-fdobj",
  "fs-generic",
  "fs-inode",
+ "fs-perm",
  "kernel-creds",
  "kernel-execargs",
  "kernel-exitcalls",
@@ -1685,6 +1689,7 @@ dependencies = [
  "libc",
  "pollindex",
  "util-errno",
+ "util-plain",
  "util-strace",
  "util-timeabi",
 ]

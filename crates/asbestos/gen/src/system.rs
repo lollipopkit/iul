@@ -173,6 +173,10 @@ fn reads_as_zero(insn: u32) -> bool {
 }
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
+    if let Some(r) = crate::features::system(g, insn) {
+        return r;
+    }
+
     // The hint space. **Everything unallocated in it is a no-op**, which is
     // not a convenience: `-mbranch-protection=standard` is the default in
     // Debian, Ubuntu and Fedora's toolchains, so `paciasp`/`autiasp` are in

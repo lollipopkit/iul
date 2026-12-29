@@ -462,6 +462,12 @@ pub trait FsOps: Send + Sync + 'static {
         self.stat(mount, path)
     }
 
+    /// Whether [`FsOps::stat_on_the_way`] returns a complete `statbuf` that
+    /// `generic_statat_root` can reuse without issuing a second `stat`.
+    fn stat_on_the_way_is_full(&self) -> bool {
+        true
+    }
+
     /// Whether this filesystem grants `want` (`AC_*` bits) on `path` although
     /// the mode [`FsOps::stat`] reported refused it. Asked only after that
     /// refusal, so a filesystem pays nothing for the ordinary case.

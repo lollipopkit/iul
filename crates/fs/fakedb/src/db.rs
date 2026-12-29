@@ -63,6 +63,7 @@ use std::os::fd::BorrowedFd;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, RwLock};
+#[cfg(not(target_arch = "aarch64"))]
 use std::time::Instant;
 
 use logline::printk;
@@ -82,6 +83,31 @@ mod guest {
 
 pub type InodeT = u64;
 
+/// Coarse monotonic timestamp in milliseconds for `Db::known()`'s 100 ms
+/// external-change recheck. Uses `cntvct_el0` on AArch64 (baseline ARMv8.0-A,
+/// ~1 ns register read) to avoid a host `clock_gettime` syscall on every cache
+/// hit.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn fast_ticks() -> u64 {
+    let t: u64;
+    // SAFETY: `cntvct_el0` is an unprivileged ARMv8.0-A EL0 counter read.
+    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn ticks_100ms() -> u64 {
+    static HUNDRED_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HUNDRED_MS.get_or_init(|| {
+        let freq: u64;
+        // SAFETY: `cntfrq_el0` is an unprivileged ARMv8.0-A EL0 register read.
+        unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags)) };
+        (freq / 10).max(1)
+    })
+}
+
 /// The database. C holds a `*mut Db` and the mount owns it.
 pub struct Db {
     /// Serialises transactions. SQLite's own mutex made one connection safe to
@@ -96,8 +122,8 @@ pub struct Db {
     /// go, and [`Db::lookup_path`] its answer, so what is in it was read after
     /// the last change.
     cache: RwLock<Cache>,
-    /// When this was opened, and how many milliseconds after that it was last asked
-    /// whether another connection has written. See [`Db::known`].
+    /// Last check timestamp (`cntvct_el0` ticks on AArch64, else ms since `opened`).
+    #[cfg(not(target_arch = "aarch64"))]
     opened: Instant,
     asked: AtomicU64,
     /// `pragma data_version`, as it was when the cache was last known to be right.
@@ -257,7 +283,11 @@ impl Db {
         Ok(Db {
             inner: Mutex::new(conn),
             cache: RwLock::default(),
+            #[cfg(not(target_arch = "aarch64"))]
             opened: Instant::now(),
+            #[cfg(target_arch = "aarch64")]
+            asked: AtomicU64::new(fast_ticks()),
+            #[cfg(not(target_arch = "aarch64"))]
             asked: AtomicU64::new(0),
             version: AtomicI64::new(version),
         })
@@ -317,6 +347,9 @@ impl Db {
                 self.version.store(0, Relaxed);
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        self.asked.store(fast_ticks(), Relaxed);
+        #[cfg(not(target_arch = "aarch64"))]
         self.asked.store(self.opened.elapsed().as_millis() as u64, Relaxed);
     }
 
@@ -373,11 +406,12 @@ impl Db {
     /// emulator on the same directory, a tool -- is in it a tenth of a second later at
     /// most.
     fn known(&self) -> std::sync::RwLockReadGuard<'_, Cache> {
-        const OLD: u64 = 100;
+        #[cfg(target_arch = "aarch64")]
+        let stale = fast_ticks().saturating_sub(self.asked.load(Relaxed)) > ticks_100ms();
+        #[cfg(not(target_arch = "aarch64"))]
+        let stale = (self.opened.elapsed().as_millis() as u64).saturating_sub(self.asked.load(Relaxed)) > 100;
         // Not if the connection is taken: what is known is for not having to wait for it.
-        if (self.opened.elapsed().as_millis() as u64).saturating_sub(self.asked.load(Relaxed)) > OLD
-            && let Ok(conn) = self.inner.try_lock()
-        {
+        if stale && let Ok(conn) = self.inner.try_lock() {
             self.notice_others(&conn);
         }
         self.cache.read().unwrap_or_else(|e| e.into_inner())

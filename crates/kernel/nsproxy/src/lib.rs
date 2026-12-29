@@ -31,7 +31,7 @@
 use std::any::{Any, TypeId};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 /// A kind of namespace, in the order `/proc/<pid>/ns` lists them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,9 +149,12 @@ struct Part {
 }
 
 /// An IPC or mount namespace. See the module comment.
+///
+/// Uses an `RwLock` so concurrent path walks across threads read the mount
+/// table without serializing on a process-wide mutex.
 pub struct Space {
     inum: u32,
-    parts: Mutex<Vec<Part>>,
+    parts: RwLock<Vec<Part>>,
 }
 
 /// The IPC kind's.
@@ -178,7 +181,7 @@ pub trait Inherit: Send + Sync + 'static {
 
 impl Space {
     fn new(inum: u32) -> Arc<Space> {
-        Arc::new(Space { inum, parts: Mutex::new(Vec::new()) })
+        Arc::new(Space { inum, parts: RwLock::new(Vec::new()) })
     }
 
     pub fn inum(&self) -> u32 {
@@ -190,8 +193,14 @@ impl Space {
         make: impl FnOnce() -> Arc<T>,
         inherit: Option<InheritFn>,
     ) -> Arc<T> {
-        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
         let id = TypeId::of::<T>();
+        if let Some(any) = {
+            let parts = self.parts.read().unwrap_or_else(|e| e.into_inner());
+            parts.iter().find(|p| p.id == id).map(|p| Arc::clone(&p.value))
+        } {
+            return any.downcast().expect("stored under its own TypeId");
+        }
+        let mut parts = self.parts.write().unwrap_or_else(|e| e.into_inner());
         let any = match parts.iter().find(|p| p.id == id) {
             Some(p) => Arc::clone(&p.value),
             None => {
@@ -201,6 +210,21 @@ impl Space {
             }
         };
         any.downcast().expect("stored under its own TypeId")
+    }
+
+    /// Borrow this namespace's inherited `T` directly under the shared read
+    /// lock without cloning/dropping its `Arc` on the hot path.
+    pub fn with_inherited<T: Inherit, R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        let id = TypeId::of::<T>();
+        {
+            let parts = self.parts.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = parts.iter().find(|p| p.id == id) {
+                let v = p.value.downcast_ref::<T>().expect("stored under its own TypeId");
+                return f(v);
+            }
+        }
+        let owned = self.inherited::<T>();
+        f(&owned)
     }
 
     /// This namespace's `T`, made empty the first time it is asked for. A new
@@ -224,14 +248,14 @@ impl Space {
         // The copies are made outside this lock: a part's `inherit` takes
         // the part's own lock, and nothing should be under two.
         let carried: Vec<_> = {
-            let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            let parts = self.parts.read().unwrap_or_else(|e| e.into_inner());
             parts.iter().filter_map(|p| Some((p.id, Arc::clone(&p.value), p.inherit?))).collect()
         };
         let parts = carried
             .into_iter()
             .map(|(id, value, inherit)| Part { id, value: inherit(&*value), inherit: Some(inherit) })
             .collect();
-        Arc::new(Space { inum: alloc_inum(), parts: Mutex::new(parts) })
+        Arc::new(Space { inum: alloc_inum(), parts: RwLock::new(parts) })
     }
 }
 

@@ -69,41 +69,8 @@ import sys
 
 # Cycles that have been read and are not deadlocks. The reason is the point of
 # the entry: an allowlist without one is a way to stop looking.
-_PIDS_LOCK_SERIALISED = (
-    "Both paths hold pids_lock across the inner locks and are serialised by it. "
-    "proc_get_task returns with pids_lock *held* (it unlocks only on failure) "
-    "and proc_put_task releases it; do_exit_group takes pids_lock before "
-    "group->lock. So the inner order cannot matter."
-)
-
-# Keyed on the *edges*, not on the set of lock names -- the same correction
-# CALL_MODE_KNOWN below already carries, and for the same reason. Keyed on the
-# set, a cycle among the same locks in a different direction, or through
-# different functions, matched an entry written about neither and printed
-# "known": the gate would have waved through a deadlock that had just been
-# introduced.
-#
-# This list is the *gated* one and had the coarse key while the list that gates
-# nothing had the precise one. An allowlist entry whose reason names one place
-# must not speak for another; `tools/index-bounds.py`'s CHECKED had the
-# identical defect and let an arbitrary indirect call through, on 2026-08-29.
-#
-# An edge is (holder, acquired, function), from cycle_key below.
-ALLOWED = {
-    frozenset({
-        ("group->lock", "task->general_lock", "do_exit_group"),
-        ("task->general_lock", "group->lock", "proc_pid_stat_snapshot"),
-    }): _PIDS_LOCK_SERIALISED,
-    # The same two functions, appearing as a three-cycle since
-    # proc_pid_stat_snapshot was reordered to take sighand->lock above
-    # group->lock -- which it had to be, to agree with the signal path. Same
-    # pair, same reason.
-    frozenset({
-        ("sighand->lock", "group->lock", "proc_pid_stat_snapshot"),
-        ("group->lock", "task->general_lock", "do_exit_group"),
-        ("task->general_lock", "sighand->lock", "proc_pid_stat_snapshot"),
-    }): _PIDS_LOCK_SERIALISED,
-}
+# Any entry that stops firing fails the check as stale.
+ALLOWED = {}
 
 # What `--calls` finds today. Not an allowlist -- it gates nothing -- but the
 # reading, so that a new entry stands out against these.
@@ -217,6 +184,9 @@ FUNC = re.compile(r"^[A-Za-z_][\w \*]*\s+\**(\w+)\s*\([^;]*\)\s*\{?\s*$")
 #     is how a Rust caller says what the C said with `unlock`.
 RUST_DOT_LOCK = re.compile(r"([A-Za-z_][\w:\.\(\)\[\]]*?)\s*\.\s*(lock|write|read)\s*\(\s*\)")
 RUST_GUARD = re.compile(r"\b([A-Z]\w*Guard)\s*::\s*(?:new|take|acquire)\s*\(")
+RUST_LOCKS_MACRO = re.compile(
+    r"\b(?:locks::)?(guard|try_guard|locked|try_locked|write_tryguard)\s*!\s*\(\s*&?\s*([A-Za-z_][\w:\.\[\]]*)"
+)
 RUST_SYNC = re.compile(
     r"\bsync_(?:lock|read_wrlock|write_wrlock)\s*\(\s*&raw mut\s*\(?\*?\(?([\w\.]+)\)?\)?\.(\w+)")
 RUST_FN = re.compile(
@@ -397,6 +367,9 @@ def add_rust_edges(root, edges):
                     names.append(rust_lock_name(m.group(1), m.group(2), crate, impl_ty))
                 for m in RUST_GUARD.finditer(line):
                     names.append(RUST_ALIASES.get(m.group(1), m.group(1)))
+                for m in RUST_LOCKS_MACRO.finditer(line):
+                    kind = "write" if m.group(1) == "write_tryguard" else "lock"
+                    names.append(rust_lock_name(m.group(2), kind, crate, impl_ty))
                 for m in RUST_SYNC.finditer(line):
                     names.append(normalise(f"{m.group(1)}->{m.group(2)}"))
 
@@ -535,9 +508,11 @@ def main():
         return 0
 
     unexplained = []
+    fired_allowed = set()
     for cyc in cycles:
         key = cycle_key(cyc, edges)
         if key in ALLOWED:
+            fired_allowed.add(key)
             if not quiet:
                 print(f"known    {' -> '.join(cyc)}\n         {ALLOWED[key]}\n")
             continue
@@ -561,6 +536,11 @@ def main():
     for f in stale_allowlist(UNLOCK_FIRST_OK, "UNLOCK_FIRST_OK") + stale_allowlist(ALLOWED, "ALLOWED"):
         print(f"stale: {f}")
         stray.append(f)
+    for key in ALLOWED:
+        if key not in fired_allowed:
+            msg = f"ALLOWED: {sorted(key)} did not match any cycle"
+            print(f"stale: {msg}")
+            stray.append(msg)
 
     if not quiet:
         print(f"{len(edges)} locks with nesting, {len(cycles)} cycles, "

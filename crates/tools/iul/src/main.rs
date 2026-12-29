@@ -12,13 +12,6 @@ mod crash;
 mod diag;
 mod opts;
 
-#[allow(
-    non_upper_case_globals,
-    non_camel_case_types,
-    non_snake_case,
-    dead_code,
-    clippy::all
-)]
 pub mod ffi {
     pub use taskview::ffi::*;
 }

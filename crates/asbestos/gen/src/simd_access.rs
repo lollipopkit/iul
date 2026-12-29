@@ -86,6 +86,23 @@ pub(super) fn simd_structs(g: &mut Gen, insn: u32, post: bool) -> c_int {
             };
             g.slow_call(f, rt as u64 | ((regs as u64) << 8) | ((size as u64) << 16) | ((q as u64) << 24));
         }
+    } else if regs > 1 && rt + regs <= 32 {
+        // Multi-register contiguous LD1/ST1 (2-4 regs) in one gadget and one TLB
+        // lookup when registers do not wrap around v31.
+        const LD1: [[Gadget; 2]; 3] = [
+            [gadget_ld1_2d, gadget_ld1_2q],
+            [gadget_ld1_3d, gadget_ld1_3q],
+            [gadget_ld1_4d, gadget_ld1_4q],
+        ];
+        const ST1: [[Gadget; 2]; 3] = [
+            [gadget_st1_2d, gadget_st1_2q],
+            [gadget_st1_3d, gadget_st1_3q],
+            [gadget_st1_4d, gadget_st1_4q],
+        ];
+        let table = if l != 0 { &LD1 } else { &ST1 };
+        let base = slot::base(rn);
+        g.start(table[(regs - 2) as usize][q as usize], slot::ops(base, 0, slot::vector(rt) / 2, 0));
+        g.left_in_value(Some(base));
     } else {
         let (access, log2) = access(if q != 0 { 0 } else { 3 }, 1, (q << 1) | l);
         for i in 0..regs {

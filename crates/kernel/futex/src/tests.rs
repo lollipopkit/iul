@@ -1105,9 +1105,72 @@ fn concurrent_waitv_cancel_requeue_wake_leaves_zero_ghosts() {
     for k in keys {
         assert_eq!(t.waiters_on(k), 0, "ghost waiter left on {k:?}");
     }
+    assert_eq!(t.total_waiters_counter(), 0, "waiter counter leaked after waitv stress");
     assert_eq!(
         wakes_claimed.load(Ordering::Relaxed),
         wakes_received.load(Ordering::Relaxed),
         "every claimed wake must be observed by the woken wait_any thread"
     );
+}
+
+/// High-contention store-buffering stress test for the lock-free `FUTEX_WAKE`
+/// fast path: a waiter repeatedly resets the word and sleeps while a waker
+/// publishes a new value and wakes. Any lost wakeup hangs past the 5s timeout.
+#[test]
+fn lockfree_wake_fast_path_never_loses_a_wakeup() {
+    use std::sync::atomic::AtomicBool;
+    struct SignalDone(Arc<AtomicBool>);
+    impl Drop for SignalDone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let t = table_();
+    let k = key(0x8000);
+    let word = Arc::new(AtomicU32::new(0));
+    let waiter_done = Arc::new(AtomicBool::new(false));
+    const ROUNDS: u32 = 10_000;
+
+    let waiter = {
+        let (t, word, waiter_done) = (Arc::clone(&t), Arc::clone(&word), Arc::clone(&waiter_done));
+        std::thread::spawn(move || {
+            let _done = SignalDone(waiter_done);
+            for r in 0..ROUNDS {
+                let target = r * 2 + 1;
+                while word.load(Ordering::Acquire) < target {
+                    let expected = r * 2;
+                    let reader = || Some(word.load(Ordering::Relaxed));
+                    let res = t.wait(
+                        k,
+                        expected,
+                        !0,
+                        Some(Instant::now() + Duration::from_secs(5)),
+                        &reader,
+                    );
+                    assert_ne!(res, ETIMEDOUT, "lost wakeup at round {r}");
+                }
+                word.store(target + 1, Ordering::Release);
+            }
+        })
+    };
+
+    for r in 0..ROUNDS {
+        let target = r * 2 + 1;
+        while word.load(Ordering::Acquire) < r * 2 {
+            if waiter_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if waiter_done.load(Ordering::Acquire) {
+            break;
+        }
+        word.store(target, Ordering::Release);
+        let _ = t.wake(k, 1, !0).unwrap();
+    }
+
+    waiter.join().unwrap();
+    assert_eq!(t.waiters_on(k), 0);
+    assert_eq!(t.total_waiters_counter(), 0);
 }

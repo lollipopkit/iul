@@ -409,9 +409,23 @@ struct Fresh {
 impl SpaceMut<'_> {
     /// Discard a range, all of it, whatever its pages need. That is decided
     /// here, and not with the caller: the lock was down on the way.
-    fn discard(&mut self, start: u64, pages: u64) -> Result<(), Errno> {
-        let decided = decide(self.space(), start, pages);
-        self.carry_out(&decided)
+    ///
+    /// Processes at most [`CHUNK`] pages at a time (skipping unmapped holes)
+    /// so a large `MADV_DONTNEED` / `MADV_GUARD_INSTALL` never allocates an
+    /// unbounded `Vec` while keeping a single write-lock hold.
+    pub(crate) fn discard(&mut self, start: u64, pages: u64) -> Result<(), Errno> {
+        let end = start.saturating_add(pages);
+        let mut at = start;
+        while at < end {
+            let Some((next, _)) = self.space().mapped(at, end - at).next() else {
+                break;
+            };
+            let span = CHUNK.min(end - next);
+            let decided = decide(self.space(), next, span);
+            self.carry_out(&decided)?;
+            at = next + span;
+        }
+        Ok(())
     }
 
     /// Do what [`decide`] said, under the write lock it was said under.

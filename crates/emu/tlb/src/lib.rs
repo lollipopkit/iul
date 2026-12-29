@@ -248,6 +248,7 @@ pub unsafe fn tlb_refresh(tlb: *mut ffi::tlb, mmu: *mut ffi::mmu) {
                 (*tlb).block_cache.fill(std::ptr::null_mut());
                 (*tlb).block_cache_gen = 0;
                 (*tlb).frame = None;
+                (*tlb).ret_cache = None;
             }
             (*tlb).space = (*mmu).space;
         }
@@ -278,6 +279,7 @@ const CLEAR: ffi::tlb_entry = ffi::tlb_entry {
 pub unsafe fn tlb_flush(tlb: *mut ffi::tlb) {
     unsafe {
         (*tlb).mem_changes = generation((*tlb).mmu);
+        (*tlb).segfault_was_align = false;
         (*tlb).entries.fill(CLEAR);
     }
 }
@@ -467,6 +469,7 @@ unsafe fn unmap_table(tlb: *mut ffi::tlb) {
 fn leave_the_space(tlb: &mut ffi::tlb) {
     tlb.mmu = std::ptr::null_mut();
     tlb.mem_changes = 0;
+    tlb.segfault_was_align = false;
     if let Some(frame) = &mut tlb.frame {
         frame.last_code = std::ptr::null_mut();
     }
@@ -521,20 +524,22 @@ pub unsafe extern "C" fn tlb_handle_miss(
 ) -> *mut c_void {
     let mmu = unsafe { (*tlb).mmu };
     let page = page_base(addr);
-    let translate = translator().translate;
 
     // The seqlock; see the module comment.
     let mut at = unsafe { generation(mmu) };
     // No flush when the generation has moved: the entry is stamped below
     // and a stale one is refused by its stamp. See `tlb_refresh`.
     unsafe { (*tlb).mem_changes = at };
-    let mut tr = unsafe { translate(mmu, page, kind) };
+    let mut tr = unsafe { (translator().translate)(mmu, page, kind) };
     if unsafe { generation(mmu) } != at {
-        (at, tr) = unsafe { retry_miss(translate, tlb, mmu, page, kind) };
+        (at, tr) = unsafe { retry_miss(translator().translate, tlb, mmu, page, kind) };
     }
 
     if tr.host.is_null() {
-        unsafe { (*tlb).segfault_addr = addr };
+        unsafe {
+            (*tlb).segfault_addr = addr;
+            (*tlb).segfault_was_align = false;
+        }
         return std::ptr::null_mut();
     }
 
@@ -667,25 +672,28 @@ mod tests {
             (*tlb).block_cache[7] = block;
             (*tlb).block_cache_gen = 3;
             let mut frame = ffi::fiber_frame::new_boxed();
-            frame.ret_cache[9] = 1;
             frame.last_code = std::ptr::dangling_mut();
             (*tlb).frame = Some(frame);
+            let mut rcache = ffi::RetCache::new_boxed();
+            rcache.entries[9] = 1;
+            (*tlb).ret_cache = Some(rcache);
 
             leave_the_space(&mut *tlb);
             assert!((*tlb).mmu.is_null());
             tlb_refresh(tlb, &raw mut mmu);
             assert_eq!(access::Tlb::new(tlb).cached(0x4000, true), Some(0x4000 as *mut u8));
             assert_eq!(((*tlb).block_cache[7], (*tlb).block_cache_gen), (block, 3));
-            let frame = (*tlb).frame.as_ref().expect("the frame is kept, it is 33 KB of zeroes to make");
+            let frame = (*tlb).frame.as_ref().expect("the frame is kept across reuse");
             assert!(frame.last_code.is_null());
-            assert_eq!(frame.ret_cache[9], 1);
+            let rcache = (*tlb).ret_cache.as_ref().expect("the ret_cache is kept, it is 32 KB of zeroes to make");
+            assert_eq!(rcache.entries[9], 1);
 
             // The space is freed, and the next one is where it was. The thread is in it
             // at once, or after having ended.
             for ended in [false, true] {
                 (*tlb).block_cache[7] = block;
                 (*tlb).block_cache_gen = 3;
-                (*tlb).frame.get_or_insert_with(ffi::fiber_frame::new_boxed).ret_cache[9] = 1;
+                (*tlb).ret_cache.get_or_insert_with(ffi::RetCache::new_boxed).entries[9] = 1;
                 if ended {
                     leave_the_space(&mut *tlb);
                 }
@@ -694,7 +702,7 @@ mod tests {
                 assert_eq!(access::Tlb::new(tlb).cached(0x4000, false), None);
                 assert!((*tlb).block_cache.iter().all(|b| b.is_null()));
                 assert_eq!((*tlb).block_cache_gen, 0);
-                assert!((*tlb).frame.as_ref().is_none_or(|f| f.ret_cache.iter().all(|&r| r == 0)));
+                assert!((*tlb).ret_cache.as_ref().is_none_or(|r| r.entries.iter().all(|&e| e == 0)));
             }
             unmap_table(tlb);
         }

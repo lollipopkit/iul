@@ -68,7 +68,7 @@ const INT_TIMER: c_int = ffi::INT_TIMER as c_int;
 const INT_JIT_CRASH: c_int = ffi::INT_JIT_CRASH as c_int;
 const INT_PREBUILT_RET: c_int = ffi::INT_PREBUILT_RET as c_int;
 
-use run::cpu_step_to_interrupt;
+use run::{cpu_step_in_frame, cpu_step_to_interrupt};
 
 unsafe extern "C" {
     /// Enter the gadget program. `asbestos/guest-arm64/gadgets-aarch64/entry.S`.
@@ -90,12 +90,32 @@ const PAGE_BITS: u32 = 12;
 /// One quantum, from the kernel's side: enter the JIT, come back with an
 /// interrupt, and take a turn at collecting jetsam on the way out.
 ///
-/// The kernel's run loop calls this; [`cpu_step_to_interrupt`] is the loop
-/// inside it.
+/// Standalone callers with a bare [`Cpu`] (tests, embedders) use this; the
+/// kernel run loop uses [`cpu_run_frame`] to execute directly inside the task's
+/// embedded [`Frame`] with zero `cpu_state` copies.
 ///
 /// # Safety
 /// Called on a guest thread, with `cpu` and `tlb` its own.
 pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
+    // SAFETY: the caller's contract.
+    unsafe { cpu_run_inner(cpu, tlb, None) }
+}
+
+/// Zero-copy counterpart to [`cpu_run_to_interrupt`]: executes directly on the
+/// task's embedded [`Frame`] (whose `cpu` lives at offset 0), eliminating the
+/// 1.8 KB per-syscall `copy_state` round-trip.
+///
+/// # Safety
+/// Called on a guest thread, with `frame` and `tlb` its own.
+pub unsafe fn cpu_run_frame(frame: *mut Frame, tlb: *mut Tlb) -> c_int {
+    let cpu = unsafe { &raw mut (*frame).cpu };
+    // SAFETY: the caller's contract.
+    unsafe { cpu_run_inner(cpu, tlb, Some(frame)) }
+}
+
+/// # Safety
+/// As [`cpu_run_to_interrupt`] / [`cpu_run_frame`].
+unsafe fn cpu_run_inner(cpu: *mut Cpu, tlb: *mut Tlb, direct_frame: Option<*mut Frame>) -> c_int {
     // The flag another thread pokes to make this one leave. It lives in the
     // `cpu` unless something has pointed it elsewhere.
     unsafe {
@@ -112,7 +132,7 @@ pub unsafe fn cpu_run_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
     // only once nothing runs in it.
     let asbestos = unsafe { Asbestos::of((*(*cpu).mmu).asbestos) }.expect("a running address space has a JIT");
     unsafe { emu_tlb::tlb_refresh(tlb, (*cpu).mmu) };
-    let interrupt = unsafe { cpu_step_to_interrupt(cpu, tlb) };
+    let interrupt = unsafe { cpu_step_in_frame(cpu, tlb, direct_frame) };
     unsafe { (*cpu).trapno = interrupt as u32 };
 
     asbestos.collect_jetsam();
