@@ -344,10 +344,7 @@ impl ffi::FsOps for Tmpfs {
 }
 
 /// The filesystem. Not in `iul.h` — an embedder mounts tmpfs by name through
-/// `mount(2)`, not by address — but `#[no_mangle]` is kept for now because
-/// removing an export is `tools/dead-exports.py`'s question rather than this
-/// change's.
-#[unsafe(no_mangle)]
+/// `mount(2)`, not by address.
 pub static tmpfs: ffi::FsHandle = ffi::FsHandle(&Tmpfs);
 
 /// tmpfs's descriptor driver: the contents are this crate's own tree, so

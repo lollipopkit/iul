@@ -140,14 +140,19 @@ pub fn range(value: Option<&str>) -> Option<(u64, u64)> {
     Some((lo, hi))
 }
 
-/// The settings, filled before `main` by `settings::IUL_ENV_CTOR`.
+/// Cell holding the one-time-initialised settings struct.
 ///
-/// `static mut` rather than a `OnceLock`: every reader is on a hot path — the
+/// `UnsafeCell` rather than `OnceLock`: every reader is on a hot path — the
 /// dispatch loop tests `pc_hist` once per block — and a `OnceLock` read is an
-/// acquire load and a branch where this is a plain load. What makes that sound
-/// is the constructor, which runs before any thread exists; see the module
-/// comment.
-pub static mut IUL_ENV: ffi::iul_env = ZEROED;
+/// acquire load and a branch where this is a plain load.
+struct EnvCell(std::cell::UnsafeCell<ffi::iul_env>);
+
+// SAFETY: written once before `main` by `settings::IUL_ENV_CTOR` and never
+// mutated again, so concurrent shared reads afterwards are data-race-free.
+unsafe impl Sync for EnvCell {}
+
+/// The settings, filled before `main` by `settings::IUL_ENV_CTOR`.
+static IUL_ENV: EnvCell = EnvCell(std::cell::UnsafeCell::new(ZEROED));
 
 /// Every field false or zero, which is what the C global started as before its
 /// constructor ran.
@@ -307,7 +312,7 @@ mod settings {
 
     extern "C" fn init() {
         // SAFETY: before `main`, so nothing else is running.
-        unsafe { super::iul_env_fill(&raw mut IUL_ENV) };
+        unsafe { super::iul_env_fill(IUL_ENV.0.get()) };
         RAN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -336,7 +341,7 @@ mod settings {
     /// the C global through an `unsafe` block per field.
     pub type Env = ffi::iul_env;
 
-    /// Every setting, read from the C global.
+    /// Every setting, read from the constructor-initialised global.
     ///
     /// Safe to call from anywhere: the global is written once, by
     /// [`IUL_ENV_CTOR`], before `main` and so before any guest thread, and
@@ -344,18 +349,11 @@ mod settings {
     /// (`*env()`) gets the same answer as one that reads a field, and the
     /// dispatch loop's per-block `pc_hist` test is still one load and a
     /// branch, because this inlines.
-    /// `&*(&raw const …)` and not `&…`, and the `allow` is what keeps it that
-    /// way. `iul_env` is a `static mut`, so a shared reference to it is what
-    /// `static_mut_refs` **denies**; two clippy lints suggest exactly that —
-    /// `borrow_deref_ref` and `deref_addrof` — and `cargo clippy --fix` applied
-    /// each of them once on 2026-09-09, with the build refusing it in the same
-    /// minute both times. A comment did not stop the second, so this does.
     #[inline]
-    #[allow(clippy::deref_addrof, clippy::borrow_deref_ref)]
     pub fn env() -> &'static Env {
         // SAFETY: filled before `main` by `IUL_ENV_CTOR` and never written
         // again.
-        unsafe { &*(&raw const IUL_ENV) }
+        unsafe { &*IUL_ENV.0.get() }
     }
 
     /// `IUL_V8_NO_MUTE`: do not swallow V8's fatal preamble on stderr.
@@ -431,7 +429,7 @@ mod tests {
     /// A watched page is masked to a page, and the mask is where the value is
     /// *parsed* rather than where it is used.
     ///
-    /// The assembly compares a store's page against `g_watch_page_val`, so a
+    /// The assembly compares a store's page against `g_watch_pages`, so a
     /// low bit left in it makes every comparison fail and the watchpoint record
     /// nothing — silently, which is the worst way for a diagnostic to be
     /// broken. `main()` did the mask inline and nothing could test it.

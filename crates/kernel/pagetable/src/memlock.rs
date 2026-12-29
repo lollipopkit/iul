@@ -28,51 +28,31 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 /// Take the address space's read lock.
-///
-/// **Private to this module since 2026-09-16**, along with its three
-/// neighbours. They were `pub` for a caller that no longer existed: inside this
-/// tree the only takers are the guards below, and the only thing naming them
-/// from outside was `tests/live_mappings.rs`, which held the write lock by hand
-/// across two address spaces. That test uses [`WriteGuard`] now, so a release
-/// it forgets is a compile error rather than a hang.
-///
-/// Not `#[unsafe(no_mangle)]`: every caller is Rust and names this directly
-/// since 2026-09-06. An export no C reaches is a dependency edge cargo cannot
-/// check and an optimisation barrier -- and this one is on the path the JIT
-/// takes at every quantum boundary.
-///
-/// # Safety
-/// `mem` is live and this thread does not already hold the lock.
-unsafe fn mem_read_lock(mem: *mut ffi::mem) {
-    // SAFETY: the caller's contract.
-    unsafe { locks::wrlock::read_lock(&(*mem).lock) };
+fn mem_read_lock(mem: &ffi::mem) {
+    locks::wrlock::read_lock(&mem.lock);
 }
 
 /// Give the read lock back.
 ///
 /// # Safety
 /// This thread holds it for reading.
-unsafe fn mem_read_unlock(mem: *mut ffi::mem) {
+unsafe fn mem_read_unlock(mem: &ffi::mem) {
     // SAFETY: the caller's contract.
-    unsafe { locks::wrlock::read_unlock(&(*mem).lock) };
+    unsafe { locks::wrlock::read_unlock(&mem.lock) };
 }
 
 /// Take the address space's write lock.
-///
-/// # Safety
-/// `mem` is live and this thread holds neither side.
-unsafe fn mem_write_lock(mem: *mut ffi::mem) {
-    // SAFETY: the caller's contract.
-    unsafe { locks::write_wrlock!(&(*mem).lock) };
+fn mem_write_lock(mem: &ffi::mem) {
+    locks::write_wrlock!(&mem.lock);
 }
 
 /// Give the write lock back.
 ///
 /// # Safety
 /// This thread holds it for writing.
-unsafe fn mem_write_unlock(mem: *mut ffi::mem) {
+unsafe fn mem_write_unlock(mem: &ffi::mem) {
     // SAFETY: the caller's contract.
-    unsafe { locks::wrlock::write_unlock(&(*mem).lock) };
+    unsafe { locks::wrlock::write_unlock(&mem.lock) };
 }
 
 /// The host page size, which may be larger than the guest's -- 16 KB on Apple
@@ -141,10 +121,8 @@ impl<'a> ReadGuard<'a> {
     /// either side of its lock deadlocks, which is a bug and not unsound.
     pub unsafe fn new(mem: *mut ffi::mem) -> ReadGuard<'a> {
         // SAFETY: the caller's contract.
-        unsafe {
-            mem_read_lock(mem);
-            ReadGuard(NonNull::new_unchecked(mem), PhantomData)
-        }
+        mem_read_lock(unsafe { &*mem });
+        ReadGuard(unsafe { NonNull::new_unchecked(mem) }, PhantomData)
     }
 
     /// The address space this guard holds, for the operation that needs it.
@@ -216,8 +194,8 @@ impl<'a> ReadGuard<'a> {
 
 impl Drop for ReadGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: this guard is what holds it.
-        unsafe { mem_read_unlock(self.0.as_ptr()) };
+        // SAFETY: this guard is what holds it, and the address space is live for `'a`.
+        unsafe { mem_read_unlock(self.0.as_ref()) };
     }
 }
 
@@ -247,11 +225,11 @@ impl Drop for ReadGuard<'_> {
 /// This thread holds `mem`'s read lock and no other side of it.
 pub(crate) unsafe fn upgraded<T>(mem: *mut ffi::mem, f: impl FnOnce() -> T) -> T {
     // SAFETY: the caller's contract.
-    unsafe { mem_read_unlock(mem) };
+    let mem_ref = unsafe { &*mem };
+    unsafe { mem_read_unlock(mem_ref) };
     // SAFETY: as above -- `mem` is live, so it is not null.
     let back = Downgrade(unsafe { NonNull::new_unchecked(mem) });
-    // SAFETY: the read lock is down, so this thread holds neither side.
-    unsafe { mem_write_lock(mem) };
+    mem_write_lock(mem_ref);
     let out = f();
     drop(back);
     out
@@ -263,10 +241,9 @@ struct Downgrade(NonNull<ffi::mem>);
 impl Drop for Downgrade {
     fn drop(&mut self) {
         // SAFETY: `upgraded` took the write lock and released the read one.
-        unsafe {
-            mem_write_unlock(self.0.as_ptr());
-            mem_read_lock(self.0.as_ptr());
-        }
+        let mem = unsafe { self.0.as_ref() };
+        unsafe { mem_write_unlock(mem) };
+        mem_read_lock(mem);
     }
 }
 
@@ -291,10 +268,8 @@ impl<'a> WriteGuard<'a> {
     /// As [`ReadGuard::new`].
     pub unsafe fn new(mem: *mut ffi::mem) -> WriteGuard<'a> {
         // SAFETY: the caller's contract.
-        unsafe {
-            mem_write_lock(mem);
-            WriteGuard(NonNull::new_unchecked(mem), PhantomData)
-        }
+        mem_write_lock(unsafe { &*mem });
+        WriteGuard(unsafe { NonNull::new_unchecked(mem) }, PhantomData)
     }
 
     pub fn mem(&self) -> *mut ffi::mem {
@@ -315,7 +290,7 @@ impl<'a> WriteGuard<'a> {
     pub fn without<T>(&mut self, f: impl FnOnce() -> T) -> T {
         // SAFETY: this guard holds the write lock, and `Reacquire` puts it
         // back on both paths out of `f`.
-        unsafe { mem_write_unlock(self.0.as_ptr()) };
+        unsafe { mem_write_unlock(self.0.as_ref()) };
         let reacquire = Reacquire(self.0);
         let out = f();
         drop(reacquire);
@@ -331,14 +306,14 @@ impl Drop for Reacquire {
     fn drop(&mut self) {
         // SAFETY: `WriteGuard::without` released this lock immediately before
         // creating the guard, and no code in the callback owns it.
-        unsafe { mem_write_lock(self.0.as_ptr()) };
+        mem_write_lock(unsafe { self.0.as_ref() });
     }
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
         // SAFETY: this guard is what holds it.
-        unsafe { mem_write_unlock(self.0.as_ptr()) };
+        unsafe { mem_write_unlock(self.0.as_ref()) };
     }
 }
 

@@ -346,22 +346,6 @@ pub fn notify_all(cond: &ffi::cond_t) {
     unsafe { libc::pthread_cond_broadcast(cond.cond()) };
 }
 
-/// The same, as the C symbol.
-///
-/// **Kept because this repository cannot decide it.** `notify` is one of the
-/// five exports `tools/dead-exports.py` reports and does not fail on — the fact
-/// that settles them is which symbols ServerBox links, which is not here. Every
-/// Rust caller goes to [`notify_all`], so this has no in-tree caller and is the
-/// interface or it is nothing.
-///
-/// # Safety
-/// `cond` points at a live `cond_t`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn notify(cond: *mut ffi::cond_t) {
-    // SAFETY: the caller's contract.
-    notify_all(unsafe { &*cond });
-}
-
 /* Six `#[no_mangle]` test doubles were here until 2026-09-09: `task_self`,
  * the sighand lock and signal predicates, `sigqueue_interrupts_a_wait`,
  * `sync_lock` and `sync_unlock`. They existed because a wait asked the signal

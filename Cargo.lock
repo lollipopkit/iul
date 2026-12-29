@@ -1870,18 +1870,23 @@ version = "0.2.1"
 name = "kernel-rwcalls"
 version = "0.2.1"
 dependencies = [
+ "asbestos-gadgets",
  "fs-fdobj",
  "fs-generic",
  "fs-pipecalls",
  "fs-poll",
  "inotify",
+ "iul",
+ "kernel-boot",
  "kernel-copyloop",
  "kernel-errno",
+ "kernel-mmapcalls",
  "kernel-taskview",
  "kernel-usercopy",
  "kernel-v8mute",
  "libc",
  "rwabi",
+ "tmpfs",
  "util-errno",
  "util-strace",
 ]

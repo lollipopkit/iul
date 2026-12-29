@@ -151,8 +151,7 @@ const fn file(name: &'static std::ffi::CStr, show: ShowFn) -> ffi::proc_dir_entr
 /// `dev` was the only one until 2026-09-07, and `netstat -an` in a guest
 /// answered `netstat: /proc/net/tcp: No such file or directory` -- every tool
 /// that lists connections reads the other five.
-#[unsafe(no_mangle)]
-pub static proc_net_children: Children<11> = Children([
+pub(crate) static proc_net_children: Children<11> = Children([
         file(c"arp", crate::net::SHOWS[8].1),
         file(c"dev", Some(crate::net::show_net_dev)),
         file(c"if_inet6", Some(crate::net::show_if_inet6)),
@@ -239,8 +238,7 @@ fn root_readdir(
     })
 }
 
-#[unsafe(no_mangle)]
-pub static proc_root: Entry = Entry(ffi::proc_dir_entry {
+pub(crate) static proc_root: Entry = Entry(ffi::proc_dir_entry {
     mode: libc::S_IFDIR,
     readdir: Some(root_readdir),
     lookup: Some(root_lookup),

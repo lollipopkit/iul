@@ -537,6 +537,9 @@ unsafe fn loads_first(gadget: u64, place: u64) -> bool {
 }
 
 /// The stand-ins for the gadgets have no such instruction, so here they all do.
+///
+/// # Safety
+/// Same signature as the non-test build; no memory is read under `cfg(test)`.
 #[cfg(test)]
 unsafe fn loads_first(_gadget: u64, _place: u64) -> bool {
     true

@@ -511,8 +511,7 @@ fn defaults_unlink(entry: &mut ffi::proc_entry) -> c_int {
 }
 
 /// The entry each name in `.defaults` gets.
-#[unsafe(no_mangle)]
-pub static proc_iul_underlying_defaults_fd: DirEntry = DirEntry(ffi::proc_dir_entry {
+static proc_iul_underlying_defaults_fd: DirEntry = DirEntry(ffi::proc_dir_entry {
     getname: Some(defaults_getname),
     show: Some(underlying_show),
     update: Some(underlying_update),
@@ -521,8 +520,7 @@ pub static proc_iul_underlying_defaults_fd: DirEntry = DirEntry(ffi::proc_dir_en
 });
 
 /// The entry each name in `defaults` gets: a symlink to the one above.
-#[unsafe(no_mangle)]
-pub static proc_iul_defaults_fd: DirEntry = DirEntry(ffi::proc_dir_entry {
+static proc_iul_defaults_fd: DirEntry = DirEntry(ffi::proc_dir_entry {
     mode: libc::S_IFLNK,
     getname: Some(defaults_getname),
     readlink: Some(defaults_readlink),
@@ -612,8 +610,7 @@ fn defaults_readdir(
 const IUL_LEN: usize = 6;
 
 /// In alphabetical order, which is the order `readdir` reports them in.
-#[unsafe(no_mangle)]
-pub static proc_iul_children: Children<IUL_LEN> = Children([
+pub(crate) static proc_iul_children: Children<IUL_LEN> = Children([
         ffi::proc_dir_entry {
             name: Some(c"colors"),
             show: Some(show_colors),

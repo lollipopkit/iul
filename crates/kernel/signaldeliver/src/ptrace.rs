@@ -358,7 +358,11 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     // SAFETY: the caller's contract -- this is `task`'s own thread. `None` is
     // a task on its way out, for which each step below is what the adapters
     // it replaced made it: nothing.
-    let p = unsafe { taskview::ptrace_of(task) };
+    let p = if task.is_null() {
+        None
+    } else {
+        unsafe { (*task).ptrace.as_deref() }
+    };
     if let Some(p) = p {
         p.enter_stop(sig, info);
     }

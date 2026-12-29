@@ -426,7 +426,7 @@ impl ffi::FdOps for RealfsFd {
     }
 
     fn lseek(&self, fd: &ffi::fd, off: i64, whence: c_int) -> i64 {
-        unsafe { dir::realfs_lseek(fd, off, whence) }
+        dir::realfs_lseek(fd, off, whence)
     }
 
     fn readdir(&self, fd: &ffi::fd) -> std::result::Result<Option<ffi::dir_entry>, c_int> {
