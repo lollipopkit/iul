@@ -305,6 +305,57 @@ def stale_allowlist(entries, label):
     return stale
 
 
+# Rust `get_unchecked` / `get_unchecked_mut` sites that bypass slice bounds
+# checks and have been audited. Empty: none exist in `crates/` today.
+RUST_UNCHECKED_OK: dict[tuple[str, str], str] = {}
+
+RUST_UNCHECKED = re.compile(r"\.\s*(get_unchecked(?:_mut)?)\s*\(")
+RUST_FN = re.compile(
+    r"^\s*(?:pub(?:\([\w:]+\))?\s+)?(?:const\s+)?(?:unsafe\s+)?"
+    r"(?:extern\s+\"C\"\s+)?fn\s+(\w+)"
+)
+CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
+COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def rust_unchecked_sites():
+    """Find `.get_unchecked()` / `.get_unchecked_mut()` in non-test Rust code."""
+    found = []
+    scanned_rs = 0
+    for path in sorted(source_files(ROOT / "crates", ".rs")):
+        rel = str(path.relative_to(ROOT))
+        if rel.endswith("tests.rs") or "/tests/" in rel or rel.endswith("build.rs"):
+            continue
+        scanned_rs += 1
+        text = COMMENT.sub(
+            lambda m: re.sub(r"[^\n]", " ", m.group(0)),
+            path.read_text(errors="replace"),
+        )
+        fn, depth, test_depth, pending = "?", 0, None, False
+        for i, line in enumerate(text.split("\n"), 1):
+            if CFG_TEST.search(line):
+                pending = True
+            m = RUST_FN.match(line)
+            if m:
+                fn = m.group(1)
+            if test_depth is None and pending:
+                if "{" in line:
+                    test_depth, pending = depth, False
+                elif ";" in line:
+                    pending = False
+            if test_depth is None:
+                for um in RUST_UNCHECKED.finditer(line):
+                    found.append((rel, i, fn, um.group(1)))
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if test_depth is not None and depth <= test_depth:
+                        test_depth = None
+    return scanned_rs, found
+
+
 def report(quiet):
     findings = []
     scanned = 0
@@ -364,12 +415,21 @@ def report(quiet):
                             f"value passes the upper bound"
                         )
 
+    scanned_rs, rust_sites = rust_unchecked_sites()
+    for rel, line, fn, method in rust_sites:
+        if (rel, fn) in RUST_UNCHECKED_OK:
+            continue
+        findings.append(
+            f"{rel}:{line}: {fn}() calls `.{method}()` — bypasses Rust bounds checking"
+        )
+
     for f in sorted(set(findings)):
         print(f"index-bounds: {f}")
 
     stray = list(stale_allowlist(CHECKED, "CHECKED")) \
         + list(stale_allowlist(UNCHECKED_OK, "UNCHECKED_OK")) \
-        + list(stale_allowlist(TRUNCATION_OK, "TRUNCATION_OK"))
+        + list(stale_allowlist(TRUNCATION_OK, "TRUNCATION_OK")) \
+        + list(stale_allowlist(RUST_UNCHECKED_OK, "RUST_UNCHECKED_OK"))
     for f in stray:
         print(f"stale: {f}")
     for rel, line, fn, dst, size, where in truncating_joins(ROOT):
@@ -384,20 +444,9 @@ def report(quiet):
         print(f"truncation: {f}")
 
     if not findings and not stray and not quiet:
-        # The count is not decoration. This reads C, and by 2026-09-03 the C
-        # was eleven files with no syscall body among them -- so a clean run
-        # says "the C that is left has none of this", which is a much smaller
-        # claim than it reads as. `tools/lock-order.py` and
-        # `tools/init-destroy.py` had emptied out the same way and printed
-        # nothing to say so.
-        #
-        # It is not blind the way those two were: what this finds is an array
-        # indexed out of bounds, and Rust checks that itself. What Rust turns
-        # it into is a panic, which inside an `extern "C"` function is an
-        # abort -- a smaller defect than a corrupted array, and a different
-        # tool's job.
-        print(f"index-bounds: {scanned} C files scanned; no guest-indexed array "
-              "has a loose bound, and no path join discards whether it fit")
+        print(f"index-bounds: {scanned} C files, {scanned_rs} Rust files scanned; "
+              "no guest-indexed array has a loose bound, no unchecked Rust indexing, "
+              "and no path join discards whether it fit")
     return 1 if findings or stray else 0
 
 

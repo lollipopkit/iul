@@ -2,7 +2,6 @@
 
 use std::ffi::{c_char, c_int, c_uint};
 
-use sockabi::guest;
 use strace::strace;
 use usercopy::GuestMem;
 
@@ -340,6 +339,20 @@ fn read_unix_addr(
         }
     };
 
+    // Check host sun_path length before publishing into `unixpeer` so an
+    // overlong socket prefix leaves no stale name/socket_id behind.
+    const SUN_PATH_AT: usize = std::mem::offset_of!(libc::sockaddr_un, sun_path);
+    const SUN_PATH_LEN: usize = size_of::<libc::sockaddr_un>() - SUN_PATH_AT;
+    let host = format!("{}{}.{}", tmp_prefix(), std::process::id(), id);
+    if host.len() >= SUN_PATH_LEN {
+        if let Some(mut names) = names {
+            let taken = std::mem::take(&mut *names);
+            drop(names);
+            drop(taken);
+        }
+        return Err(Errno::ENAMETOOLONG);
+    }
+
     // Linux records the length of the *name*, not the length the caller
     // passed: `unix_bind_bsd` uses `strlen(sun_path) + offsetof + 1`. Almost
     // everything passes `sizeof(struct sockaddr_un)`, so recording that made
@@ -359,7 +372,7 @@ fn read_unix_addr(
         // client in `unix_stream_connect`. A client asking SO_PEERCRED or
         // getpeername before the accept used to be told nobody.
         AddrFor::Connect(sock) => unixpeer::with_table(|t| {
-            let datagram = !matches!(sock.ty(), guest::SOCK_STREAM | guest::SOCK_SEQPACKET);
+            let datagram = !sock.uses_host_stream();
             t.expect_peer(sock.peer(), id as u64, &recorded[..name_len], datagram);
         }),
         AddrFor::Other => {}
@@ -370,12 +383,6 @@ fn read_unix_addr(
     // Built as bytes in the host's own layout: the family where the host's
     // `sockaddr` has it, the path at `sun_path`'s offset, NUL-terminated by
     // the zeroes after it.
-    const SUN_PATH_AT: usize = std::mem::offset_of!(libc::sockaddr_un, sun_path);
-    const SUN_PATH_LEN: usize = size_of::<libc::sockaddr_un>() - SUN_PATH_AT;
-    let host = format!("{}{}.{}", tmp_prefix(), std::process::id(), id);
-    if host.len() >= SUN_PATH_LEN {
-        return Err(Errno::ENAMETOOLONG);
-    }
     let mut bytes = vec![0u8; size_of::<libc::sockaddr_un>()];
     write_family(&mut bytes, libc::AF_UNIX);
     bytes[SUN_PATH_AT..SUN_PATH_AT + host.len()].copy_from_slice(host.as_bytes());

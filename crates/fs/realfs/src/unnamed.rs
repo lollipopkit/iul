@@ -140,24 +140,34 @@ fn clone_or_copy(src: std::os::fd::BorrowedFd<'_>, root: std::os::fd::BorrowedFd
     if e != libc::ENOTSUP && e != libc::EXDEV {
         return Err(kernel_errno::raised(e));
     }
+    // Create with 0o600 first so copying succeeds even when `mode` is read-only
+    // (e.g. 0o400) and unlink `dst` if any copy or chmod step fails.
     let out = rustix::fs::openat(
         root,
         dst,
         rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL | rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::from_raw_mode(mode),
+        rustix::fs::Mode::from_raw_mode(0o600),
     )
     .map_err(rx_err)?;
-    let mut buf = vec![0u8; 1 << 16];
-    let mut off = 0u64;
-    loop {
-        let n = rustix::io::pread(src, &mut buf, off).map_err(rx_err)?;
-        if n == 0 {
-            return Ok(());
+    let copy = (|| -> Result<(), c_int> {
+        let mut buf = vec![0u8; 1 << 16];
+        let mut off = 0u64;
+        loop {
+            let n = rustix::io::pread(src, &mut buf, off).map_err(rx_err)?;
+            if n == 0 {
+                break;
+            }
+            let mut done = 0;
+            while done < n {
+                done += rustix::io::pwrite(out.as_fd(), &buf[done..n], off + done as u64).map_err(rx_err)?;
+            }
+            off += n as u64;
         }
-        let mut done = 0;
-        while done < n {
-            done += rustix::io::pwrite(out.as_fd(), &buf[done..n], off + done as u64).map_err(rx_err)?;
-        }
-        off += n as u64;
+        rustix::fs::fchmod(out.as_fd(), rustix::fs::Mode::from_raw_mode(mode)).map_err(rx_err)?;
+        Ok(())
+    })();
+    if copy.is_err() {
+        let _ = rustix::fs::unlinkat(root, dst, rustix::fs::AtFlags::empty());
     }
+    copy
 }

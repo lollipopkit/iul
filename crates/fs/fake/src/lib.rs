@@ -440,7 +440,7 @@ fn root(mount: &ffi::mount) -> Result<std::os::fd::BorrowedFd<'_>, c_int> {
 
 /// A failed host call's errno as the guest's, with the `SIGPIPE` that goes
 /// with `EPIPE`.
-fn rx_err(e: rustix::io::Errno) -> c_int {
+pub(crate) fn rx_err(e: rustix::io::Errno) -> c_int {
     kernel_errno::raised(e.raw_os_error())
 }
 

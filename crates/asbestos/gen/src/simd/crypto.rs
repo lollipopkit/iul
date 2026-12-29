@@ -45,10 +45,13 @@ pub(crate) fn emit_xar(g: &mut Gen, rd: u32, rn: u32, rm: u32, imm: u32) {
         return;
     }
     let packed = u16::from_le_bytes([(-(r as i8)) as u8, (64 - r) as u8]);
+    let (first, second) = g.either_vfirst(slot::vector(rn), slot::vector(rm));
+    let dest = slot::vector(rd);
     g.start(
         gadget_vector_xar,
-        slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, packed),
+        slot::ops(first, second / 2, dest / 2, packed),
     );
+    g.left_in_vvalue(Some(dest));
 }
 
 /// `TBL` and `TBX` over two to four registers: by which, how many and `Q`.
@@ -90,16 +93,20 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             return Some(DECODED);
         }
         let gadget = TABLE[op as usize][len as usize - 1][q as usize];
-        g.start(gadget, slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, 0));
+        let dest = slot::vector(rd);
+        g.start(gadget, slot::ops(slot::vector(rn), slot::vector(rm) / 2, dest / 2, 0));
+        g.left_in_vvalue(Some(dest));
         return Some(DECODED);
     }
 
     // Inline ARMv8.0-A SHA-3: RAX1.
     if insn & 0xffe0_fc00 == 0xce60_8c00 {
+        let dest = slot::vector(rd);
         g.start(
             gadget_vector_rax1,
-            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, 0),
+            slot::ops(slot::vector(rn), slot::vector(rm) / 2, dest / 2, 0),
         );
+        g.left_in_vvalue(Some(dest));
         return Some(DECODED);
     }
 
@@ -118,18 +125,23 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
     // EOR3 and BCAX, the two four-register SHA-3 instructions, inline in ARMv8.0-A.
     if insn & 0xffe0_8000 == 0xce00_0000 {
         let ra = (insn >> 10) & 0x1f;
+        let (first, second) = g.either_vfirst(slot::vector(rn), slot::vector(rm));
+        let dest = slot::vector(rd);
         g.start(
             gadget_vector_eor3,
-            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, (slot::vector(ra) / 16) as u16),
+            slot::ops(first, second / 2, dest / 2, (slot::vector(ra) / 16) as u16),
         );
+        g.left_in_vvalue(Some(dest));
         return Some(DECODED);
     }
     if insn & 0xffe0_8000 == 0xce20_0000 {
         let ra = (insn >> 10) & 0x1f;
+        let dest = slot::vector(rd);
         g.start(
             gadget_vector_bcax,
-            slot::ops(slot::vector(rn), slot::vector(rm) / 2, slot::vector(rd) / 2, (slot::vector(ra) / 16) as u16),
+            slot::ops(slot::vector(rn), slot::vector(rm) / 2, dest / 2, (slot::vector(ra) / 16) as u16),
         );
+        g.left_in_vvalue(Some(dest));
         return Some(DECODED);
     }
 

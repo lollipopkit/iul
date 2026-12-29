@@ -449,3 +449,99 @@ impl Ptrace {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_resets_stale_state_and_tracks_options() {
+        let p = Ptrace::new();
+        assert!(!p.is_traced());
+        assert!(!p.stops_at_syscalls());
+        assert_eq!(p.syscallno(), -1);
+
+        p.attach(true, ffi::PTRACE_O_TRACESYSGOOD_);
+        assert!(p.is_traced());
+        assert_eq!(p.inherited(), (true, ffi::PTRACE_O_TRACESYSGOOD_));
+        assert_eq!(p.options(), ffi::PTRACE_O_TRACESYSGOOD_);
+
+        // Mutate state, then re-attach with fresh options: stale fields must clear.
+        assert!(p.enter_syscall_stop());
+        p.set_stops_at_syscalls(true);
+        p.request_trap();
+        p.release_from(7);
+        p.attach(false, 0);
+        assert!(p.is_traced());
+        assert!(!p.stops_at_syscalls());
+        assert!(!p.trap_pending());
+        assert!(p.owes_group_stop(7));
+        assert_eq!(p.inherited(), (false, 0));
+        assert!(!p.is_listening());
+        assert!(p.enter_syscall_stop(), "re-attach must start on syscall entry");
+    }
+
+    #[test]
+    fn syscall_stop_toggles_entry_exit_and_honors_tracesysgood() {
+        let p = Ptrace::new();
+        p.attach(false, 0);
+        assert!(p.enter_syscall_stop());
+        assert_eq!(p.stop_signal(), ffi::SIGTRAP_ as c_int);
+        assert!(!p.enter_syscall_stop());
+        assert_eq!(p.stop_signal(), ffi::SIGTRAP_ as c_int);
+
+        p.leave_syscall_pairing();
+        p.lock().options = ffi::PTRACE_O_TRACESYSGOOD_;
+        assert!(p.enter_syscall_stop());
+        assert_eq!(p.stop_signal(), ffi::SIGTRAP_ as c_int | 0x80);
+    }
+
+    #[test]
+    fn event_arming_and_stop_report_consumption() {
+        let p = Ptrace::new();
+        p.attach(false, ffi::PTRACE_O_TRACEEXEC_);
+        assert!(!p.arm_event(ffi::PTRACE_EVENT_EXIT_ as c_int, ffi::PTRACE_O_TRACEEXIT_, 99));
+        assert!(p.arm_event(ffi::PTRACE_EVENT_EXEC_ as c_int, ffi::PTRACE_O_TRACEEXEC_, 4242));
+        assert_eq!(p.lock().event_msg, 4242);
+
+        let info = ffi::siginfo_::new(ffi::SIGTRAP_ as c_int, 0);
+        p.enter_stop(ffi::SIGTRAP_ as c_int, &info);
+        let expected_sig = (ffi::SIGTRAP_ as c_int) | ((ffi::PTRACE_EVENT_EXEC_ as c_int) << 8);
+        assert_eq!(p.stop_signal(), expected_sig);
+        let expected_status = ((expected_sig as u32) << 8) | 0x7f;
+        assert_eq!(p.take_stop_report(true), Some(expected_status), "WNOWAIT peeks");
+        assert_eq!(p.take_stop_report(false), Some(expected_status), "wait consumes once");
+        assert_eq!(p.take_stop_report(false), None);
+
+        // Pending event was consumed: subsequent SIGTRAP must not carry it.
+        p.enter_stop(ffi::SIGTRAP_ as c_int, &info);
+        assert_eq!(p.stop_signal(), ffi::SIGTRAP_ as c_int);
+    }
+
+    #[test]
+    fn group_stop_trap_and_detach_on_tracer_exit() {
+        let p = Ptrace::new();
+        assert!(!p.detach_on_tracer_exit());
+
+        p.attach(true, 0);
+        assert!(p.owes_group_stop(1));
+        p.release_from(1);
+        assert!(!p.owes_group_stop(1));
+        assert!(p.owes_group_stop(2));
+
+        p.enter_group_stop(19, None);
+        assert!(!p.lock().has_info);
+        p.request_trap();
+        assert!(p.trap_pending());
+        assert!(p.take_trap());
+        assert!(!p.take_trap());
+
+        p.set_stops_at_syscalls(true);
+        p.lock().resume_signal = 15;
+        assert!(p.detach_on_tracer_exit());
+        assert!(!p.is_traced());
+        assert!(!p.stops_at_syscalls());
+        assert_eq!(p.take_resume_signal(), 0);
+        assert!(!p.lock().stopped);
+    }
+}

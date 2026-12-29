@@ -102,6 +102,16 @@ RUST_PAIRS = {
 RUST_CALL = (r"\b{}\s*\(\s*&raw\s+mut\s+\(?\*?\(?[\w\.]*?(\w+)\)?\)?"
              r"\s*\.\s*(?:\w+\s*\.\s*)*(\w+)\s*\)")
 
+# RAII synchronisation primitives owned by `crates/util/synctypes`: every one
+# must carry `impl Drop` so Rust destroys it automatically, and no crate may
+# suppress its `Drop` inside `ManuallyDrop` or `MaybeUninit`.
+RAII_SYNC_TYPES = ("lock_t", "cond_t", "wrlock_t")
+RAW_PTHREAD_INIT = re.compile(r"\bpthread_(mutex|cond|rwlock)_init\s*\(")
+RAW_PTHREAD_DESTROY = re.compile(r"\bpthread_(mutex|cond|rwlock)_destroy\s*\(")
+SUPPRESSED_DROP = re.compile(
+    r"\b(?:ManuallyDrop|MaybeUninit)\s*<\s*(?:[\w:]+::)?(?:lock_t|cond_t|wrlock_t)\b"
+)
+
 
 
 # Directories with no source of ours in them. Pruned during the walk rather
@@ -194,10 +204,25 @@ def main():
     # receiver would report a field as unpaired because it was spelled twice.
     # Two structs in one crate sharing a field name would collide, which hides a
     # finding rather than inventing one.
+    # Verify RAII sync types in `crates/util/synctypes` still implement `Drop`,
+    # and scan `crates/` for raw `pthread_*_init` without `*_destroy` or
+    # `ManuallyDrop`/`MaybeUninit` suppressing sync primitive destruction.
+    synctypes_src = root / "crates/util/synctypes/src/lib.rs"
+    synctypes_text = blank_comments(synctypes_src.read_text(errors="ignore"))
+    raii_findings = []
+    for ty in RAII_SYNC_TYPES:
+        if not re.search(rf"\bimpl\s+Drop\s+for\s+{ty}\b", synctypes_text):
+            raii_findings.append(
+                f"MISSING_DROP crates/util/synctypes/src/lib.rs: `{ty}` has no `impl Drop`"
+            )
+
+    raw_pthread = {}
+    scanned_rs = 0
     for path in walk_sources(root / "crates", (".rs",)):
         rel = str(path.relative_to(root))
         if rel.endswith("build.rs") or "teststub" in rel:
             continue
+        scanned_rs += 1
         text = blank_comments(path.read_text(errors="ignore"))
         crate = rel.split("/src/")[0].split("/")[-1]
         for init, destroy in RUST_PAIRS.items():
@@ -208,6 +233,24 @@ def main():
                     key = (f"crate {crate}", field)
                     seen.setdefault(key, {"init": [], "destroy": []})
                     seen[key][kind].append((rel, line))
+        for m in RAW_PTHREAD_INIT.finditer(text):
+            line = text[:m.start()].count("\n") + 1
+            raw_pthread.setdefault((crate, m.group(1)), {"init": [], "destroy": []})["init"].append((rel, line))
+        for m in RAW_PTHREAD_DESTROY.finditer(text):
+            line = text[:m.start()].count("\n") + 1
+            raw_pthread.setdefault((crate, m.group(1)), {"init": [], "destroy": []})["destroy"].append((rel, line))
+        if not rel.endswith("tests.rs") and "/tests/" not in rel:
+            for m in SUPPRESSED_DROP.finditer(text):
+                line = text[:m.start()].count("\n") + 1
+                raii_findings.append(
+                    f"SUPPRESSED_DROP {rel}:{line}: `{m.group(0)}` suppresses sync Drop"
+                )
+    for (crate, kind), where in sorted(raw_pthread.items()):
+        if where["init"] and not where["destroy"]:
+            at = ", ".join(f"{f}:{n}" for f, n in where["init"][:3])
+            raii_findings.append(
+                f"UNPAIRED crate {crate}: `pthread_{kind}_init` at {at} has no `pthread_{kind}_destroy`"
+            )
 
     findings = []
     for (owner, field), where in sorted(seen.items()):
@@ -224,15 +267,18 @@ def main():
         at = ", ".join(f"{f}:{n}" for f, n in inits[:3])
         print(f"UNPAIRED {owner}: `{field}` is initialised at {at} "
               f"and destroyed nowhere")
+    for rf in raii_findings:
+        print(rf)
     if not quiet:
-        print(f"{len(seen)} struct fields, {len(findings)} initialised and "
-              f"never destroyed; {skipped_global} globals skipped")
+        print(f"{len(seen)} manual struct fields, {len(RAII_SYNC_TYPES)} RAII sync types, "
+              f"{scanned_rs} Rust files scanned; {len(findings) + len(raii_findings)} issues; "
+              f"{skipped_global} globals skipped")
         # A receiver whose type could not be read is a blind spot, not a pass.
         # Reported so a run that finds nothing is not mistaken for a clean one.
         for rel, line, recv, field in unknown_type:
             print(f"unread   {rel}:{line}: `{recv}` is not a struct this could "
                   f"resolve, so `{field}` was not checked")
-    if findings:
+    if findings or raii_findings:
         print("Each one is a question: is it destroyed through an alias this "
               "cannot see? If so, add it to DESTROYED_ELSEWHERE with the "
               "reason. If not, the free that follows is what a still-parked "

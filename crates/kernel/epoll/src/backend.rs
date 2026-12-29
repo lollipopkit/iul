@@ -315,6 +315,6 @@ impl Backend {
 
     pub(crate) fn drain_notify(&self) {
         let mut bytes = [0u8; 64];
-        while matches!(rustix::io::read(&self.notify_read, &mut bytes), Ok(n) if n > 0) {}
+        while matches!(rustix::io::read(&self.notify_read, &mut bytes), Ok(n) if n == bytes.len()) {}
     }
 }

@@ -413,8 +413,7 @@ pub fn sys_ppoll(
         if GuestMem.read(timeout_addr, &mut b) != 0 {
             return Err(Errno::EFAULT);
         }
-        let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-        let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
+        let (sec, nsec) = timeabi::decode_timespec(&b);
         // This was `sec * 1000 + nsec / 1000000` on unchecked input, which got
         // two things wrong. `{-1, 0}` came out as -1000, and a negative timeout
         // means *wait for ever* to poll -- so a guest asking for a negative

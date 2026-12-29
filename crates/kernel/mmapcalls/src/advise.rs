@@ -125,10 +125,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
     // hold so concurrent `mseal` or `mlock` cannot slip between check and apply.
     if advice_writes_mappings(advice) {
         let mut guard = mem_write();
-        let refused = guard
-            .extents(first, pages)
-            .find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
-        let covered = guard.covered(first, pages);
+        let (refused, covered) = scan_madvise(guard.space(), first, pages, advice);
         let end = refused.map_or(first + pages, |(at, _)| at);
         if end > first {
             apply_locked(&mut guard, first, end - first, advice)?;
@@ -140,10 +137,7 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
         };
     }
     let mut held = mem_read();
-    let refused = held
-        .extents(first, pages)
-        .find_map(|x| refusal(advice, x.flags).map(|e| (x.start, e)));
-    let covered = held.covered(first, pages);
+    let (refused, covered) = scan_madvise(held.space(), first, pages, advice);
     let end = refused.map_or(first + pages, |(at, _)| at);
     if end > first && advice == MADV_REMOVE {
         held.zero_shared(first, end - first)?;
@@ -153,6 +147,24 @@ pub fn sys_madvise(addr: u64, len: u64, advice: c_uint) -> Result<(), Errno> {
         None if !covered => Err(Errno::ENOMEM),
         None => Ok(()),
     }
+}
+
+/// Scan `extents(first, pages)` in a single pass to find both the first refusal
+/// (if any) and whether the entire range is covered without holes.
+fn scan_madvise(space: pagetable::Space<'_>, first: u64, pages: u64, advice: c_uint) -> (Option<(u64, Errno)>, bool) {
+    let mut expect = first;
+    let mut covered = true;
+    for x in space.extents(first, pages) {
+        if x.start != expect {
+            covered = false;
+        }
+        if let Some(e) = refusal(advice, x.flags) {
+            return (Some((x.start, e)), covered);
+        }
+        expect = x.end();
+    }
+    covered &= first.checked_add(pages).is_some_and(|end| expect == end);
+    (None, covered)
 }
 
 fn advice_writes_mappings(advice: c_uint) -> bool {

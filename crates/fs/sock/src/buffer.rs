@@ -47,7 +47,7 @@ use crate::{
 /// check as live code is what a translation does and a rewrite must not.
 pub(crate) fn send_flags(sock: &Sock<'_>, flags: c_int) -> c_int {
     let mut real = to_real_flags(flags);
-    if sock.ty() == guest::SOCK_STREAM {
+    if sock.uses_host_stream() {
         real &= !libc::MSG_EOR;
     }
     real

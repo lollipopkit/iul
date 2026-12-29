@@ -113,7 +113,7 @@ impl SpaceMut<'_> {
     /// Remove or split reservations in `[start, start + pages)`, refunding
     /// any promised anonymous budget (including any split tail dropped on OOM).
     pub(crate) fn remove_reservations(&mut self, start: u64, pages: u64) {
-        if pages == 0 {
+        if pages == 0 || !self.space().has_reservation(start, start.saturating_add(pages)) {
             return;
         }
         anonbudget::anon_pages_sub(self.space().promised(start, pages));

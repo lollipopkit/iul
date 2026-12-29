@@ -207,12 +207,14 @@ fn access(size: u32, v: u32, opc: u32) -> (&'static Access, u32) {
 enum Moved {
     Loaded(u64),
     Stored(u64),
-    Vector(u64),
+    VectorLoad(u64),
+    VectorStore(u64),
 }
 
 fn moved(v: u32, load: bool, rt: u32) -> Moved {
     match (v, load) {
-        (1, _) => Moved::Vector(slot::vector(rt)),
+        (1, true) => Moved::VectorLoad(slot::vector(rt)),
+        (1, false) => Moved::VectorStore(slot::vector(rt)),
         (_, true) => Moved::Loaded(slot::dest(rt)),
         (_, false) => Moved::Stored(slot::source(rt)),
     }
@@ -226,7 +228,7 @@ impl Moved {
             Moved::Loaded(place) => slot::ops(base, index, place, offset),
             Moved::Stored(place) => slot::ops(place, index, base, offset),
             // In sixteens, where the others are in eights.
-            Moved::Vector(place) => slot::ops(base, index, place / 2, offset),
+            Moved::VectorLoad(place) | Moved::VectorStore(place) => slot::ops(base, index, place / 2, offset),
         }
     }
 
@@ -235,9 +237,17 @@ impl Moved {
     fn left(self, base: u64, writeback: bool) -> Option<u64> {
         let place = match self {
             Moved::Loaded(place) | Moved::Stored(place) => place,
-            Moved::Vector(_) => base,
+            Moved::VectorLoad(_) | Moved::VectorStore(_) => base,
         };
         (!writeback || place != base).then_some(place)
+    }
+
+    /// Which vector place `q0` holds after the access (loads only).
+    fn vleft(self) -> Option<u64> {
+        match self {
+            Moved::VectorLoad(place) => Some(place),
+            _ => None,
+        }
     }
 }
 
@@ -258,6 +268,7 @@ impl Gen<'_, '_> {
         };
         self.start(access.offset[mode as usize], moved.ops(at, 0, offset as u16));
         self.left_in_value(moved.left(at, mode != Mode::Offset));
+        self.left_in_vvalue(moved.vleft());
     }
 
     /// The address `rn` is, for an access that is a call: into `_addr`.

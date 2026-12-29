@@ -148,7 +148,16 @@ fn test_bit(insn: u32) -> u16 {
 /// chained at all. What a call returns to can.
 fn branch_reg(g: &mut Gen, insn: u32) -> c_int {
     let opc = (insn >> 21) & 0xf;
+    let op2 = (insn >> 16) & 0x1f;
+    let op3 = (insn >> 10) & 0x3f;
     let rn = (insn >> 5) & 0x1f;
+    let op4 = insn & 0x1f;
+    // Plain `BR`/`BLR`/`RET` require `op2 == 0x1f`, `op3 == 0`, `op4 == 0`;
+    // anything else (e.g. FEAT_PAuth `BRAA`/`BLRAA`/`RETAA`, or reserved
+    // encodings) is undefined when PAuth is not implemented.
+    if op2 != 0x1f || op3 != 0 || op4 != 0 {
+        return g.undefined();
+    }
     match opc {
         1 => {
             g.gadget(gadget_branch_link_reg);
@@ -262,5 +271,15 @@ mod tests {
             !can(0x100_0100, 0x100_0200, 0x1000, FOLLOW_LIMIT),
             "and the depth is bounded"
         );
+    }
+
+    #[test]
+    fn non_canonical_branch_reg_encodings_are_undefined() {
+        let (undef, _) = compiled(0x0000_0000);
+        // RETAA (0xd65f0bff), BRAAZ x8 (0xd61f0900), wrong op2 (0xd61e0100), non-zero op4 (0xd61f0101)
+        for insn in [0xd65f_0bffu32, 0xd61f_0900, 0xd61e_0100, 0xd61f_0101] {
+            let (code, _) = compiled(insn);
+            assert_eq!(code, undef, "{insn:#x} must decode as undefined");
+        }
     }
 }

@@ -311,47 +311,23 @@ pub fn sys_timerfd_settime(
         }
     }
 
-    // Arming again throws away an expiry that has already happened. Nothing did
-    // this, so an event loop that rescheduled a timer -- arm, miss the fire,
-    // arm again for later -- was handed the old expiry the moment it read, and
-    // acted on a deadline that had been replaced. `evfd_probe` measures it:
-    // `EAGAIN` on a real kernel, a stale count of 1 here.
-    //
-    // **Before `timer_set`, not after**, and the first version had it after "so
-    // that a `timer_set` which fails leaves the descriptor as it was". That
-    // ordering has a window: between arming and clearing, the timer this call
-    // just armed can *fire*, and then the clear throws away an expiry that
-    // belongs to the new deadline rather than the old one. A reader blocked on
-    // the descriptor then waits for ever.
-    //
-    // The window needs a preemption longer than the timer between two adjacent
-    // lines, so it is not something a loop can be made to hit -- 400 rounds of
-    // a one-millisecond timer with the wrong order do not reproduce it. It is a
-    // defect by inspection rather than by measurement, and it is fixed on that
-    // basis: clearing first has no window at all, because every fire after this
-    // point belongs to the timer just armed. The cost is that a `timer_set`
-    // which fails has already discarded the old count, and everything that can
-    // make it fail is checked above.
-    //
-    // The `timerfd` guest test hung once in a loaded suite run on the day this
-    // was written. This ordering is the only candidate anybody has, and it was
-    // **not** shown to be the cause; see the changelog.
-    this.state.rearm();
-
+    // Serialize re-arming under `fd->lock` and bind the count reset to the
+    // monotonic generation returned by `timer_set_gen`. A callback from an
+    // earlier generation that was already in flight is dropped by `fire_gen`,
+    // while a fast callback from the newly armed generation that races ahead
+    // of `commit_rearm` is preserved rather than discarded.
     let mut old_spec = util_timer::Spec::default();
     let timer = this.timer;
-    let err = {
+    let notify = {
         let _guard = fs_fdobj::FdGuard::new(fd);
-        util_timer::timer_set(timer, spec, Some(&mut old_spec))
+        let armed = util_timer::timer_set_gen(timer, spec, Some(&mut old_spec))
+            .map_err(Errno::from_negative_or_eio)?;
+        let notify = this.state.commit_rearm(armed, due_now);
+        this.settime_flags.store(flags as u32, std::sync::atomic::Ordering::Relaxed);
+        notify
     };
-    if err < 0 {
-        return Err(Errno::from_negative_or_eio(err));
-    }
-    this.settime_flags.store(flags as u32, std::sync::atomic::Ordering::Relaxed);
-    // After the re-arm above, which discards the old count, and after
-    // `timer_set`, which armed only what comes *after* now.
-    if due_now > 0 {
-        this.state.fire_n(due_now);
+    if notify {
+        this.state.wake_read_pollers();
     }
 
     if old_value_addr != 0 {

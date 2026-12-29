@@ -90,3 +90,24 @@ fn strict_mode_is_one_way_and_excludes_a_filter() {
     assert_eq!(s.install(f), Err(Errno::EINVAL));
     assert!(strict_allows(63) && strict_allows(139) && !strict_allows(94));
 }
+
+#[test]
+fn return_preserves_linux_check_load_and_stores_behaviour() {
+    // Linux `net/core/filter.c`'s `check_load_and_stores` does NOT reset
+    // `memvalid` on `BPF_RET`, so an uninitialized `M[0]` before a `RET` still
+    // rejects a subsequent `LD M[0]` even when the fallthrough is unreachable.
+    const ST: u16 = 0x02;
+    const LD_MEM: u16 = 0x60;
+    const JA: u16 = 0x05;
+    const RET_A: u16 = 0x16;
+    let prog = [
+        i(JEQ_K, 2, 0, 0),
+        i(ST, 0, 0, 0),
+        i(JA, 0, 0, 2),
+        i(RET_K, 0, 0, ret::ALLOW),
+        i(RET_K, 0, 0, ret::ALLOW),
+        i(LD_MEM, 0, 0, 0),
+        i(RET_A, 0, 0, 0),
+    ];
+    assert_eq!(validate(&prog).err(), Some(Errno::EINVAL));
+}

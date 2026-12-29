@@ -60,8 +60,9 @@ NAME(fiber_enter):
 
     // _tlb needs to point to TLB_entries
     add _tlb, x2, #TLB_entries
-    // Cache block_cache, ret_cache and invalidate_gen pointers for branches/returns
+    // Cache block_cache, block_cache_gen, ret_cache and invalidate_gen for branches/returns
     add _bcache, _tlb, #(TLB_block_cache - TLB_entries)
+    ldur _bcgen, [_tlb, #(TLB_block_cache_gen - TLB_entries)]
     ldr _invgen, [x1, #LOCAL_invalidate_gen]
     ldr _rcache, [x1, #LOCAL_ret_cache]
 

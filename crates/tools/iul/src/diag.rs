@@ -3,7 +3,7 @@
 //! Everything they print is `crates/asbestos/diag`'s; what is here is when to
 //! ask for it, which is a property of *this* program rather than of the engine.
 
-use asbestos_diag::{dump_pc_hist, dump_pc_trace, dump_wx_stats};
+use asbestos_diag::{dump_dispatch_stats, dump_pc_hist, dump_pc_trace, dump_wx_stats};
 use pagetable::fault::mem_watch_peek32_mem;
 
 use crate::dump_gadget_profile_if_built;
@@ -29,12 +29,16 @@ pub(crate) unsafe fn install_exit_dumps() {
     extern "C" fn wx_stats() {
         dump_wx_stats()
     }
+    extern "C" fn dispatch_stats() {
+        dump_dispatch_stats()
+    }
     extern "C" fn gadget_profile() {
         dump_gadget_profile_if_built()
     }
     unsafe {
         libc::atexit(pc_hist);
         libc::atexit(wx_stats);
+        libc::atexit(dispatch_stats);
         // Unconditional: the build flag gates whether the ring exists, which
         // is `asbestos/asbestos.c`'s business, not the call's.
         libc::atexit(gadget_profile);
@@ -105,10 +109,7 @@ pub(crate) unsafe fn install_sigterm_dump() {
 /// makes no guest store slower, so it cannot scare a timing-sensitive race
 /// away. It is what was left when the watchpoint's own overhead turned out to
 /// hide the thing being looked for.
-///
-/// # Safety
-/// Called from `main` before any thread exists.
-pub(crate) unsafe fn start_poller() {
+pub(crate) fn start_poller() {
     let addr = util_iulenv::poll_addr();
     if addr == 0 {
         return;

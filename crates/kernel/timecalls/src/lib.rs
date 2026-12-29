@@ -444,7 +444,7 @@ pub fn sys_settimeofday(tv: u64, tz: u64) -> Result<(), Errno> {
         if !(0..=timeabi::USEC_PER_SEC).contains(&usec) {
             return Err(Errno::EINVAL);
         }
-        Some((sec, usec * timeabi::NSEC_PER_USEC))
+        Some((sec, usec.saturating_mul(timeabi::NSEC_PER_USEC)))
     };
     if tz != 0 {
         let mut b = [0u8; 8];

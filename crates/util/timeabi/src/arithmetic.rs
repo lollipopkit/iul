@@ -2,6 +2,26 @@
 
 use crate::{NSEC_PER_SEC, NSEC_PER_USEC, USEC_PER_SEC};
 
+/// Decode a 16-byte little-endian guest `struct timespec` (or `timeval`)
+/// into `(sec, nsec)`.
+#[inline]
+pub fn decode_timespec(raw: &[u8; 16]) -> (i64, i64) {
+    (
+        i64::from_le_bytes(raw[..8].try_into().unwrap()),
+        i64::from_le_bytes(raw[8..].try_into().unwrap()),
+    )
+}
+
+/// Encode `(sec, nsec)` into a 16-byte little-endian guest `struct timespec`
+/// (or `timeval`).
+#[inline]
+pub fn encode_timespec(sec: i64, nsec: i64) -> [u8; 16] {
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&sec.to_le_bytes());
+    raw[8..].copy_from_slice(&nsec.to_le_bytes());
+    raw
+}
+
 /// Convert a non-negative host `timespec` to nanoseconds without wrapping.
 ///
 /// Host monotonic clocks are non-negative, and a value past the range of a

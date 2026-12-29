@@ -23,7 +23,7 @@
 use kernel_errno::guest::{EINVAL, ELOOP};
 use libc::c_int;
 use pollset::Watchers;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod backend;
@@ -147,6 +147,9 @@ pub struct Epoll {
     /// Mirrors `Core::host_watched_count()`, updated whenever `CoreGuard` drops
     /// so immediate waits on virtual-only epoll sets skip the host `kevent64`.
     host_watched: AtomicUsize,
+    /// Mirrors `Core::has_socket()`, updated whenever `CoreGuard` drops so
+    /// blocking `epoll_wait` checks socket presence without locking `core`.
+    has_socket: AtomicBool,
     /// `EPIOCSPARAMS`' three values, packed by [`BusyPoll::pack`]. An atomic
     /// rather than a field of `Core`: nothing else reads them, and a set and a
     /// get race only with each other.
@@ -242,6 +245,9 @@ impl Drop for CoreGuard<'_> {
         self.epoll
             .host_watched
             .store(self.guard.host_watched_count(), Ordering::Release);
+        self.epoll
+            .has_socket
+            .store(self.guard.has_socket(), Ordering::Release);
     }
 }
 

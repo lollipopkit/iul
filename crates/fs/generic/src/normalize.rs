@@ -122,6 +122,32 @@ pub fn resolve_scoped(
         return Err(EXDEV);
     }
 
+    let from_root = absolute && !scope.in_root;
+    // Fast path for non-chrooted tasks whose root is already known to be `/`:
+    // avoids locking `FsInfo` and retaining/dropping `pwd` and `root` on every
+    // absolute path or explicit-`dirfd` syscall.
+    if taskview::with_current_fs(fsinfo::FsInfo::is_root_top) == Some(true) {
+        if from_root {
+            let resolved = path::normalize_scoped(Some(b"/"), b"/", input, flags, scope)?;
+            debug_assert!(is_normalized(&resolved.path));
+            return Ok(resolved);
+        }
+        if let ffi::At::Fd(fd) = at {
+            let mut at_buf = ScratchPath::take();
+            let err = crate::generic_getpath(fd, at_buf.as_mut());
+            if err < 0 {
+                return Err(err);
+            }
+            let at_slice = at_buf.terminated();
+            let root_slice = if scope.in_root { at_slice } else { b"/".as_slice() };
+            debug_assert!(is_normalized(at_slice));
+            debug_assert!(is_normalized(root_slice));
+            let resolved = path::normalize_scoped(Some(at_slice), root_slice, input, flags, scope)?;
+            debug_assert!(is_normalized(&resolved.path));
+            return Ok(resolved);
+        }
+    }
+
     // Both under one hold, and retained before it is dropped. No task, no
     // context: an embedder resolving a path before its first process exists
     // gets neither, which the `None` arms below answer.
@@ -135,7 +161,6 @@ pub fn resolve_scoped(
     // descriptor the caller named. `None` here is "there is no such
     // directory", which the `if let Some` below is what used to be a null
     // test.
-    let from_root = absolute && !scope.in_root;
     let at: Option<&ffi::fd> = if from_root {
         bases.root.as_deref()
     } else {

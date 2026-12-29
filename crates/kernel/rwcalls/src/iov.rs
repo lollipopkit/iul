@@ -147,7 +147,10 @@ pub(crate) fn gather_prefix(vectors: &[Vector], buf: &mut [u8]) -> usize {
                 return got;
             }
             got += chunk;
-            at += chunk as u64;
+            let Some(next) = at.checked_add(chunk as u64) else {
+                return got;
+            };
+            at = next;
             left -= chunk;
         }
         if got == buf.len() {
@@ -180,7 +183,8 @@ pub(crate) fn gather(
             continue;
         }
         let chunk = (v.len - skip).min(max - got);
-        if GuestMem.read(v.base + skip as u64, &mut buf[got..got + chunk]) != 0 {
+        let src = v.base.checked_add(skip as u64).ok_or(Errno::EFAULT)?;
+        if GuestMem.read(src, &mut buf[got..got + chunk]) != 0 {
             return Err(Errno::EFAULT);
         }
         skip = 0;

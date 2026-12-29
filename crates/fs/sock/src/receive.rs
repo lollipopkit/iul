@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use rustix::io::Errno as HostErrno;
 use rustix::net::sockopt::Timeout;
-use sockabi::guest;
 use util_hostsig::For;
 
 use crate::wait::Wait;
@@ -57,10 +56,11 @@ pub(crate) fn receive(
         return urgent(sock, bufs, ask.flags & libc::MSG_PEEK != 0).map(|got| (got, Vec::new()));
     }
     let ask = Ask { control: ask.control || sock.is_unix(), ..ask };
-    let stream = sock.ty() == guest::SOCK_STREAM;
+    let host_stream = sock.uses_host_stream();
+    let guest_stream = sock.ty() == crate::guest::SOCK_STREAM;
     let urgent_gen = if sock.is_tcp() { sock.state().urgent.held_gen() } else { 0 };
-    let got = collect(sock.real()?, stream, sock.nonblocking(), bufs, ask)?;
-    if sock.is_unix() && !stream && ask.flags & libc::MSG_PEEK == 0 {
+    let got = collect(sock.real()?, host_stream, guest_stream, sock.nonblocking(), bufs, ask)?;
+    if sock.is_unix() && !host_stream && ask.flags & libc::MSG_PEEK == 0 {
         // There is room for a sender that found none.
         for then in unixpeer::with_table(|t| t.read(sock.peer())) {
             then();
@@ -97,7 +97,8 @@ fn urgent(sock: &Sock<'_>, bufs: &mut [IoSliceMut<'_>], peek: bool) -> Result<ho
 /// [`receive`], given what it asks a socket.
 fn collect(
     real: BorrowedFd<'_>,
-    stream: bool,
+    host_stream: bool,
+    guest_stream: bool,
     nonblocking: bool,
     bufs: &mut [IoSliceMut<'_>],
     ask: Ask,
@@ -109,7 +110,9 @@ fn collect(
     // there made DNS resolution hang.
     let blocking = ask.flags & libc::MSG_DONTWAIT == 0 && !nonblocking;
     let peek = ask.flags & libc::MSG_PEEK != 0;
-    let whole = blocking && stream && ask.flags & libc::MSG_WAITALL != 0;
+    // `MSG_WAITALL` loops across multiple reads only for guest `SOCK_STREAM`,
+    // never for `SOCK_SEQPACKET` (which delivers one message per receive).
+    let whole = blocking && guest_stream && ask.flags & libc::MSG_WAITALL != 0;
     let ask = Ask { flags: ask.flags & !libc::MSG_WAITALL | libc::MSG_DONTWAIT, ..ask };
 
     let once = |bufs: &mut [IoSliceMut<'_>], ask: Ask| {
@@ -120,13 +123,13 @@ fn collect(
         // anything arrived, and nc connected to garbage (`tests/guest`
         // udp_probe). Asked before the receive, because a zero-byte datagram is a
         // real one and also answers 0.
-        if total == 0 && !stream && !host::readable_now(real) {
+        if total == 0 && !host_stream && !host::readable_now(real) {
             return Err(HostErrno::AGAIN);
         }
         // `MSG_TRUNC` on a message socket: the datagram's whole length, which
         // Linux answers and Darwin does not -- it answers what fitted. On a
         // stream it means "discard", which the host does the same.
-        let datagram_len = ask.flags & libc::MSG_TRUNC != 0 && !stream;
+        let datagram_len = ask.flags & libc::MSG_TRUNC != 0 && !host_stream;
         if let [buf] = bufs
             && !(ask.name || ask.control || ask.report || datagram_len)
         {
@@ -218,7 +221,7 @@ mod tests {
         let mut bufs: Vec<Vec<u8>> = sizes.iter().map(|&n| vec![0; n]).collect();
         let mut iov: Vec<IoSliceMut<'_>> = bufs.iter_mut().map(|b| IoSliceMut::new(b)).collect();
         let ask = Ask { flags, name: false, control: false, report: false };
-        let got = collect(from.as_fd(), true, false, &mut iov, ask)?;
+        let got = collect(from.as_fd(), true, true, false, &mut iov, ask)?;
         let mut all = bufs.concat();
         all.truncate(got.bytes);
         Ok(all)
@@ -267,6 +270,9 @@ mod tests {
         let now = libc::MSG_WAITALL | libc::MSG_DONTWAIT;
         assert_eq!(take(&b, &[10], now), Err(Errno::EAGAIN), "and nothing waits that says not to");
         rest.join().unwrap();
+        // Wait for the loopback socket to surface the second half before the
+        // non-blocking take below.
+        while !host::readable_now(b.as_fd()) {}
         // Nor for the rest of what is there: it did, in the host, for good.
         assert_eq!(take(&b, &[10], now).unwrap(), b"WORLD");
         let (mut a, b) = pair();
@@ -286,7 +292,7 @@ mod tests {
     fn passed(from: &UnixStream, room: usize, flags: c_int) -> (Vec<u8>, Option<u64>) {
         let mut buf = vec![0; room];
         let ask = Ask { flags, name: false, control: true, report: false };
-        let got = collect(from.as_fd(), true, false, &mut [IoSliceMut::new(&mut buf)], ask).unwrap();
+        let got = collect(from.as_fd(), true, true, false, &mut [IoSliceMut::new(&mut buf)], ask).unwrap();
         buf.truncate(got.bytes);
         (buf, got.rights.as_ref().and_then(rights::redeem).map(ScmId::number))
     }

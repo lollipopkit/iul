@@ -32,8 +32,7 @@ pub(crate) fn read(addr: u64) -> Result<(i64, i64), Errno> {
     if GuestMem.read(addr, &mut raw) != 0 {
         return Err(Errno::EFAULT);
     }
-    let sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(raw[8..].try_into().unwrap());
+    let (sec, nsec) = timeabi::decode_timespec(&raw);
     // Linux's futex_wait does get_timespec64 then timespec64_valid, and answers
     // EINVAL for a tv_nsec outside [0, 1e9) or a negative tv_sec. This did not,
     // so a caller that handed over an unnormalised timespec -- the shape an

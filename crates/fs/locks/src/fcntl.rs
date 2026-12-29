@@ -260,18 +260,22 @@ pub fn fcntl_setlk_owned(
                 if !blocking {
                     return EAGAIN;
                 }
-                // Whose lock this would wait for, and whether that owner is --
-                // through any chain -- waiting for this one. See `deadlock`.
-                // The record of the wait lives exactly as long as the wait.
-                let blocker = locks.posix.conflict(&request).map(|held| held.owner);
-                let _waiting = match blocker {
-                    Some(blocker) if !ofd => {
-                        if deadlock::closes_cycle(blocker, request.owner) {
+                // Whose locks this would wait for, and whether any of those
+                // owners is -- through any chain -- waiting for this one.
+                // Checked and registered atomically under `WAITS` so two
+                // threads cannot race past each other into a real deadlock.
+                let _waiting = if !ofd {
+                    let blockers = locks.posix.conflicting_owners(&request);
+                    if blockers.is_empty() {
+                        None
+                    } else {
+                        let Some(wait) = deadlock::Waiting::try_enter(request.owner, blockers) else {
                             return EDEADLK;
-                        }
-                        Some(deadlock::Waiting::new(request.owner, blocker))
+                        };
+                        Some(wait)
                     }
-                    _ => None,
+                } else {
+                    None
                 };
                 if let Err(e) = guard.wait() {
                     return e;

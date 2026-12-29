@@ -89,6 +89,14 @@ impl<'a> Space<'a> {
         start.checked_add(pages).is_some_and(|end| expect == end)
     }
 
+    /// Whether any reservation overlaps `[start, end)`.
+    #[inline]
+    pub(crate) fn has_reservation(self, start: u64, end: u64) -> bool {
+        start < end
+            && !self.reservations.is_empty()
+            && ffi::ending_after(self.reservations, start).first().is_some_and(|r| r.start < end)
+    }
+
     /// The first page of `[start, end)` that no reservation covers, or `end`.
     pub(crate) fn reserved_until(self, start: u64, end: u64) -> u64 {
         let mut page = start;

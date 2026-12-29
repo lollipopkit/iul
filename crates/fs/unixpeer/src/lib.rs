@@ -36,8 +36,12 @@
 //! with descriptors, which asks for none, put every later one off by one; and a
 //! sender blocked on a full socket held the lock against every other sender.
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, Weak};
+
+/// Maximum `SCM_RIGHTS` control messages queued on a single endpoint.
+const MAX_QUEUED_PER_ENDPOINT: usize = 1024;
 
 /// The descriptors one queued `SCM_RIGHTS` control message carries.
 ///
@@ -162,6 +166,10 @@ struct LeftBehind {
 
 #[derive(Default)]
 struct Endpoint {
+    /// Owning socket description, when bound, for cycle GC (`strong_count`).
+    owner: Option<Weak<fs_fdobj::ffi::fd>>,
+    /// Address of `owner` in [`Table::fd_to_handle`].
+    owner_addr: Option<usize>,
     /// The endpoint at the other end, or `None`. Not a pointer: an endpoint
     /// that has closed is simply not in the table, so a stale edge answers
     /// "gone" instead of being followed.
@@ -201,6 +209,8 @@ pub type WhenRead = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub struct Table {
     endpoints: HashMap<u64, Endpoint>,
+    /// Description address to endpoint handle, for `SCM_RIGHTS` cycle GC.
+    fd_to_handle: HashMap<usize, u64>,
     /// Handshake id to the endpoint that published it. `connect` adds, and the
     /// `accept` that reads that id off the wire takes it away.
     pending: HashMap<u64, u64>,
@@ -209,6 +219,9 @@ pub struct Table {
     /// Socket id to the bound endpoint, for a client to find the listener
     /// it is connecting to. `bind` adds; the endpoint's close removes.
     bound: HashMap<u64, u64>,
+    /// Total control messages currently held across all inboxes, outboxes, and
+    /// `left_behind` queues.
+    queued_msgs: usize,
     next_handle: u64,
     next_handshake: u64,
     /// See [`ScmId`]: never reused, like `next_handle`.
@@ -235,6 +248,21 @@ impl Table {
         Some(h)
     }
 
+    /// Record the socket file description that owns endpoint `h`, enabling
+    /// mark-and-sweep cycle collection for `SCM_RIGHTS` descriptor cycles.
+    pub fn bind_fd(&mut self, h: u64, fd: &fs_fdobj::Owned) {
+        let Some(ep) = self.endpoints.get_mut(&h) else {
+            return;
+        };
+        let addr = fd.as_ptr().addr();
+        if self.fd_to_handle.try_reserve(1).is_err() {
+            return;
+        }
+        ep.owner = Some(fd.downgrade());
+        ep.owner_addr = Some(addr);
+        self.fd_to_handle.insert(addr, h);
+    }
+
     /// The socket has closed. Its peer is told, and what it was holding comes
     /// back to be released -- **not under this table's lock**, since a
     /// descriptor in flight can be a unix socket too: the messages it had not
@@ -247,6 +275,9 @@ impl Table {
         let Some(mut ep) = self.endpoints.remove(&h) else {
             return Vec::new();
         };
+        if let Some(addr) = ep.owner_addr {
+            self.fd_to_handle.remove(&addr);
+        }
         if let Some(peer) = ep.peer
             && let Some(other) = self.endpoints.get_mut(&peer)
             && other.peer == Some(h)
@@ -273,6 +304,7 @@ impl Table {
                 left.extend(gone.messages);
             }
         }
+        self.queued_msgs = self.queued_msgs.saturating_sub(left.len());
         left
     }
 
@@ -287,6 +319,20 @@ impl Table {
             ep.socket_id = Some(id);
         }
         true
+    }
+
+    /// Roll back a failed `bind`: clear the recorded name and remove the bound
+    /// socket-id entry so later connects cannot resolve to an unbound socket.
+    pub fn unbind(&mut self, h: u64) {
+        let Some(ep) = self.endpoints.get_mut(&h) else {
+            return;
+        };
+        ep.name.clear();
+        if let Some(id) = ep.socket_id.take()
+            && self.bound.get(&id) == Some(&h)
+        {
+            self.bound.remove(&id);
+        }
     }
 
     /// `connect`: record what this endpoint's peer will be -- the listener
@@ -486,6 +532,10 @@ impl Table {
         let Some(ep) = self.endpoints.get_mut(&to.unwrap_or(h)) else {
             return Err(fds);
         };
+        let queue_len = if to.is_some() { ep.inbox.len() } else { ep.outbox.len() };
+        if queue_len >= MAX_QUEUED_PER_ENDPOINT {
+            return Err(fds);
+        }
         let room = if to.is_some() { ep.inbox.try_reserve(1) } else { ep.outbox.try_reserve(1) };
         if room.is_err() {
             return Err(fds);
@@ -493,6 +543,7 @@ impl Table {
         self.next_scm += 1;
         let id = ScmId(self.next_scm);
         let scm = ControlMessage { id, fds };
+        self.queued_msgs += 1;
         if to.is_some() {
             ep.inbox.push_back(scm);
             Ok(Queued::Peer(id))
@@ -513,14 +564,17 @@ impl Table {
     pub fn unqueue(&mut self, id: ScmId) -> Option<ControlMessage> {
         for ep in self.endpoints.values_mut() {
             if let Some(i) = ep.inbox.iter().position(|m| m.id == id) {
+                self.queued_msgs = self.queued_msgs.saturating_sub(1);
                 return ep.inbox.remove(i);
             }
             if let Some(i) = ep.outbox.iter().position(|m| m.id == id) {
+                self.queued_msgs = self.queued_msgs.saturating_sub(1);
                 return Some(ep.outbox.remove(i));
             }
         }
         for waiting in self.left_behind.values_mut() {
             if let Some(i) = waiting.messages.iter().position(|m| m.id == id) {
+                self.queued_msgs = self.queued_msgs.saturating_sub(1);
                 return Some(waiting.messages.remove(i));
             }
         }
@@ -545,11 +599,143 @@ impl Table {
         if let Some(inbox) = self.endpoints.get_mut(&h).map(|ep| &mut ep.inbox)
             && let Some(i) = inbox.iter().position(|m| m.id == id)
         {
+            self.queued_msgs = self.queued_msgs.saturating_sub(1);
             return inbox.remove(i);
         }
         // Received before the `accept` that would have moved it, or by a socket
         // it was not addressed to by a name this table knows.
         self.unqueue(id)
+    }
+
+    /// Mark-and-sweep cycle collector for `SCM_RIGHTS` descriptors in flight.
+    ///
+    /// Any unix socket whose `Arc<fd>` strong count equals the number of in-flight
+    /// references held inside this table has no external owner (no fd table entry,
+    /// no active syscall). Starting from every externally-owned socket (plus any
+    /// unbound test endpoint), mark every endpoint reachable via receivable
+    /// queues (`inbox`, `outbox`, pending client outboxes of a reachable listener,
+    /// and `left_behind` queues of a reachable listener). Every remaining
+    /// endpoint can never be received from again; drain its queues and return the
+    /// messages to be dropped **outside** this table's lock.
+    #[must_use]
+    pub fn collect_cycles(&mut self) -> Vec<ControlMessage> {
+        if self.queued_msgs == 0 || self.fd_to_handle.is_empty() {
+            return Vec::new();
+        }
+
+        let mut in_flight: HashMap<u64, usize> = HashMap::new();
+        for ep in self.endpoints.values() {
+            for m in ep.inbox.iter().chain(ep.outbox.iter()) {
+                for fd in &m.fds {
+                    if let Some(&target) = self.fd_to_handle.get(&fd.as_ptr().addr()) {
+                        *in_flight.entry(target).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for lb in self.left_behind.values() {
+            for m in &lb.messages {
+                for fd in &m.fds {
+                    if let Some(&target) = self.fd_to_handle.get(&fd.as_ptr().addr()) {
+                        *in_flight.entry(target).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        let mut reachable: HashSet<u64> = HashSet::new();
+        let mut worklist: VecDeque<u64> = VecDeque::new();
+        for (&h, ep) in &self.endpoints {
+            let externally_owned = match &ep.owner {
+                None => true,
+                Some(w) => w.strong_count() > in_flight.get(&h).copied().unwrap_or(0),
+            };
+            if externally_owned && reachable.insert(h) {
+                worklist.push_back(h);
+            }
+        }
+
+        let mut listener_pending: HashMap<u64, Vec<u64>> = HashMap::new();
+        for (&client_h, ep) in &self.endpoints {
+            if !ep.outbox.is_empty()
+                && let Some(to) = &ep.expected
+                && let Some(&listener_h) = self.bound.get(&to.id)
+            {
+                listener_pending.entry(listener_h).or_default().push(client_h);
+            }
+        }
+
+        while let Some(u) = worklist.pop_front() {
+            let Some(ep) = self.endpoints.get(&u) else {
+                continue;
+            };
+            let mut mark_fd = |fd: &fs_fdobj::Owned| {
+                if let Some(&v) = self.fd_to_handle.get(&fd.as_ptr().addr())
+                    && reachable.insert(v)
+                {
+                    worklist.push_back(v);
+                }
+            };
+            for m in &ep.inbox {
+                for fd in &m.fds {
+                    mark_fd(fd);
+                }
+            }
+            for m in &ep.outbox {
+                for fd in &m.fds {
+                    mark_fd(fd);
+                }
+            }
+            if let Some(clients) = listener_pending.get(&u) {
+                for &client_h in clients {
+                    if let Some(cep) = self.endpoints.get(&client_h) {
+                        for m in &cep.outbox {
+                            for fd in &m.fds {
+                                mark_fd(fd);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(socket_id) = ep.socket_id {
+                for lb in self.left_behind.values() {
+                    if lb.listener == socket_id {
+                        for m in &lb.messages {
+                            for fd in &m.fds {
+                                mark_fd(fd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut reclaimed = Vec::new();
+        let bound = &self.bound;
+        for (&h, ep) in &mut self.endpoints {
+            if reachable.contains(&h) {
+                continue;
+            }
+            reclaimed.extend(ep.inbox.drain(..));
+            let accepted_by_reachable = ep
+                .expected
+                .as_ref()
+                .and_then(|to| bound.get(&to.id))
+                .is_some_and(|listener_h| reachable.contains(listener_h));
+            if !accepted_by_reachable {
+                reclaimed.append(&mut ep.outbox);
+            }
+        }
+        for lb in self.left_behind.values_mut() {
+            let listener_reachable = bound
+                .get(&lb.listener)
+                .is_some_and(|listener_h| reachable.contains(listener_h));
+            if !listener_reachable {
+                reclaimed.append(&mut lb.messages);
+            }
+        }
+        self.queued_msgs = self.queued_msgs.saturating_sub(reclaimed.len());
+        reclaimed
     }
 
     /// Inspect the descriptors for `id` without removing them (for `MSG_PEEK`).
@@ -592,6 +778,26 @@ impl Table {
 // it protects: every call takes a handle and returns a value.
 
 static TABLE: Mutex<Option<Table>> = Mutex::new(None);
+/// Fast-path mirror of the global table's `queued_msgs` so socket closes skip
+/// locking `TABLE` when no `SCM_RIGHTS` messages are in flight.
+static QUEUED_MSGS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// True while this thread holds `TABLE` (prevents re-entrant locking if an
+    /// `FdOwned` drops while inside `with`).
+    static IN_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True while this thread is inside `collect_cycles_if_queued` (prevents
+    /// recursive collection while dropping reclaimed descriptors).
+    static IN_COLLECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct FlagReset(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
+
+impl Drop for FlagReset {
+    fn drop(&mut self) {
+        let _ = self.0.try_with(|c| c.set(false));
+    }
+}
 
 /// The one table, for a Rust caller.
 ///
@@ -608,7 +814,38 @@ fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
     let mut guard = TABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    f(guard.get_or_insert_with(Table::default))
+    let _in_table = IN_TABLE.try_with(|c| c.set(true)).ok().map(|()| FlagReset(&IN_TABLE));
+    let table = guard.get_or_insert_with(Table::default);
+    let out = f(table);
+    QUEUED_MSGS.store(table.queued_msgs, Ordering::Release);
+    out
+}
+
+/// Collect unreachable `SCM_RIGHTS` descriptor cycles when any control messages
+/// are in flight. Drops reclaimed messages after releasing `TABLE`.
+pub fn collect_cycles_if_queued() {
+    if QUEUED_MSGS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if IN_TABLE.try_with(|c| c.get()).unwrap_or(true)
+        || IN_COLLECT.try_with(|c| c.get()).unwrap_or(true)
+    {
+        return;
+    }
+    let _in_collect = IN_COLLECT
+        .try_with(|c| c.set(true))
+        .ok()
+        .map(|()| FlagReset(&IN_COLLECT));
+    loop {
+        let reclaimed = with(Table::collect_cycles);
+        if reclaimed.is_empty() {
+            break;
+        }
+        drop(reclaimed);
+        if QUEUED_MSGS.load(Ordering::Acquire) == 0 {
+            break;
+        }
+    }
 }
 
 /// For `/proc/iul/objects`: live endpoints and outstanding handshakes. A socket

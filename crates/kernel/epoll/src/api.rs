@@ -39,6 +39,7 @@ pub fn epoll_state_new() -> Result<Arc<Epoll>, c_int> {
         core: Mutex::new(Core::default()),
         backend,
         host_watched: AtomicUsize::new(0),
+        has_socket: AtomicBool::new(false),
         busy_poll: Default::default(),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -286,7 +287,7 @@ pub fn epoll_is_ready(state: &Epoll) -> bool {
 /// Whether any member is a socket, which is what brackets a wait for the iOS
 /// resume path.
 pub fn epoll_has_socket(state: &Epoll) -> bool {
-    lock_core(state).has_socket()
+    state.has_socket.load(Ordering::Acquire)
 }
 
 /// Copy up to `out.len()` ready events into `out`, answering how many.

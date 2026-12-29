@@ -9,7 +9,7 @@ use super::*;
 ///
 /// Called by the embedder. See the module comment.
 pub fn sockrestart_on_suspend() {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     if !r.saved.is_empty() {
         // A suspend with no resume between. The C asserted here, which turns a
         // host lifecycle this engine does not control into an abort; releasing
@@ -20,7 +20,7 @@ pub fn sockrestart_on_suspend() {
         drop(r);
         // Out from under the lock first; see `Saved::fd`.
         drop(stale);
-        r = registry().lock().unwrap();
+        r = registry().lock().unwrap_or_else(|e| e.into_inner());
     }
 
     let listening = r.listening.clone();
@@ -66,7 +66,7 @@ pub fn sockrestart_on_suspend() {
 ///
 /// Called by the embedder. See the module comment.
 pub fn sockrestart_on_resume() {
-    let mut r = registry().lock().unwrap();
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     let saved = std::mem::take(&mut r.saved);
     for s in &saved {
         rebuild(s);

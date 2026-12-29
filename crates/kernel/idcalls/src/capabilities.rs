@@ -45,7 +45,8 @@ fn validate_magic(addr: u64) -> Result<usize, Errno> {
 
 fn read_pid(header_addr: u64) -> Result<c_int, Errno> {
     let mut b = [0u8; 4];
-    if GuestMem.read(header_addr + 4, &mut b) != 0 {
+    let pid_addr = header_addr.checked_add(4).ok_or(Errno::EFAULT)?;
+    if GuestMem.read(pid_addr, &mut b) != 0 {
         return Err(Errno::EFAULT);
     }
     Ok(i32::from_le_bytes(b))

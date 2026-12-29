@@ -12,14 +12,10 @@
 use std::ffi::{CStr, CString, c_int};
 use std::os::fd::BorrowedFd;
 
-use crate::{fakefs_fdops_get, ffi, is_under_bind_mount, mount_db, new_row, record_write, translate};
+use crate::{fakefs_fdops_get, ffi, is_under_bind_mount, mount_db, new_row, record_write, rx_err, translate};
 use guest_errno::Errno;
 
 const DIR: &CStr = c"../unnamed";
-
-fn rx_err(e: rustix::io::Errno) -> c_int {
-    kernel_errno::raised(e.raw_os_error())
-}
 
 fn hidden_name(inode: u64) -> CString {
     CString::new(format!("../unnamed/{inode}")).expect("no NUL in a number")

@@ -131,6 +131,8 @@ mod host {
     /// The host port, resolved once. See the module comment.
     pub(crate) fn host_port() -> ffi::host_t {
         static PORT: OnceLock<u32> = OnceLock::new();
+        // SAFETY: `mach_host_self` takes no arguments and returns a Mach port
+        // name; calling it once inside `OnceLock` keeps a single reference.
         *PORT.get_or_init(|| unsafe { ffi::mach_host_self() })
     }
 
@@ -174,10 +176,12 @@ mod host {
 
     /// What the machine's processors have been doing since boot.
     pub fn cpu_usage() -> CpuUsage {
-        // These SDK structs contain only integer fields; zero is a valid
-        // initial value and gives Mach a fully initialized output buffer.
+        // SAFETY: `host_cpu_load_info_data_t` is a C integer struct; all-zero
+        // bytes are a valid initial value.
         let mut load: ffi::host_cpu_load_info_data_t = unsafe { std::mem::zeroed() };
         let mut count = info_count::<ffi::host_cpu_load_info_data_t>();
+        // SAFETY: `load` has room for `count` `integer_t` words and `count` is
+        // a valid mutable out-parameter.
         let kr = unsafe {
             ffi::host_statistics(
                 host_port(),
@@ -205,6 +209,8 @@ mod host {
     pub fn mem_usage() -> MemUsage {
         let mut basic = ffi::host_basic_info_data_t::default();
         let mut count = info_count::<ffi::host_basic_info_data_t>();
+        // SAFETY: `basic` has room for `count` `integer_t` words and `count`
+        // is a valid mutable out-parameter.
         let mut kr = unsafe {
             ffi::host_info(
                 host_port(),
@@ -213,9 +219,13 @@ mod host {
                 &mut count,
             )
         };
+        // SAFETY: `vm_statistics64_data_t` is a C integer struct; all-zero
+        // bytes are a valid initial value.
         let mut vm: ffi::vm_statistics64_data_t = unsafe { std::mem::zeroed() };
         if kr == ffi::KERN_SUCCESS as ffi::kern_return_t {
             count = info_count::<ffi::vm_statistics64_data_t>();
+            // SAFETY: `vm` has room for `count` `integer_t` words and `count`
+            // is a valid mutable out-parameter.
             kr = unsafe {
                 ffi::host_statistics64(
                     host_port(),
@@ -230,7 +240,7 @@ mod host {
             eprintln!(
                 "WARNING: mem_usage: host_info/host_statistics64 failed (kr={kr}), using fallback"
             );
-            if let Some(last) = *LAST_GOOD.lock().unwrap() {
+            if let Some(last) = *LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()) {
                 return last;
             }
             // Nothing has ever worked, so answer from the one thing that cannot
@@ -254,7 +264,7 @@ mod host {
             active: vm.active_count as u64 * page,
             inactive: vm.inactive_count as u64 * page,
         };
-        *LAST_GOOD.lock().unwrap() = Some(usage);
+        *LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
         usage
     }
 

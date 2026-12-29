@@ -33,6 +33,8 @@ pub(super) fn literal(g: &mut Gen, insn: u32) -> c_int {
     g.emit(target);
     if v == 0 {
         g.left_in_value(Some(dest));
+    } else {
+        g.left_in_vvalue(Some(slot::vector(rt)));
     }
     DECODED
 }
@@ -112,6 +114,7 @@ pub(super) fn reg_offset(g: &mut Gen, insn: u32) -> c_int {
     };
     g.start(gadget, moved.ops(base, index, 0));
     g.left_in_value(moved.left(base, false));
+    g.left_in_vvalue(moved.vleft());
     DECODED
 }
 

@@ -57,24 +57,39 @@ import pathlib
 import re
 import sys
 
-# A `#define` whose value is a single bit. A mask of several bits is tested
-# against a field rather than asked for, and a zero is the absence of the rest.
-FLAG_DEFINE = re.compile(
-    r"^[ \t]*#define[ \t]+([A-Z][A-Z0-9_]*)[ \t]+"
-    r"(0x0*(?:1|2|4|8|10|20|40|80|100|200|400|800|1000|2000|4000|8000|10000|20000|"
-    r"40000|80000|100000|200000|400000|800000)|"
-    r"\(?1[ \t]*<<[ \t]*\d+\)?|"
+# A `#define` or Rust `const` whose value is a single bit. A mask of several
+# bits is tested against a field rather than asked for, and a zero is the
+# absence of the rest.
+SINGLE_BIT = (
+    r"(?:0x0*(?:1|2|4|8|10|20|40|80|100|200|400|800|1000|2000|4000|8000|10000|20000|"
+    r"40000|80000|100000|200000|400000|800000|1_0000|2_0000|4_0000|8_0000)|"
+    r"\(?1(?:[ui](?:8|16|32|64|size))?[ \t]*<<[ \t]*\d+\)?|"
     r"(?:1|2|4|8|16|32|64|128|256|512|1024|2048|4096|8192|16384|32768))"
-    r"[ \t]*(?:$|//|/\*)",
+)
+RUST_SINGLE_BIT = (
+    r"(?:0x0*(?:1|2|4|8|10|20|40|80|100|200|400|800|1000|2000|4000|8000|10000|20000|"
+    r"40000|80000|100000|200000|400000|800000|1_0000|2_0000|4_0000|8_0000)|"
+    r"\(?1(?:[ui](?:8|16|32|64|size))?[ \t]*<<[ \t]*\d+\)?)"
+)
+FLAG_DEFINE = re.compile(
+    r"^[ \t]*#define[ \t]+([A-Z][A-Z0-9_]*)[ \t]+" + SINGLE_BIT + r"[ \t]*(?:$|//|/\*)",
+    re.M,
+)
+RUST_FLAG_CONST = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?const[ \t]+([A-Z][A-Z0-9_]{2,})[ \t]*:[ \t]*[\w:]+[ \t]*=[ \t]*"
+    + RUST_SINGLE_BIT
+    + r"[ \t]*;",
     re.M,
 )
 
-# A call whose last argument is one or more flag constants OR'd together. The
-# flags have to be the *whole* argument -- `f(a, FLAG | x)` says nothing about
-# whether the callee reads FLAG, because `x` is a variable.
+# Free-function call (optionally module-qualified, never a `.method(...)` call).
 CALL = re.compile(
-    r"\b([a-z_]\w{2,})\s*\(([^();]*?)\)",
+    r"(?<![.\w:])((?:[a-z_]\w*::)*)([a-z_]\w{2,})\s*\(([^();]*?)\)",
 )
+
+CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
+PRIM_PREFIXES = ("u8::", "u16::", "u32::", "u64::", "u128::", "usize::",
+                 "i8::", "i16::", "i32::", "i64::", "i128::", "isize::")
 
 SKIP_DIRS = ("build", "docs", ".git", "target", "offload_tests",
              "asbestos/guest-arm64/gadgets-aarch64")
@@ -88,44 +103,7 @@ COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 # cannot see rather than things anybody got wrong: a parameter that carries a
 # *number* which happens to be a single bit, and a bitmask the callee stores for
 # something else to read later.
-TESTED_ELSEWHERE = {
-    # pt_map_nothing moved to crates/kernel/pagetable on 2026-09-01, and this
-    # tool reads only C -- so the call in kernel/memory.c's stack-growth path
-    # is a caller whose callee it cannot see. The flag *is* tested there:
-    # `flags & (P_READ | P_WRITE | P_EXEC)` decides whether the host mapping is
-    # PROT_NONE, and the whole word is then stored in the page table entry.
-    #
-    # This is the same blindness CLAUDE.md records for lock_order, arriving in
-    # a second tool. Teaching them to read Rust is the eventual answer.
-    "pt_map_nothing:P_WRITE":
-        "The callee is Rust. crates/kernel/pagetable's pt_map_nothing tests "
-        "P_READ|P_WRITE|P_EXEC to choose the host protection, and stores the "
-        "whole word in the entry.",
-    "deliver_signal:SIGILL_":
-        "A signal *number*, dispatched through sighand->action[sig]. The "
-        "parameter compares against a few particular signals, which is what "
-        "makes it look like a bitmask here.",
-    "dev_open:DEV_CHAR":
-        "A device *type*, compared against DEV_BLOCK rather than masked.",
-    "tty_device_open:DEV_PTMX_MINOR":
-        "A minor *number*.",
-    "pt_map_nothing:P_GROWSDOWN":
-        "Stored into the page table entry, and read back out of it in "
-        "kernel/memory.c's stack-growth path as `pt_flags(...) & P_GROWSDOWN`. "
-        "The flag survives the call rather than being consumed by it.",
-    "syslog_read:FIFO_PEEK":
-        "Decomposed into the `peek` bool that crates/util/fifo's Fifo::read "
-        "takes, which breaks the argument chain this follows.",
-    "fd_setflags:O_NONBLOCK_":
-        "Forwarded to the mount's own `setflags`, which is a function pointer "
-        "-- there is no single callee to follow. What each mount does with it "
-        "is tests/guest/src/bin/dup_semantics.rs.",
-    "path_normalize:N_SYMLINK_NOFOLLOW":
-        "True, and harmless: the walk tests N_SYMLINK_FOLLOW and treats its "
-        "absence as nofollow, so the constant is documentation at the call "
-        "site rather than a request. Listed rather than removed because a call "
-        "site that says which of the two it means is worth more than the bit.",
-}
+TESTED_ELSEWHERE = {}
 
 
 
@@ -160,6 +138,32 @@ def blank_comments(text):
     return COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
+def strip_cfg_test(text):
+    """Blank out `#[cfg(test)]` items in Rust files, preserving line numbers."""
+    lines = text.split("\n")
+    out = []
+    depth, test_depth, pending = 0, None, False
+    for line in lines:
+        if CFG_TEST.search(line):
+            pending = True
+        if test_depth is None and pending:
+            if "{" in line:
+                test_depth, pending = depth, False
+            elif ";" in line:
+                pending = False
+                out.append("")
+                continue
+        out.append("" if test_depth is not None else line)
+        for ch in line:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if test_depth is not None and depth <= test_depth:
+                    test_depth = None
+    return "\n".join(out)
+
+
 def sources(root):
     for path in walk_sources(root, (".c", ".h", ".rs")):
         rel = str(path.relative_to(root))
@@ -179,11 +183,18 @@ def function_bodies(texts):
         re.M,
     )
     rust_def = re.compile(
-        r'^\s*pub (?:unsafe )?extern "C" fn (\w+)\s*\(([^)]*)\)[^{]*\{', re.M
+        r'^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:unsafe[ \t]+)?(?:extern[ \t]+"C"[ \t]+)?fn[ \t]+(\w+)[ \t]*(?:<[^>]*>)?[ \t]*\(([^)]*)\)[^{;]*\{',
+        re.M,
     )
     out = {}
     for rel, text in texts.items():
+        if rel.endswith("tests.rs") or "/tests/" in rel:
+            continue
         for pattern, is_rust in ((c_def, False), (rust_def, True)):
+            if is_rust and not rel.endswith(".rs"):
+                continue
+            if not is_rust and rel.endswith(".rs"):
+                continue
             for m in pattern.finditer(text):
                 depth, start = 0, text.index("{", m.end() - 1)
                 body = None
@@ -198,22 +209,54 @@ def function_bodies(texts):
                 if body is None:
                     continue
                 params = []
+                is_method = False
                 for part in m.group(2).split(","):
                     part = part.strip()
                     if not part or part == "void":
                         continue
                     if is_rust:
-                        params.append(part.split(":")[0].strip())
+                        p = part.split(":")[0].strip()
+                        if p in ("self", "&self", "&mut self", "mut self"):
+                            is_method = True
+                            break
+                        params.append(p.removeprefix("mut ").strip())
                     else:
                         names = re.findall(r"\b(\w+)\b", part)
                         params.append(names[-1] if names else "")
+                if is_method:
+                    continue
                 name = m.group(1)
-                if name not in out or len(body) > len(out[name][1]):
-                    out[name] = (params, body)
+                out.setdefault(name, []).append((rel, params, body))
     return out
 
 
-def bits_tested(body, param, bodies, depth=0):
+def resolve_callee(bodies, caller_rel, qual, name):
+    """Resolve `qual::name` or `name` to a single `(rel, params, body)`, or None."""
+    cands = bodies.get(name)
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+    # Prefer a match in the same file, then same crate, then matching module qualifier.
+    same_file = [c for c in cands if c[0] == caller_rel]
+    if len(same_file) == 1 and not qual:
+        return same_file[0]
+    if qual:
+        seg = qual.rstrip(":").rsplit("::", 1)[-1].replace("_", "")
+        matched = [
+            c for c in cands
+            if seg in c[0].replace("_", "").replace("-", "")
+        ]
+        if len(matched) == 1:
+            return matched[0]
+    caller_crate = caller_rel.split("/src/")[0]
+    same_crate = [c for c in cands if c[0].split("/src/")[0] == caller_crate]
+    if len(same_crate) == 1:
+        return same_crate[0]
+    return None
+
+
+def bits_tested(body, param, bodies, caller_rel, depth=0):
     """Flag names the body tests `param` against, following one forward.
 
     A forward is `g(..., param, ...)` with the parameter passed on unchanged,
@@ -237,15 +280,16 @@ def bits_tested(body, param, bodies, depth=0):
     if depth >= 2:
         return names
     for m in CALL.finditer(body):
-        callee, args = m.group(1), m.group(2)
-        if callee not in bodies:
+        qual, callee, args = m.group(1), m.group(2), m.group(3)
+        resolved = resolve_callee(bodies, caller_rel, qual, callee)
+        if resolved is None:
             continue
+        crel, cparams, cbody = resolved
         for i, a in enumerate(args.split(",")):
             if a.strip() != param:
                 continue
-            cparams, cbody = bodies[callee]
             if i < len(cparams):
-                names |= bits_tested(cbody, cparams[i], bodies, depth + 1)
+                names |= bits_tested(cbody, cparams[i], bodies, crel, depth + 1)
     return names
 
 
@@ -255,44 +299,43 @@ def main():
 
     texts = {}
     for rel, path in sources(root):
-        texts[rel] = blank_comments(path.read_text(errors="ignore"))
+        cleaned = blank_comments(path.read_text(errors="ignore"))
+        if rel.endswith(".rs"):
+            cleaned = strip_cfg_test(cleaned)
+        texts[rel] = cleaned
 
     flags = set()
     for rel, text in texts.items():
         if rel.endswith(".h"):
             flags.update(m.group(1) for m in FLAG_DEFINE.finditer(text))
+        elif rel.endswith(".rs") and not rel.endswith("tests.rs") and "/tests/" not in rel:
+            flags.update(m.group(1) for m in RUST_FLAG_CONST.finditer(text))
 
     bodies = function_bodies(texts)
 
     # (callee, flag) -> a call site, so each is reported once with a place.
     dropped = {}
     for rel, text in texts.items():
-        if rel.startswith("tests/"):
+        if rel.startswith("tests/") or rel.endswith("tests.rs") or "/tests/" in rel:
             continue
         for m in CALL.finditer(text):
-            callee, args = m.group(1), m.group(2)
-            if callee not in bodies:
+            qual, callee, args = m.group(1), m.group(2), m.group(3)
+            resolved = resolve_callee(bodies, rel, qual, callee)
+            if resolved is None:
                 continue
-            params, body = bodies[callee]
+            crel, params, body = resolved
             for i, arg in enumerate(args.split(",")):
                 arg = arg.strip()
                 if not arg or i >= len(params):
                     continue
                 # The argument has to be flag constants and nothing else.
-                parts = [p.strip().strip("()") for p in arg.split("|")]
+                raw_parts = [p.strip().strip("()") for p in arg.split("|")]
+                if any(p.startswith(PRIM_PREFIXES) for p in raw_parts):
+                    continue
+                parts = [p.rsplit("::", 1)[-1] for p in raw_parts]
                 if not parts or not all(p in flags for p in parts):
                     continue
-                tested = bits_tested(body, params[i], bodies)
-                # Only a parameter the callee treats as a *bitmask* at all.
-                # Without this the report is full of values that happen to be a
-                # single bit -- `pidreg_alloc(MAX_PID)`, `send_process_signal
-                # (SIGHUP_)`, `tty_device_open(DEV_PTMX_MINOR)` -- and of masks
-                # the callee stores rather than tests, which is every
-                # `inotify_notify_path(path, IN_CREATE_, 0)`. Neither is a
-                # dropped request. What the real one looked like is a parameter
-                # whose *other* bits are tested and whose this one is not:
-                # `path_normalize` reads N_SYMLINK_FOLLOW out of the same word
-                # it ignored N_PARENT_DIR_WRITE in.
+                tested = bits_tested(body, params[i], bodies, crel)
                 if not tested:
                     continue
                 for p in parts:
@@ -301,18 +344,25 @@ def main():
                         dropped.setdefault((callee, p), f"{rel}:{line}")
 
     findings = []
+    fired = set()
     for (callee, flag), where in sorted(dropped.items()):
         key = f"{callee}:{flag}"
         if key in TESTED_ELSEWHERE:
+            fired.add(key)
             if not quiet:
                 print(f"known    {key}\n         {TESTED_ELSEWHERE[key]}\n")
             continue
         findings.append((callee, flag, where))
 
+    stale = [k for k in TESTED_ELSEWHERE if k not in fired]
+    for k in stale:
+        print(f"stale: TESTED_ELSEWHERE `{k}` did not match any call")
+
     for callee, flag, where in findings:
         print(f"DROPPED  {where}: {callee}() is passed {flag} and never tests it")
     if not quiet:
-        print(f"{len(flags)} flag constants, {len(bodies)} functions, "
+        fn_count = sum(len(v) for v in bodies.values())
+        print(f"{len(flags)} flag constants, {fn_count} functions, "
               f"{len(findings)} passed and never tested")
     if findings:
         print("Each one is a question: does the callee dispatch on the whole "
@@ -320,7 +370,7 @@ def main():
               "TESTED_ELSEWHERE with the reason. If not, every caller asking "
               "for it is being ignored.")
         return 1
-    return 0
+    return 1 if stale else 0
 
 
 if __name__ == "__main__":

@@ -665,7 +665,7 @@ known_ok() {
         # 58 `vhangup` wants CAP_SYS_TTY_CONFIG, which the container drops and
         # the guest's root has: EPERM there, and 0 here for a caller with no
         # controlling terminal, which is Linux's answer with the capability.
-        "   58 -> "*) echo table-vhangup-needs-cap-sys-tty-config table-settimeofday-needs-cap-sys-time ;;
+        "   58 -> "*) echo table-vhangup-needs-cap-sys-tty-config ;;
         # 170 `settimeofday(NULL, NULL)` wants CAP_SYS_TIME and changes
         # nothing: EPERM in the container, which drops it, and 0 for the
         # guest's root, which is Linux's answer with it (`caps_probe`, run

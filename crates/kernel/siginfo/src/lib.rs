@@ -307,3 +307,64 @@ const _: () = {
         "siginfo_ has padding"
     );
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_bytes(info: &siginfo_) -> [u8; 128] {
+        // SAFETY: `siginfo_` is 128 bytes with no implicit padding (asserted above)
+        // and all constructors/setters initialise every byte.
+        unsafe { std::mem::transmute_copy(info) }
+    }
+
+    #[test]
+    fn new_and_from_le_bytes_round_trip_header_and_payload() {
+        let mut raw = [0u8; 128];
+        raw[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+        raw[4..8].copy_from_slice(&0i32.to_le_bytes());
+        raw[8..12].copy_from_slice(&1i32.to_le_bytes()); // CLD_EXITED
+        raw[16..20].copy_from_slice(&1234i32.to_le_bytes());
+        raw[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        raw[24..28].copy_from_slice(&42i32.to_le_bytes());
+        raw[32..40].copy_from_slice(&500i64.to_le_bytes());
+        raw[40..48].copy_from_slice(&600i64.to_le_bytes());
+
+        let parsed = siginfo_::from_le_bytes(&raw);
+        assert_eq!(parsed.sig, 17);
+        assert_eq!(parsed.code, 1);
+        assert_eq!(parsed._pad0, 0);
+        assert_eq!(to_bytes(&parsed), raw);
+
+        let mut built = siginfo_::new(17, 1);
+        built.set_child(1234, 1000, 42, 500, 600);
+        assert_eq!(to_bytes(&built), raw);
+    }
+
+    #[test]
+    fn fault_kill_and_timer_setters_match_arm64_wire_offsets() {
+        let mut fault = siginfo_::new(11, 1);
+        fault.set_fault_addr(0xdead_beef_cafe_0000);
+        let b = to_bytes(&fault);
+        assert_eq!(u64::from_le_bytes(b[16..24].try_into().unwrap()), 0xdead_beef_cafe_0000);
+        assert!(b[24..].iter().all(|&x| x == 0));
+
+        let mut kill = siginfo_::new(15, 0);
+        kill.set_kill(77, 1001);
+        let b = to_bytes(&kill);
+        assert_eq!(i32::from_le_bytes(b[16..20].try_into().unwrap()), 77);
+        assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), 1001);
+
+        let mut timer = siginfo_::new(14, -2);
+        timer.set_timer(9, 3, 0x1234_5678_9abc_def0);
+        assert_eq!(timer.timer_id(), 9);
+        assert_eq!(timer.timer_value_ptr(), 0x1234_5678_9abc_def0);
+        timer.set_timer_overrun(12);
+        let b = to_bytes(&timer);
+        assert_eq!(i32::from_le_bytes(b[16..20].try_into().unwrap()), 9);
+        assert_eq!(i32::from_le_bytes(b[20..24].try_into().unwrap()), 12);
+        assert_eq!(u64::from_le_bytes(b[24..32].try_into().unwrap()), 0x1234_5678_9abc_def0);
+        assert_eq!(i32::from_le_bytes(b[32..36].try_into().unwrap()), 0);
+        assert_eq!(i32::from_le_bytes(b[36..40].try_into().unwrap()), 0);
+    }
+}

@@ -87,7 +87,7 @@ mod wait;
 
 mod create;
 pub use create::*;
-pub(crate) use create::{fd_create, fd_new};
+pub(crate) use create::fd_new;
 
 mod query;
 pub use query::*;
@@ -264,6 +264,12 @@ impl<'a> Sock<'a> {
         self.domain() == guest::PF_LOCAL
     }
 
+    /// Whether the underlying host descriptor is a `SOCK_STREAM` (includes
+    /// `AF_UNIX` `SOCK_SEQPACKET`, which Darwin backs with `SOCK_STREAM`).
+    fn uses_host_stream(&self) -> bool {
+        self.state().uses_host_stream()
+    }
+
     /// What can carry an urgent byte. Linux's unix streams can too, and the
     /// host's cannot: a send of one is `EOPNOTSUPP`.
     fn is_tcp(&self) -> bool {
@@ -287,7 +293,17 @@ impl<'a> Sock<'a> {
     /// release takes the abstract namespace's table lock, and holding this
     /// socket's while it does would be an ordering nothing else here needs.
     fn drop_names(&self) {
-        let taken = std::mem::take(&mut *self.names());
+        // Keep `self.names()` held across `unixpeer::unbind` (matching the
+        // `names -> unixpeer` order in `read_addr_for`) so a concurrent bind
+        // cannot publish a new binding before this failed bind unbinds.
+        let taken = {
+            let mut names = self.names();
+            let taken = std::mem::take(&mut *names);
+            if self.is_unix() {
+                unixpeer::with_table(|t| t.unbind(self.peer()));
+            }
+            taken
+        };
         drop(taken);
     }
 }

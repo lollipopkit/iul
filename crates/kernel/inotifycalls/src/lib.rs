@@ -172,8 +172,11 @@ fn inotify_read(fd: &ffi::fd, buf: &mut [u8]) -> isize {
         // the wait below. See this module's comment.
         let err = {
             let guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.iter().any(|e| e.names(fd)) {
+            let Some(entry) = guard.iter().find(|e| e.names(fd)) else {
                 return guest_errno::isize_::EBADF;
+            };
+            if entry.instance.has_events() {
+                continue;
             }
             let held = fs_fdobj::FdGuard::new(fd);
             drop(guard);

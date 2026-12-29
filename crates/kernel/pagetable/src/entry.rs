@@ -93,6 +93,10 @@ pub struct Data {
     /// anonymous `PROT_NONE` mapping starts closed, and until it is not there
     /// is nothing in it: the host page is `PROT_NONE` too.
     opened: AtomicBool,
+    /// Every host page of this mapping was mapped `PROT_READ | PROT_WRITE` at
+    /// creation (and host protection is never lowered), so guest `mprotect`
+    /// transitions on this mapping never need a host `mprotect(2)` syscall.
+    host_rw_all: AtomicBool,
     /// A `MAP_SHARED` file mapping. The page table tells the descriptor when
     /// the last page of one goes, which is what lets a memfd refuse
     /// `F_SEAL_WRITE` with `EBUSY` while one exists.
@@ -196,6 +200,7 @@ impl Data {
 
     fn with_chunk(host: *mut c_void, size: usize, chunk: Option<Arc<crate::copies::Chunk>>) -> Arc<Self> {
         LIVE.fetch_add(1, Relaxed);
+        let in_slot = chunk.is_some();
         Arc::new(Data {
             host,
             has_given_back: AtomicBool::new(false),
@@ -210,6 +215,7 @@ impl Data {
             chunk,
             shares: std::sync::OnceLock::new(),
             opened: AtomicBool::new(true),
+            host_rw_all: AtomicBool::new(in_slot),
             given_back: std::sync::OnceLock::new(),
         })
     }
@@ -227,6 +233,16 @@ impl Data {
     /// Whether any page of it is open to the host; see the field.
     pub(crate) fn set_opened(&self, opened: bool) {
         self.opened.store(opened, Relaxed);
+    }
+
+    /// Whether every host page in this mapping is already `PROT_READ | PROT_WRITE`.
+    #[inline]
+    pub(crate) fn host_rw_all(&self) -> bool {
+        self.host_rw_all.load(Relaxed)
+    }
+
+    pub(crate) fn set_host_rw_all(&self, rw: bool) {
+        self.host_rw_all.store(rw, Relaxed);
     }
 
     /// The host has been told these bytes, whole host pages, need not be kept.

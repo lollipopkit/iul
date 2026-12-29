@@ -149,6 +149,23 @@ impl<'a> ReadGuard<'a> {
         Some(unsafe { ReadGuard::new(mem.as_ptr()) })
     }
 
+    /// Unique identifier of this address space (`mmu.space`), stable for the
+    /// lifetime of the `mem` and never reused across `mem_init`.
+    #[inline]
+    pub fn mmu_space(&self) -> u64 {
+        // SAFETY: `self.0` is live for `'a`.
+        unsafe { (*self.mem()).mmu.space }
+    }
+
+    /// Current coherence generation (`mmu.changes`) of this address space.
+    /// Any mapping, protection, CoW, discard, truncation, or W^X code mark
+    /// change increments this counter.
+    #[inline]
+    pub fn mmu_changes(&self) -> u64 {
+        // SAFETY: `self.0` is live for `'a`; `changes` is atomic.
+        unsafe { (*self.mem()).mmu.changes.load(std::sync::atomic::Ordering::Acquire) }
+    }
+
     /// The host address a guest access at `addr` should use, resolving the
     /// fault if there is one -- a stack to grow, a reservation to commit, a
     /// copy-on-write to break. Null if the guest may not have it.

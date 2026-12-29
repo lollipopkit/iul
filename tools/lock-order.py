@@ -183,7 +183,9 @@ FUNC = re.compile(r"^[A-Za-z_][\w \*]*\s+\**(\w+)\s*\([^;]*\)\s*\{?\s*$")
 #   - `drop(guard)`, which ends a hold early. Modelled -- it is one line and it
 #     is how a Rust caller says what the C said with `unlock`.
 RUST_DOT_LOCK = re.compile(r"([A-Za-z_][\w:\.\(\)\[\]]*?)\s*\.\s*(lock|write|read)\s*\(\s*\)")
-RUST_GUARD = re.compile(r"\b([A-Z]\w*Guard)\s*::\s*(?:new|take|acquire)\s*\(")
+RUST_GUARD = re.compile(
+    r"\b([A-Z]\w*Guard)\s*::\s*(?:new|take|try_take|acquire|of|current|lock)\s*\("
+)
 RUST_LOCKS_MACRO = re.compile(
     r"\b(?:locks::)?(guard|try_guard|locked|try_locked|write_tryguard)\s*!\s*\(\s*&?\s*([A-Za-z_][\w:\.\[\]]*)"
 )
@@ -204,6 +206,10 @@ RUST_ALIASES = {
     "PidsGuard": "pids_lock",
     "InodeGuard": "inode->lock",
     "SigHandGuard": "sighand->lock",
+    "GeneralGuard": "task->general_lock",
+    "ReadGuard": "mem->lock",
+    "WriteGuard": "mem->lock",
+    "FdGuard": "fd->lock",
 }
 
 # Struct names that say nothing about which lock this is: `fd->lock` and
@@ -357,8 +363,11 @@ def add_rust_edges(root, edges):
             m = RUST_FN.match(line)
             if m:
                 fn, held = m.group(1), []
-            if test_depth is None and pending_test and "{" in line:
-                test_depth, pending_test = depth, False
+            if test_depth is None and pending_test:
+                if "{" in line:
+                    test_depth, pending_test = depth, False
+                elif ";" in line:
+                    pending_test = False
 
             opened = line.count("{") - line.count("}")
             if test_depth is None:
@@ -388,11 +397,14 @@ def add_rust_edges(root, edges):
                 for m in RUST_DROP.finditer(line):
                     held = [h for h in held if h[2] != m.group(1)]
 
-            depth += opened
-            if opened < 0:
-                held = [h for h in held if h[1] <= depth]
-                if test_depth is not None and depth <= test_depth:
-                    test_depth = None
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    held = [h for h in held if h[1] <= depth]
+                    if test_depth is not None and depth <= test_depth:
+                        test_depth = None
 
 
 def find_cycles(edges, limit=6):

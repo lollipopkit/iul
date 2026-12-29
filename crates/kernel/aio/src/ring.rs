@@ -104,6 +104,12 @@ impl Ring {
         self.word(header::TAIL).load(Ordering::Acquire)
     }
 
+    /// Whether the ring has at least one readable event after modulo
+    /// normalization of guest-writable `head` and `tail`.
+    pub fn has_pending(&self) -> bool {
+        (self.head() % self.nr) != (self.tail() % self.nr)
+    }
+
     /// Write one event at `at` and then publish `tail`: the event before the
     /// index, which is the order a reader on another CPU relies on.
     pub fn push(&self, at: u32, ev: &IoEvent, tail: u32) {
@@ -176,5 +182,16 @@ mod tests {
         let f = file(1);
         let r = Ring::map(f.as_fd(), 1, 127).unwrap();
         r.get(127);
+    }
+
+    #[test]
+    fn scribbled_tail_multiple_of_nr_is_not_pending() {
+        let f = file(1);
+        let r = Ring::map(f.as_fd(), 1, 127).unwrap();
+        r.init(0);
+        r.word(header::TAIL).store(127, Ordering::Release);
+        assert!(!r.has_pending(), "head=0, tail=nr normalizes to empty");
+        r.word(header::TAIL).store(128, Ordering::Release);
+        assert!(r.has_pending(), "head=0, tail=nr+1 has one readable slot");
     }
 }

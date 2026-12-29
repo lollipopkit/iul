@@ -146,7 +146,7 @@ impl<'a> Run<'a> {
             rcache,
             copy_back,
             jit: jitstate::install(),
-            counting: util_iulenv::env().dispatch_count || stage_trace_on() != 0,
+            counting: util_iulenv::env().dispatch_count,
         }
     }
 
@@ -466,6 +466,15 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
             return cached;
         }
         run.count(&ST_BLOCK_CACHE_MISS);
+        // Check the shared block cache before walking the page table: blocks
+        // already compiled (e.g. by another thread or evicted from this
+        // thread's 4096-slot cache) are invalidated whenever their mapping
+        // changes, so a hit here needs no page-table walk.
+        let shared = run.asbestos.cache().lookup(ip);
+        if !shared.is_null() {
+            run.set_cached(ip, shared);
+            return shared;
+        }
     }
 
     // Before the lock, because a page that is only promised is mapped here: that

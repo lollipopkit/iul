@@ -303,21 +303,5 @@ pub fn recv_flags(from_host: i32) -> i32 {
     from_host & RECV_REPORTED
 }
 
-// ------------------------------------------------------------------ the ABI
-
-/// [`Checked`], laid out for C. Padded explicitly so that neither compiler is
-/// choosing the offsets.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct CheckedAbi {
-    pub name: u64,
-    pub iov: u64,
-    pub control: u64,
-    pub namelen: u32,
-    pub iovlen: u32,
-    pub controllen: u32,
-    pub flags: i32,
-}
-
 #[cfg(test)]
 mod tests;

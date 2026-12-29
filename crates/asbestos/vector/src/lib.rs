@@ -98,14 +98,19 @@ impl Shape {
     }
 
     /// The registers a gadget of this shape runs its instruction on.
+    /// Non-accumulator shapes read their first vector operand from `v0` (same
+    /// register as `vector_end`'s result) so back-to-back vector instructions
+    /// can skip `vector_begin`'s load via `q0` forwarding.
     pub fn registers(self) -> u32 {
         match self {
-            Shape::One | Shape::OneKept => 1 << 5,
-            Shape::Two | Shape::TwoKept | Shape::ByAmount | Shape::Compare => 1 << 5 | 2 << 16,
-            Shape::Three => 1 << 5 | 2 << 16 | 3 << 10,
-            Shape::ToGeneral => 10 | 1 << 5,
+            Shape::One => 0,
+            Shape::OneKept => 1 << 5,
+            Shape::Two | Shape::ByAmount | Shape::Compare => 2 << 16,
+            Shape::TwoKept => 1 << 5 | 2 << 16,
+            Shape::Three => 2 << 16 | 3 << 10,
+            Shape::ToGeneral => 10,
             Shape::FromGeneral => 10 << 5,
-            Shape::CompareZero => 1 << 5,
+            Shape::CompareZero => 0,
         }
     }
 }
@@ -196,7 +201,46 @@ pub fn table() -> Vec<Entry> {
 
 type All = Vec<Entry>;
 
+/// Rewrite the first-source vector/scalar register (`v1`/`d1`/`s1`/`h1`/`b1`/`q1`)
+/// in `text`'s operand list to register 0 so non-accumulator shapes operate on
+/// `v0` directly (matching `vector_begin` and `Shape::registers`).
+fn rename_src1_to_0(text: &str) -> String {
+    let Some((mnemonic, operands)) = text.split_once(' ') else {
+        return text.to_string();
+    };
+    let b = operands.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(mnemonic);
+    out.push(' ');
+    let mut i = 0;
+    while i < b.len() {
+        let is_reg_prefix = matches!(b[i], b'v' | b'd' | b's' | b'h' | b'b' | b'q');
+        let prev_ok = i == 0 || matches!(b[i - 1], b' ' | b',' | b'{');
+        let next_is_1 = b.get(i + 1) == Some(&b'1');
+        let after_ok = b.get(i + 2).is_none_or(|c| matches!(c, b'.' | b',' | b'}' | b' '));
+        if is_reg_prefix && prev_ok && next_is_1 && after_ok {
+            out.push(b[i] as char);
+            out.push('0');
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn add(all: &mut All, shape: Shape, word: u32, text: String) {
+    let text = match shape {
+        Shape::One
+        | Shape::Two
+        | Shape::Three
+        | Shape::ToGeneral
+        | Shape::Compare
+        | Shape::CompareZero
+        | Shape::ByAmount => rename_src1_to_0(&text),
+        Shape::OneKept | Shape::TwoKept | Shape::FromGeneral => text,
+    };
     all.push(Entry { shape, word, text });
 }
 
@@ -1016,10 +1060,10 @@ mod tests {
             table().into_iter().filter(|e| e.shape == f.shape).nth(f.index as usize).map(|e| e.text)
         };
         // add v31.4s, v30.4s, v29.4s; fmadd d3, d4, d5, d6; fcmp d7, d8; fcvtzs w9, s10
-        assert_eq!(text(0x4ebd_87df).unwrap(), "add v0.4s, v1.4s, v2.4s");
-        assert_eq!(text(0x1f45_1883).unwrap(), "fmadd d0, d1, d2, d3");
-        assert_eq!(text(0x1e68_20e0).unwrap(), "fcmp d1, d2");
-        assert_eq!(text(0x1e38_0149).unwrap(), "fcvtzs w10, s1");
+        assert_eq!(text(0x4ebd_87df).unwrap(), "add v0.4s, v0.4s, v2.4s");
+        assert_eq!(text(0x1f45_1883).unwrap(), "fmadd d0, d0, d2, d3");
+        assert_eq!(text(0x1e68_20e0).unwrap(), "fcmp d0, d2");
+        assert_eq!(text(0x1e38_0149).unwrap(), "fcvtzs w10, s0");
         // Not instructions: add v0.1d; fcmp with its low bits set.
         assert_eq!(text(0x0ee0_8400), None);
         assert_eq!(text(0x1e68_20e1), None);

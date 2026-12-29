@@ -242,9 +242,6 @@ pub(crate) fn fix_setfsuid(caps: &mut Caps, securebits: u32, old_fs: u32, new_fs
 
 // ------------------------------------------------------- file capabilities
 
-/// The `security.capability` attribute's name.
-pub const XATTR_NAME_CAPS: &[u8] = b"security.capability";
-
 const VFS_CAP_REVISION_MASK: u32 = 0xff00_0000;
 const VFS_CAP_REVISION_1: u32 = 0x0100_0000;
 const VFS_CAP_REVISION_2: u32 = 0x0200_0000;

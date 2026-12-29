@@ -422,3 +422,123 @@ fn the_c_api_links_queues_and_closes() {
     assert!(!unixpeer_has_peer(client));
     assert!(unixpeer_close(client).is_empty());
 }
+
+#[test]
+fn cycle_gc_reclaims_unreachable_socketpair_cycle_and_preserves_reachable_ones() {
+    use std::sync::Arc;
+    let mut t = Table::default();
+    let fd_a = fs_fdobj::Owned::new(Arc::new(fs_fdobj::ffi::fd::default()));
+    let fd_b = fs_fdobj::Owned::new(Arc::new(fs_fdobj::ffi::fd::default()));
+    let weak_a = fd_a.downgrade();
+    let weak_b = fd_b.downgrade();
+
+    let a = t.open(cred(1)).unwrap();
+    let b = t.open(cred(2)).unwrap();
+    t.bind_fd(a, &fd_a);
+    t.bind_fd(b, &fd_b);
+    t.link(a, b);
+
+    // Send `a` into `b`'s inbox and `b` into `a`'s inbox.
+    assert!(t.queue(a, None, vec![fd_a.clone()]).is_ok());
+    assert!(t.queue(b, None, vec![fd_b.clone()]).is_ok());
+
+    // While at least one external reference remains (`fd_b`), both `a` and `b`
+    // are reachable and must NOT be collected.
+    drop(fd_a);
+    assert!(t.collect_cycles().is_empty(), "b still has an external owner");
+    assert_eq!(weak_a.strong_count(), 1);
+    assert_eq!(weak_b.strong_count(), 2);
+
+    // Drop the last external reference: now `a` and `b` keep only each other alive.
+    drop(fd_b);
+    let reclaimed = t.collect_cycles();
+    assert_eq!(reclaimed.len(), 2, "both cyclic messages are reclaimed");
+    drop(reclaimed);
+    assert_eq!(weak_a.strong_count(), 0);
+    assert_eq!(weak_b.strong_count(), 0);
+}
+
+#[test]
+fn cycle_gc_marks_outbox_targets_of_reachable_listener_even_outside_pending() {
+    use std::sync::Arc;
+    let mut t = Table::default();
+    let fd_listener = fs_fdobj::Owned::new(Arc::new(fs_fdobj::ffi::fd::default()));
+    let fd_client = fs_fdobj::Owned::new(Arc::new(fs_fdobj::ffi::fd::default()));
+    let fd_carried = fs_fdobj::Owned::new(Arc::new(fs_fdobj::ffi::fd::default()));
+
+    let listener = t.open(cred(1)).unwrap();
+    let client = t.open(cred(2)).unwrap();
+    let carried = t.open(cred(3)).unwrap();
+    let sender = t.open(cred(4)).unwrap();
+    t.bind_fd(listener, &fd_listener);
+    t.bind_fd(client, &fd_client);
+    t.bind_fd(carried, &fd_carried);
+    assert!(t.set_socket_id(listener, 77));
+    // Client expects listener (bound id 77) without an entry in `self.pending`,
+    // matching the sweep predicate; its outbox carries `carried`, which itself
+    // has a queued message in its inbox.
+    assert!(t.expect_peer(client, 77, b"/tmp/l", false));
+    assert!(t.queue(client, None, vec![fd_carried.clone()]).is_ok());
+    t.link(sender, carried);
+    assert!(t.queue(sender, None, Vec::new()).is_ok());
+
+    drop(fd_client);
+    drop(fd_carried);
+    // `listener` is still externally owned -> `client`'s outbox is preserved
+    // AND `carried` inside it must be marked reachable so `carried`'s inbox
+    // is NOT drained.
+    assert!(t.collect_cycles().is_empty());
+    assert_eq!(t.queued_fds(carried), 0);
+    assert_eq!(t.close(carried).len(), 1);
+    drop(fd_listener);
+}
+
+#[test]
+fn plain_drop_of_socket_fd_triggers_cycle_gc_without_close_call() {
+    use std::sync::Arc;
+    fs_fdobj::ffi::set_socket_close_hook(collect_cycles_if_queued);
+
+    let make_sock_fd = || {
+        let mut raw = fs_fdobj::ffi::fd::default();
+        raw.type_ = fs_fdobj::ffi::S_IFSOCK as fs_fdobj::ffi::mode_t_;
+        fs_fdobj::Owned::new(Arc::new(raw))
+    };
+    let fd_a = make_sock_fd();
+    let fd_b = make_sock_fd();
+    let weak_a = fd_a.downgrade();
+    let weak_b = fd_b.downgrade();
+
+    let (a, b) = with_table(|t| {
+        let a = t.open(cred(10)).unwrap();
+        let b = t.open(cred(11)).unwrap();
+        t.bind_fd(a, &fd_a);
+        t.bind_fd(b, &fd_b);
+        t.link(a, b);
+        assert!(t.queue(a, None, vec![fd_a.clone()]).is_ok());
+        assert!(t.queue(b, None, vec![fd_b.clone()]).is_ok());
+        (a, b)
+    });
+
+    // Drop without calling `.close()`, as `syscall_refs_drain` does.
+    drop(fd_a);
+    assert_eq!(weak_a.strong_count(), 1);
+    drop(fd_b);
+    assert_eq!(weak_a.strong_count(), 0, "cycle collected on plain drop");
+    assert_eq!(weak_b.strong_count(), 0, "cycle collected on plain drop");
+
+    // Clean up test endpoints from the global table.
+    let _ = with_table(|t| (t.close(a), t.close(b)));
+}
+
+#[test]
+fn per_endpoint_queue_cap_refuses_excess_messages() {
+    let mut t = Table::default();
+    let a = t.open(cred(1)).unwrap();
+    let b = t.open(cred(2)).unwrap();
+    t.link(a, b);
+    for _ in 0..MAX_QUEUED_PER_ENDPOINT {
+        assert!(t.queue(a, None, Vec::new()).is_ok());
+    }
+    assert!(t.queue(a, None, Vec::new()).is_err());
+    assert_eq!(t.close(b).len(), MAX_QUEUED_PER_ENDPOINT);
+}

@@ -102,59 +102,90 @@ impl Owner {
 
 mod deadlock {
     use crate::Owner;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
     /// How far a chain is followed. Linux's `MAX_DEADLK_ITERATIONS`: a chain
     /// longer than this is not called a deadlock, and the request waits.
     const MAX_DEPTH: usize = 10;
 
-    /// Who is waiting on whom, by owner. Linux's `blocked_hash`.
-    ///
-    /// Keyed on [`Owner`] rather than on a `usize`, which is what it was: this
-    /// is the same owner the records carry, and two spellings of one concept
-    /// is what let that alias claim to be a `struct fdtable *` while carrying
-    /// a `struct fd *` half the time.
-    static WAITS: Mutex<BTreeMap<Owner, Owner>> = Mutex::new(BTreeMap::new());
+    type WaitMap = BTreeMap<Owner, Vec<(u64, Vec<Owner>)>>;
 
-    fn table() -> MutexGuard<'static, BTreeMap<Owner, Owner>> {
+    /// Who is waiting on whom, by owner and per-waiter token so multiple
+    /// threads sharing one `Owner::Table` do not overwrite or erase each
+    /// other's wait edges, and a write lock blocked on several readers records
+    /// every blocker.
+    static WAITS: Mutex<WaitMap> = Mutex::new(BTreeMap::new());
+    static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn table() -> MutexGuard<'static, WaitMap> {
         WAITS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether `requester` waiting on `blocker` would close a cycle: `blocker`
-    /// is waiting, directly or through up to [`MAX_DEPTH`] others, on a lock
-    /// `requester` holds.
-    pub fn closes_cycle(blocker: Owner, requester: Owner) -> bool {
-        walk(&table(), blocker, requester)
-    }
-
-    fn walk(waits: &BTreeMap<Owner, Owner>, blocker: Owner, requester: Owner) -> bool {
-        let mut at = blocker;
-        for _ in 0..=MAX_DEPTH {
-            if at == requester {
+    /// Bounded BFS up to `MAX_DEPTH` edges from `blockers` looking for `requester`.
+    fn walk(waits: &WaitMap, blockers: &[Owner], requester: Owner) -> bool {
+        let mut visited: BTreeSet<Owner> = BTreeSet::new();
+        let mut queue: VecDeque<(Owner, usize)> = VecDeque::new();
+        for &b in blockers {
+            if b == requester {
                 return true;
             }
-            match waits.get(&at) {
-                Some(next) => at = *next,
-                None => return false,
+            if visited.insert(b) {
+                queue.push_back((b, 0));
+            }
+        }
+        while let Some((at, depth)) = queue.pop_front() {
+            if depth >= MAX_DEPTH {
+                continue;
+            }
+            if let Some(entries) = waits.get(&at) {
+                for (_, nexts) in entries {
+                    for &next in nexts {
+                        if next == requester {
+                            return true;
+                        }
+                        if visited.insert(next) {
+                            queue.push_back((next, depth + 1));
+                        }
+                    }
+                }
             }
         }
         false
     }
 
-    /// An owner parked on another's lock, for as long as this exists.
-    pub struct Waiting(Owner);
+    /// An owner parked on one or more blockers, for as long as this exists.
+    pub struct Waiting {
+        id: u64,
+        owner: Owner,
+    }
 
     impl Waiting {
-        pub fn new(owner: Owner, blocker: Owner) -> Waiting {
-            table().insert(owner, blocker);
-            Waiting(owner)
+        /// Atomically check whether `owner` waiting on `blockers` would close a
+        /// deadlock cycle and, if not, register the wait edge under the same lock.
+        pub fn try_enter(owner: Owner, blockers: Vec<Owner>) -> Option<Waiting> {
+            let mut waits = table();
+            if walk(&waits, &blockers, owner) {
+                return None;
+            }
+            let id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
+            waits.entry(owner).or_default().push((id, blockers));
+            Some(Waiting { id, owner })
         }
     }
 
     impl Drop for Waiting {
         fn drop(&mut self) {
-            table().remove(&self.0);
+            let mut waits = table();
+            if let Some(entries) = waits.get_mut(&self.owner) {
+                if let Some(pos) = entries.iter().position(|(id, _)| *id == self.id) {
+                    entries.swap_remove(pos);
+                }
+                if entries.is_empty() {
+                    waits.remove(&self.owner);
+                }
+            }
         }
     }
 
@@ -169,76 +200,85 @@ mod deadlock {
             Owner::Table(n)
         }
 
+        fn insert_edge(waits: &mut WaitMap, waiter: Owner, blockers: Vec<Owner>) {
+            let id = NEXT_WAITER_ID.fetch_add(1, Ordering::Relaxed);
+            waits.entry(waiter).or_default().push((id, blockers));
+        }
+
         #[test]
         fn a_direct_cycle_is_refused_and_an_open_chain_is_not() {
-            let mut waits = BTreeMap::new();
+            let mut waits = WaitMap::new();
             // B is waiting on A. A asking to wait on B closes the cycle.
-            waits.insert(o(2), o(1));
-            assert!(walk(&waits, o(2), o(1)));
+            insert_edge(&mut waits, o(2), vec![o(1)]);
+            assert!(walk(&waits, &[o(2)], o(1)));
             // A third party asking to wait on B is a chain, not a cycle.
-            assert!(!walk(&waits, o(2), o(3)));
+            assert!(!walk(&waits, &[o(2)], o(3)));
             // And nobody waiting on the blocker at all.
-            assert!(!walk(&BTreeMap::new(), o(2), o(1)));
+            assert!(!walk(&WaitMap::new(), &[o(2)], o(1)));
         }
 
         #[test]
         fn a_cycle_through_others_is_found() {
-            let mut waits = BTreeMap::new();
-            waits.insert(o(3), o(2)); // C waits on B
-            waits.insert(o(2), o(1)); // B waits on A
+            let mut waits = WaitMap::new();
+            insert_edge(&mut waits, o(3), vec![o(2)]); // C waits on B
+            insert_edge(&mut waits, o(2), vec![o(1)]); // B waits on A
             assert!(
-                walk(&waits, o(3), o(1)),
+                walk(&waits, &[o(3)], o(1)),
                 "A waiting on C closes A -> C -> B -> A"
             );
-            assert!(!walk(&waits, o(3), o(9)));
+            assert!(!walk(&waits, &[o(3)], o(9)));
         }
 
         #[test]
         fn a_chain_longer_than_linux_follows_is_not_called_a_deadlock() {
-            let mut waits = BTreeMap::new();
+            let mut waits = WaitMap::new();
             for i in 2..=(MAX_DEPTH + 3) {
-                waits.insert(o(i), o(i - 1));
+                insert_edge(&mut waits, o(i), vec![o(i - 1)]);
             }
             // The cycle would close at 1, which is MAX_DEPTH + 2 hops away.
-            assert!(!walk(&waits, o(MAX_DEPTH + 3), o(1)));
+            assert!(!walk(&waits, &[o(MAX_DEPTH + 3)], o(1)));
             // A cycle within the bound is found.
-            assert!(walk(&waits, o(MAX_DEPTH + 1), o(1)));
+            assert!(walk(&waits, &[o(MAX_DEPTH + 1)], o(1)));
         }
 
         #[test]
-        fn a_wait_is_recorded_only_while_it_lasts() {
+        fn a_wait_is_recorded_only_while_it_lasts_and_multi_thread_waits_coexist() {
             let owner = o(0xdead_0001);
-            let blocker = o(0xdead_0002);
-            {
-                let _w = Waiting::new(owner, blocker);
-                assert!(closes_cycle(owner, blocker));
-            }
-            assert!(!closes_cycle(owner, blocker));
+            let b1 = o(0xdead_0002);
+            let b2 = o(0xdead_0003);
+            let w1 = Waiting::try_enter(owner, vec![b1]).expect("first thread wait");
+            let w2 = Waiting::try_enter(owner, vec![b2]).expect("second thread wait on same table");
+            // Both blockers see a cycle back to `owner`.
+            assert!(Waiting::try_enter(b1, vec![owner]).is_none());
+            assert!(Waiting::try_enter(b2, vec![owner]).is_none());
+            // Dropping thread 2's wait must NOT erase thread 1's wait.
+            drop(w2);
+            assert!(Waiting::try_enter(b1, vec![owner]).is_none());
+            assert!(Waiting::try_enter(b2, vec![owner]).is_some());
+            drop(w1);
+            assert!(Waiting::try_enter(b1, vec![owner]).is_some());
+        }
+
+        #[test]
+        fn write_lock_blocked_on_multiple_readers_detects_cycle_via_any_holder() {
+            let a = o(0xbeef_0001);
+            let b = o(0xbeef_0002);
+            let c = o(0xbeef_0003);
+            // B is waiting on C; A is not waiting on anyone.
+            let _wb = Waiting::try_enter(b, vec![c]).expect("B waits on C");
+            // C requests a write lock blocked by BOTH A and B -> must detect C -> B -> C.
+            assert!(Waiting::try_enter(c, vec![a, b]).is_none());
         }
 
         /// **A table owner and a description owner are not the same owner**,
-        /// even at one address. They cannot collide in the product -- a
-        /// `struct fd` and a `struct fdtable` are different allocations -- so
-        /// this is about the type rather than about a defect: before
-        /// 2026-09-16 both were a bare `usize` and this assertion could not be
-        /// written at all.
+        /// even at one address.
         #[test]
         fn the_two_kinds_of_owner_are_distinct() {
-            let mut waits = BTreeMap::new();
-            // Description 1 is waiting on description 2.
-            waits.insert(Owner::Description(1), Owner::Description(2));
-            assert!(walk(&waits, Owner::Description(1), Owner::Description(2)));
-
-            // **Table 1 is a different owner**, so it is waiting on nothing
-            // and this chain does not reach description 2.
-            //
-            // The mixed pair is what isolates the kind, and the first version
-            // of this test did not have it: asking `walk(Table(1), Table(2))`
-            // answers false whether or not the lookup distinguishes them, so
-            // it passed with an `Ord` that ignored the variant. A check that
-            // accepts either answer is not a check.
+            let mut waits = WaitMap::new();
+            insert_edge(&mut waits, Owner::Description(1), vec![Owner::Description(2)]);
+            assert!(walk(&waits, &[Owner::Description(1)], Owner::Description(2)));
             assert!(
-                !walk(&waits, Owner::Table(1), Owner::Description(2)),
+                !walk(&waits, &[Owner::Table(1)], Owner::Description(2)),
                 "a table owner is not the description owner at the same address"
             );
         }

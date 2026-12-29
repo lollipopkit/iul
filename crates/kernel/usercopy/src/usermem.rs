@@ -29,6 +29,7 @@
 //! cached the interior pointer to it. Same one acquire load; `taskview::mem_of`
 //! adds a constant, because `struct mm` embeds its `struct mem` by value.
 
+use std::cell::RefCell;
 use std::ffi::c_int;
 
 use pagetable::memlock::ReadGuard;
@@ -38,6 +39,133 @@ use crate::{Access, Pages};
 use crate::ffi;
 
 const EFAULT: c_int = crate::EFAULT;
+const PAGE_MASK: u64 = !(crate::PAGE_SIZE - 1);
+const CACHE_SIZE: usize = 16;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    space: u64,
+    gen_: u64,
+    page: u64,
+    page_if_writable: u64,
+    host: *mut u8,
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        space: 0,
+        gen_: 0,
+        page: u64::MAX,
+        page_if_writable: u64::MAX,
+        host: std::ptr::null_mut(),
+    };
+}
+
+thread_local! {
+    /// Per-thread 16-entry software page cache for `ReadGuard`-protected user
+    /// copies. Kept separate from the interpreter's `ffi::tlb` so memory-pressure
+    /// `emu_tlb::give_back` (`MAP_FIXED` over `tlb.entries`) can never race with
+    /// an active syscall's usercopy.
+    static USERCOPY_CACHE: RefCell<[CacheEntry; CACHE_SIZE]> =
+        const { RefCell::new([CacheEntry::EMPTY; CACHE_SIZE]) };
+}
+
+#[inline]
+fn cache_slot(page: u64) -> usize {
+    (((page >> crate::PAGE_BITS) ^ (page >> (crate::PAGE_BITS + 13))) as usize) & (CACHE_SIZE - 1)
+}
+
+#[inline]
+fn cache_lookup(space: u64, gen_: u64, addr: u64, access: Access) -> Option<*mut u8> {
+    if access == Access::WritePtrace {
+        return None;
+    }
+    let page = addr & PAGE_MASK;
+    let off = (addr & (crate::PAGE_SIZE - 1)) as usize;
+    let slot = cache_slot(page);
+    USERCOPY_CACHE
+        .try_with(|c| {
+            let cache = c.borrow();
+            let e = cache[slot];
+            let match_page = match access {
+                Access::Read => e.page == page,
+                Access::Write => e.page_if_writable == page,
+                Access::WritePtrace => false,
+            };
+            if match_page && e.space == space && e.gen_ == gen_ {
+                Some(e.host.wrapping_add(off))
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn cache_insert(space: u64, gen_: u64, addr: u64, host_ptr: *mut u8, access: Access) {
+    if access == Access::WritePtrace {
+        return;
+    }
+    let page = addr & PAGE_MASK;
+    let off = (addr & (crate::PAGE_SIZE - 1)) as usize;
+    let slot = cache_slot(page);
+    let host_page = host_ptr.wrapping_sub(off);
+    let _ = USERCOPY_CACHE.try_with(|c| {
+        let mut cache = c.borrow_mut();
+        let prev = cache[slot];
+        let writable = access == Access::Write
+            || (prev.space == space && prev.gen_ == gen_ && prev.page_if_writable == page);
+        let page_if_writable = if writable { page } else { u64::MAX };
+        cache[slot] = CacheEntry {
+            space,
+            gen_,
+            page,
+            page_if_writable,
+            host: host_page,
+        };
+    });
+}
+
+/// One address space, for the duration of one copy, with its lock held and a
+/// generation-checked per-thread translation cache in front of `resolve`.
+struct CachedReadGuard<'a> {
+    held: ReadGuard<'a>,
+    space: u64,
+}
+
+impl<'a> CachedReadGuard<'a> {
+    #[inline]
+    fn new(held: ReadGuard<'a>) -> Self {
+        let space = held.mmu_space();
+        Self { held, space }
+    }
+}
+
+impl Pages for CachedReadGuard<'_> {
+    #[inline]
+    fn map(&mut self, addr: u64, len: usize, access: Access) -> Option<*mut u8> {
+        let _ = len; // never crosses a page, so one lookup answers it
+        // Reload `mmu_changes` on every lookup: `mmu_mark_code_page` and
+        // `eof::file_shrunk` bump it without taking `mem->lock` for writing.
+        let now = self.held.mmu_changes();
+        if let Some(p) = cache_lookup(self.space, now, addr, access) {
+            return Some(p);
+        }
+
+        let p = self.held.resolve(addr, access as c_int);
+        if p.is_null() {
+            return None;
+        }
+        let after = self.held.mmu_changes();
+        // Cache only when no concurrent mapping/CoW/W^X/truncate change moved
+        // `changes` across `resolve`, matching `tlb_handle_miss`'s invariant.
+        if now == after {
+            cache_insert(self.space, after, addr, p, access);
+        }
+        Some(p)
+    }
+}
 
 /// One address space, for the duration of one copy, with its lock held.
 ///
@@ -71,12 +199,12 @@ const MAX_PAGE: u64 = ffi::USER_ADDR_MAX_PAGE;
 /// thread cannot reach the page table. It is still a defect — nothing but a
 /// guest thread has a reason to copy guest memory — so it is said once, on
 /// stderr, rather than answered silently.
-fn current_held() -> Option<ReadGuard<'static>> {
+fn current_held() -> Option<CachedReadGuard<'static>> {
     if taskview::current().is_null() {
         eprintln!("user copy from a thread with no task; answering EFAULT");
         return None;
     }
-    ReadGuard::current()
+    ReadGuard::current().map(CachedReadGuard::new)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +353,40 @@ mod tests {
         assert_eq!(MAX_PAGE, 0xF_FFFF_FFFF);
         assert!(!crate::range_ok((MAX_PAGE + 1) << 12, 1, MAX_PAGE));
         assert!(crate::range_ok(MAX_PAGE << 12, 1, MAX_PAGE));
+    }
+
+    #[test]
+    fn usercopy_cache_respects_space_generation_and_write_upgrade() {
+        let mut backing = [0u8; 4096];
+        let base = backing.as_mut_ptr();
+        let addr = 0x10_4000u64 + 0x123;
+        let host_at = base.wrapping_add(0x123);
+
+        // Insert read-only entry: read hits across offsets, write misses.
+        cache_insert(1, 10, addr, host_at, Access::Read);
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x456, Access::Read), Some(base.wrapping_add(0x456)));
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x456, Access::Write), None);
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x456, Access::WritePtrace), None);
+
+        // Upgrade same (space, gen_, page) to writable: both read and write hit.
+        cache_insert(1, 10, addr, host_at, Access::Write);
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x80, Access::Write), Some(base.wrapping_add(0x80)));
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x80, Access::Read), Some(base.wrapping_add(0x80)));
+
+        // Re-inserting Read at same (space, gen_, page) must preserve write permission.
+        cache_insert(1, 10, addr, host_at, Access::Read);
+        assert_eq!(cache_lookup(1, 10, 0x10_4000 + 0x80, Access::Write), Some(base.wrapping_add(0x80)));
+
+        // Generation bump or space change invalidates both read and write.
+        assert_eq!(cache_lookup(1, 11, addr, Access::Read), None);
+        assert_eq!(cache_lookup(1, 11, addr, Access::Write), None);
+        assert_eq!(cache_lookup(2, 10, addr, Access::Read), None);
+        assert_eq!(cache_lookup(2, 10, addr, Access::Write), None);
+
+        // WritePtrace never populates the cache.
+        cache_insert(1, 12, addr, host_at, Access::WritePtrace);
+        assert_eq!(cache_lookup(1, 12, addr, Access::Read), None);
+        assert_eq!(cache_lookup(1, 12, addr, Access::Write), None);
     }
 
     // `a_null_address_space_is_a_fault_rather_than_a_dereference` and

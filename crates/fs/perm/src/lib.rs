@@ -148,3 +148,26 @@ pub fn setattr_check(stat: &ffi::statbuf, attr: ffi::Attr) -> Result<ffi::Attr, 
     })
     .unwrap_or(Err(-1))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_task_refuses_access_link_and_setattr_with_expected_errnos() {
+        let st = ffi::statbuf {
+            mode: 0o104755,
+            uid: 1000,
+            gid: 1000,
+            ..Default::default()
+        };
+        assert_eq!(access_check(&st, 4), Err(-13));
+        assert_eq!(link_check(&st), Err(-1));
+        assert_eq!(setattr_check(&st, ffi::Attr::Mode(0o644)), Err(-1));
+        assert_eq!(setattr_check(&st, ffi::Attr::Size(0)), Err(-1));
+        assert_eq!(mode_after_write(&st), None);
+        // Without a task (embedder context), chown drops set-id bits on regular files.
+        let stripped = mode_after_chown(&st, ffi::Owner { uid: Some(0), gid: None, mode: None });
+        assert_eq!(stripped, Some(0o100755));
+    }
+}

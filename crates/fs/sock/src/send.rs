@@ -34,7 +34,7 @@ pub(crate) struct With<'a> {
 /// nothing interrupts, and all or none of a message. `flags` are the guest's.
 pub(crate) fn send(sock: &Sock<'_>, bufs: &mut [IoSlice<'_>], with: With<'_>, flags: c_int) -> Result<usize, Errno> {
     let blocking = flags & guest::MSG_DONTWAIT == 0 && !sock.nonblocking();
-    let stream = sock.ty() == guest::SOCK_STREAM;
+    let stream = sock.uses_host_stream();
     let real = sock.real()?;
     let mut go = || deliver(real, stream, sock.is_unix(), blocking, bufs, with, send_flags(sock, flags));
     let mut answer = go();

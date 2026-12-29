@@ -42,7 +42,7 @@ fn do_mmap(
     mut prot: c_int,
     flags: c_uint,
     fd_no: c_int,
-    offset: i64,
+    offset: u64,
 ) -> Result<i64, Errno> {
     let pages = page_round_up(len);
     if pages == 0 {
@@ -69,7 +69,7 @@ fn do_mmap(
         } else {
             USER_ADDR_MAX_PAGE
         };
-        if page + pages > limit {
+        if page.checked_add(pages).is_none_or(|end| end > limit) {
             if !movable {
                 return Err(Errno::ENOMEM);
             }
@@ -84,6 +84,17 @@ fn do_mmap(
     // after.
     if mmflags::deny_write_exec(current_flags(), prot as u32, prot as u32) {
         return Err(Errno::EACCES);
+    }
+
+    // Linux's `do_mmap`: after address placement checks, a file mapping whose
+    // offset or end byte overflows signed `loff_t` (`i64::MAX`) is `EOVERFLOW`.
+    if flags & MMAP_ANONYMOUS == 0 {
+        let byte_len = pages.checked_mul(PAGE_SIZE).ok_or(Errno::EOVERFLOW)?;
+        if offset > i64::MAX as u64
+            || offset.checked_add(byte_len).is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(Errno::EOVERFLOW);
+        }
     }
 
     // MAP_FIXED_NOREPLACE is what a program uses to reserve a range
@@ -183,7 +194,7 @@ fn do_mmap(
             guard.map_nothing(page, pages, prot as c_uint)?;
         }
     } else {
-        let err = mmap_map_file(guard, fd_no, page, pages, offset, prot as c_uint, flags);
+        let err = mmap_map_file(guard, fd_no, page, pages, offset as i64, prot as c_uint, flags);
         if err < 0 {
             return Err(Errno::from_negative_or_eio(err));
         }
@@ -241,7 +252,7 @@ pub fn sys_mmap64(
     // A `Result` since 2026-09-30. It was an address or a negative errno in one
     // `i64`, split here, with a comment saying `share::map` shared it -- which
     // it did not: that calls `map_file_pages`.
-    do_mmap(&mut mem_write(), addr, len, prot, flags, fd_no, offset as i64)
+    do_mmap(&mut mem_write(), addr, len, prot, flags, fd_no, offset)
 }
 
 /// The mapping operations another crate performs on a descriptor it holds
@@ -503,6 +514,7 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
             let Some(ext) = extension_of(&guard, start + old_pages - 1, mapping) else {
                 return Err(Errno::ENOMEM);
             };
+            mm::extension_offset_ok(new_pages - old_pages, &ext)?;
             let reclaimed = guard.charged_pages(dest, new_pages);
             if !mm::extension_would_fit((new_pages - old_pages).saturating_sub(reclaimed), mapping, &ext) {
                 return Err(Errno::ENOMEM);

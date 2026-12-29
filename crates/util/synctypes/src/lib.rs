@@ -51,7 +51,7 @@
 #![allow(non_camel_case_types)]
 
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 pub use libc::{pthread_cond_t, pthread_mutex_t, pthread_t};
 
@@ -334,15 +334,67 @@ impl Drop for cond_t {
 ///
 /// What a reader parks on while a writer holds it is a mutex and a condition
 /// variable, which tolerate the same storm (a spurious wake-up is a recheck).
+/// Number of cache-line-isolated reader count stripes in [`wrlock_t`].
+/// Power of two so thread-to-stripe mapping is a bitmask.
+pub const WRLOCK_STRIPES: usize = 16;
+
+/// High bit set in a counter (`val` or a stripe) while a writer owns it.
+/// Bit 30 (`WRLOCK_SHARDED_BIT`) is permanently set in `val` once the lock
+/// promotes to sharded mode so a racing unsharded `fetch_add` on `val` always
+/// sees a non-zero bit and redirects to the sharded path.
+/// Low 30 bits hold the active reader count.
+pub const WRLOCK_WRITER_BIT: u32 = 1 << 31;
+pub const WRLOCK_SHARDED_BIT: u32 = 1 << 30;
+
+/// Adaptive sharding states of [`wrlock_t::mode`]:
+/// - `0` (`WRLOCK_MODE_UNSHARDED`): fresh unsharded lock with no reader yet.
+/// - `1..=128`: unsharded lock carrying the initial reader's thread tag so the
+///   very first overlapping read from a distinct thread triggers promotion
+///   while single-threaded nested reads stay unsharded.
+/// - `129` (`WRLOCK_MODE_PROMOTING`): promotion requested; flips to sharded on
+///   next zero-reader drain or write unlock.
+/// - `130` (`WRLOCK_MODE_SHARDED`): per-stripe reader counters active.
+pub const WRLOCK_MODE_UNSHARDED: u32 = 0;
+pub const WRLOCK_MODE_PROMOTING: u32 = 129;
+pub const WRLOCK_MODE_SHARDED: u32 = 130;
+/// Low 16 bits of `used_mask`: stripes published so every subsequent writer
+/// claims them. High 16 bits: stripes whose registration handshake with any
+/// prior writer has completed (`ready_mask`), so other threads sharing the
+/// stripe may safely enter the fast path.
+pub const WRLOCK_USED_BITS: u32 = 0xffff;
+pub const WRLOCK_READY_SHIFT: u32 = 16;
+
+/// One 128-byte-stride reader counter stripe (Apple Silicon cache line size).
+/// Uses explicit padding rather than `align(128)` so `align_of::<wrlock_t>()`
+/// stays 8 (matching `mem`/`mm` ABI assertions) while guaranteeing every
+/// `stripes[i].count` sits on a distinct 128-byte cache line (`A + i * 128`).
+#[repr(C)]
+pub struct WrlockStripe {
+    pub count: AtomicU32,
+    _pad: [u8; 124],
+}
+
+impl WrlockStripe {
+    pub const fn new() -> Self {
+        Self { count: AtomicU32::new(0), _pad: [0; 124] }
+    }
+}
+
+impl Default for WrlockStripe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[repr(C)]
 pub struct wrlock_t {
-    /// The lock: the reader count, -1 while a writer holds it, 0 when free.
-    ///
-    /// `_Atomic int` in `util/sync.h`, where it shadowed the pthread object's
-    /// own count; it is the only count now.
-    val: AtomicI32,
+    /// Primary lock word: unsharded reader count in bits 0..30, and
+    /// [`WRLOCK_WRITER_BIT`] in bit 31 whenever a writer holds or is claiming
+    /// the lock (in both unsharded and sharded modes). Kept at offset 0 for
+    /// hang reports / debuggers.
+    val: AtomicU32,
     /// How many writers are waiting, which is what gives a writer preference
-    /// over an arriving reader. `_Atomic int`, as [`wrlock_t::val`].
+    /// over an arriving reader.
     writers_waiting: AtomicI32,
     /// How many readers are parked on [`wrlock_t::wake`], so a writer that
     /// releases with none skips the wake-up.
@@ -355,16 +407,76 @@ pub struct wrlock_t {
     file: AtomicPtr<std::ffi::c_char>,
     /// See [`wrlock_t::line`].
     pid: AtomicI32,
-    /// What a parked reader holds while it checks [`wrlock_t::val`].
+    /// Adaptive mode: [`WRLOCK_MODE_UNSHARDED`] (0), initial reader owner tag
+    /// (`1..=128`), [`WRLOCK_MODE_PROMOTING`] (129), or [`WRLOCK_MODE_SHARDED`] (130).
+    mode: AtomicU32,
+    /// Low 16 bits: stripe indices registered on this lock. High 16 bits:
+    /// stripes whose registration handshake with prior writers has completed.
+    used_mask: AtomicU32,
+    /// Snapshot of `used_mask & WRLOCK_USED_BITS` locked by the active writer.
+    locked_mask: AtomicU32,
+    /// What a parked reader holds while it checks [`wrlock_t::val`] or its stripe.
     park: std::sync::Mutex<()>,
     /// What a releasing writer wakes parked readers with.
     wake: std::sync::Condvar,
+    /// Separates the shared header fields from `stripes[0]` by a full 128-byte
+    /// cache line regardless of allocation alignment.
+    _stripe_pad: [u8; 128],
+    /// Per-thread-sharded reader counters, each spaced 128 bytes apart.
+    stripes: [WrlockStripe; WRLOCK_STRIPES],
 }
 
 impl wrlock_t {
-    /// The lock's state: the reader count, or -1 for a writer.
-    pub fn val(&self) -> &AtomicI32 {
+    /// Primary lock word (`WRLOCK_WRITER_BIT` | unsharded reader count).
+    #[inline]
+    pub fn val(&self) -> &AtomicU32 {
         &self.val
+    }
+
+    /// Adaptive sharding mode (`0=unsharded, 1=promoting, 2=sharded`).
+    #[inline]
+    pub fn mode(&self) -> &AtomicU32 {
+        &self.mode
+    }
+
+    /// Bitmask of stripe indices registered on this lock.
+    #[inline]
+    pub fn used_mask(&self) -> &AtomicU32 {
+        &self.used_mask
+    }
+
+    /// Bitmask of stripe indices locked by the current writer.
+    #[inline]
+    pub fn locked_mask(&self) -> &AtomicU32 {
+        &self.locked_mask
+    }
+
+    /// All reader stripes, for writer acquisition, release, and diagnostics.
+    #[inline]
+    pub fn stripes(&self) -> &[WrlockStripe; WRLOCK_STRIPES] {
+        &self.stripes
+    }
+
+    /// One reader stripe by masked index.
+    #[inline]
+    pub fn stripe(&self, idx: usize) -> &AtomicU32 {
+        &self.stripes[idx & (WRLOCK_STRIPES - 1)].count
+    }
+
+    /// Approximate reader count (or -1 if a writer holds it), for diagnostics
+    /// and `Debug`.
+    pub fn reader_count(&self) -> i32 {
+        let v = self.val.load(RELAXED);
+        if v & WRLOCK_WRITER_BIT != 0 {
+            return -1;
+        }
+        let mut total = (v & !WRLOCK_SHARDED_BIT) as i32;
+        if self.mode.load(RELAXED) == WRLOCK_MODE_SHARDED {
+            for s in &self.stripes {
+                total = total.saturating_add((s.count.load(RELAXED) & !WRLOCK_WRITER_BIT) as i32);
+            }
+        }
+        total
     }
 
     /// How many readers are parked.
@@ -440,7 +552,7 @@ impl std::fmt::Debug for wrlock_t {
         write!(
             f,
             "wrlock_t(val {}, {} writers waiting)",
-            self.val.load(RELAXED),
+            self.reader_count(),
             self.writers_waiting.load(RELAXED)
         )
     }
@@ -460,14 +572,19 @@ impl wrlock_t {
     /// Nobody inside and nobody waiting.
     pub const fn new() -> wrlock_t {
         wrlock_t {
-            val: AtomicI32::new(0),
+            val: AtomicU32::new(0),
             writers_waiting: AtomicI32::new(0),
             sleepers: AtomicI32::new(0),
             line: AtomicI32::new(0),
             file: AtomicPtr::new(std::ptr::null_mut()),
             pid: AtomicI32::new(0),
+            mode: AtomicU32::new(WRLOCK_MODE_UNSHARDED),
+            used_mask: AtomicU32::new(0),
+            locked_mask: AtomicU32::new(0),
             park: std::sync::Mutex::new(()),
             wake: std::sync::Condvar::new(),
+            _stripe_pad: [0; 128],
+            stripes: [const { WrlockStripe::new() }; WRLOCK_STRIPES],
         }
     }
 }
@@ -483,7 +600,10 @@ impl Default for wrlock_t {
 /// read. Abort here instead.
 impl Drop for wrlock_t {
     fn drop(&mut self) {
-        if *self.val.get_mut() != 0 || *self.sleepers.get_mut() != 0 {
+        if (*self.val.get_mut() & !WRLOCK_SHARDED_BIT) != 0
+            || *self.sleepers.get_mut() != 0
+            || self.stripes.iter_mut().any(|s| *s.count.get_mut() != 0)
+        {
             std::process::abort();
         }
     }

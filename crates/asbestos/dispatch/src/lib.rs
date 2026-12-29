@@ -26,7 +26,6 @@
 //! because an invalidation can land between two `fiber_enter` calls.
 
 
-use asbestos_diag::stage_trace_on;
 use std::ffi::c_int;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -145,7 +144,7 @@ unsafe fn cpu_run_inner(cpu: *mut Cpu, tlb: *mut Tlb, direct_frame: Option<*mut 
 /// # Safety
 /// `cpu` is live and its `poked_ptr` points at a live flag.
 pub unsafe fn cpu_poke(cpu: *mut Cpu) {
-    if stage_trace_on() != 0 {
+    if util_iulenv::env().dispatch_count {
         ST_POKE_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     unsafe { (*(*cpu).poked_ptr).store(true, Ordering::SeqCst) };

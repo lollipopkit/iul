@@ -173,6 +173,8 @@ struct State<'p> {
     b_follow_depth: u32,
     /// The place whose value `_value` is when the next gadget starts, if there is one.
     in_value: Option<u64>,
+    /// The 128-bit vector place whose value `q0` holds when the next gadget starts.
+    in_vvalue: Option<u64>,
 }
 
 impl<'p> Builder<'p> {
@@ -191,6 +193,7 @@ impl<'p> Builder<'p> {
             last_insn: 0,
             b_follow_depth: 0,
             in_value: None,
+            in_vvalue: None,
         })
     }
 
@@ -220,6 +223,7 @@ impl<'p> Builder<'p> {
     fn clear(&mut self) {
         self.0.code.clear();
         self.0.in_value = None;
+        self.0.in_vvalue = None;
     }
 
     /// Make the block and hand it over: resolve the jump slots, fill in the
@@ -338,12 +342,15 @@ impl<'p> Gen<'_, 'p> {
     pub fn gadget(&mut self, g: Gadget) {
         self.emit(g as usize as u64);
         self.left_in_value(None);
+        self.left_in_vvalue(None);
     }
 
     /// A gadget and the first of its words.
     ///
-    /// If the gadget begins with the load of its first source into `_value`, and that is
-    /// there already, it is entered after the load: see `_value` in `gadgets.h`.
+    /// If the gadget begins with the load of its first source into `_value` (or
+    /// `q0` for SIMD gadgets) and that value is already live in the register,
+    /// enter after the load: see `_value` in `gadgets.h` and `vector_begin` /
+    /// `vector_kept` in `vector.h`.
     pub fn start(&mut self, gadget: Gadget, word: u64) {
         // SAFETY: it is one.
         unsafe { self.start_at(gadget as usize as u64, word) };
@@ -356,15 +363,29 @@ impl<'p> Gen<'_, 'p> {
     pub(crate) unsafe fn start_at(&mut self, gadget: u64, word: u64) {
         // SAFETY: the caller's contract.
         let place = word & 0xffff_ffff;
-        let there = self.is_in_value(place) && unsafe { loads_first(gadget, place) };
-        self.emit(gadget + if there { INSTRUCTION } else { 0 });
+        let skip = if self.is_in_value(place) && unsafe { loads_first(gadget, place) } {
+            INSTRUCTION
+        } else if self.is_in_vvalue(place) && unsafe { loads_vfirst(gadget) } {
+            2 * INSTRUCTION
+        } else if self.is_in_vvalue(((word >> 40) & 0xff) * 16) && unsafe { loads_vkept(gadget) } {
+            3 * INSTRUCTION
+        } else {
+            0
+        };
+        self.emit(gadget + skip);
         self.emit(word);
         self.left_in_value(None);
+        self.left_in_vvalue(None);
     }
 
     /// The gadget just emitted ends with `_value` being what is at `place`.
     pub fn left_in_value(&mut self, place: Option<u64>) {
         self.m().in_value = place;
+    }
+
+    /// The gadget just emitted ends with `q0` being the 128-bit value at `place`.
+    pub fn left_in_vvalue(&mut self, place: Option<u64>) {
+        self.m().in_vvalue = place;
     }
 
     /// The two sources of an operation that has the same answer with them exchanged:
@@ -373,8 +394,18 @@ impl<'p> Gen<'_, 'p> {
         if self.is_in_value(second) { (second, first) } else { (first, second) }
     }
 
+    /// The two vector sources of a commutative integer SIMD operation: first
+    /// the one that is already live in `q0`.
+    pub fn either_vfirst(&self, first: u64, second: u64) -> (u64, u64) {
+        if self.is_in_vvalue(second) { (second, first) } else { (first, second) }
+    }
+
     pub fn is_in_value(&self, place: u64) -> bool {
         self.s().in_value == Some(place)
+    }
+
+    pub fn is_in_vvalue(&self, place: u64) -> bool {
+        self.s().in_vvalue == Some(place)
     }
 
     /// `Xd = value`, for an instruction whose result is known when it is compiled.
@@ -534,6 +565,55 @@ unsafe fn loads_first(gadget: u64, place: u64) -> bool {
     let begins = unsafe { (gadget as *const u32).read() };
     begins == FIRST
         || (place.is_multiple_of(8) && place < (1 << 15) && begins == FIXED | ((place / 8) as u32) << 10)
+}
+
+/// Whether a gadget begins with `vector_begin` (`add x11, _cpu, w22, uxtw; ldr q0, [x11]`)
+/// and can be entered at `+8` when `q0` already holds the first vector source.
+///
+/// # Safety
+/// There is a gadget at `gadget` with at least two instructions.
+#[cfg(not(test))]
+unsafe fn loads_vfirst(gadget: u64) -> bool {
+    const ADD_X11_CPU_W22: u32 = 0x8b36_402b;
+    const LDR_Q0_X11: u32 = 0x3dc0_0160;
+    let p = gadget as *const u32;
+    unsafe { p.read() == ADD_X11_CPU_W22 && p.add(1).read() == LDR_Q0_X11 }
+}
+
+/// Whether a gadget begins with `vector_kept` (`ubfx x12, _ops, #40, #8; add x12, _cpu, x12, lsl #4; ldr q0, [x12]`)
+/// and can be entered at `+12` when `q0` already holds the accumulator destination.
+///
+/// # Safety
+/// There is a gadget at `gadget` with at least three instructions.
+#[cfg(not(test))]
+unsafe fn loads_vkept(gadget: u64) -> bool {
+    const UBFX_X12_OPS_40_8: u32 = 0xd368_becc;
+    const ADD_X12_CPU_X12_LSL4: u32 = 0x8b0c_102c;
+    const LDR_Q0_X12: u32 = 0x3dc0_0180;
+    let p = gadget as *const u32;
+    unsafe {
+        p.read() == UBFX_X12_OPS_40_8
+            && p.add(1).read() == ADD_X12_CPU_X12_LSL4
+            && p.add(2).read() == LDR_Q0_X12
+    }
+}
+
+/// Test stub matching the non-test signature; no memory is read under `cfg(test)`.
+///
+/// # Safety
+/// Same signature as the non-test build; no memory is read under `cfg(test)`.
+#[cfg(test)]
+unsafe fn loads_vfirst(_gadget: u64) -> bool {
+    false
+}
+
+/// Test stub matching the non-test signature; no memory is read under `cfg(test)`.
+///
+/// # Safety
+/// Same signature as the non-test build; no memory is read under `cfg(test)`.
+#[cfg(test)]
+unsafe fn loads_vkept(_gadget: u64) -> bool {
+    false
 }
 
 /// The stand-ins for the gadgets have no such instruction, so here they all do.

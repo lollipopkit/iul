@@ -30,9 +30,10 @@ impl SpaceMut<'_> {
         flags: c_uint,
     ) -> Result<(), Errno> {
         // SAFETY: caller's contract.
-        unsafe { self.map_inner(start, pages, memory, offset, flags, true) }
+        unsafe { self.map_inner(start, pages, memory, offset, flags, true, true, false) }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn map_inner(
         &mut self,
         start: u64,
@@ -41,6 +42,8 @@ impl SpaceMut<'_> {
         offset: usize,
         flags: c_uint,
         drop_reservations: bool,
+        opened: bool,
+        host_rw_all: bool,
     ) -> Result<(), Errno> {
         if memory == libc::MAP_FAILED {
             return Err(Errno::from_negative_or_eio(kernel_errno::errno_map()));
@@ -54,6 +57,12 @@ impl SpaceMut<'_> {
         debug_assert!(offset.is_multiple_of(ffi::PAGE_SIZE as usize));
 
         let data = Data::new(memory, pages as usize * ffi::PAGE_SIZE as usize + offset);
+        if !opened {
+            data.set_opened(false);
+        }
+        if host_rw_all {
+            data.set_host_rw_all(true);
+        }
         if pages > 0
             && u32::try_from(
                 pages.saturating_sub(1).saturating_add((offset >> ffi::PAGE_BITS) as u64),
@@ -263,12 +272,9 @@ impl SpaceMut<'_> {
         }
         let flags = flags | ffi::P_ANONYMOUS;
         // SAFETY: `memory` is the `size` bytes just mapped, handed over whole.
-        unsafe { self.map_inner(start, pages, memory, 0, flags, drop_reservations) }?;
+        unsafe { self.map_inner(start, pages, memory, 0, flags, drop_reservations, readable, readable) }?;
         if charged(flags) {
             anonbudget::anon_pages_add(pages);
-        }
-        if !readable && let Some(data) = self.space().pt(start).and_then(|entry| entry.data()) {
-            data.set_opened(false);
         }
         Ok(())
     }
@@ -339,26 +345,30 @@ impl SpaceMut<'_> {
     /// walk is what an `mprotect` of V8's 32768-page cage costs.
     pub fn set_flags(&mut self, start: u64, pages: u64, flags: c_int) -> Result<(), Errno> {
         let prot = flags as u32;
-        let mut delta: i64 = 0;
-        let mut expect = start;
-        for x in self.space().extents(start, pages) {
-            if x.start != expect {
-                break;
-            }
-            let new = prot | (x.flags & P_META);
-            if x.entry.is_some() {
-                if x.flags & ffi::P_ANONYMOUS != 0 {
-                    delta += (i64::from(charged(new)) - i64::from(charged(x.flags))) * (x.pages as i64);
+        // Only walk extents up front for budget refusal when `pages` can actually
+        // increase usage past the remaining anonymous-page headroom (`delta <= pages`).
+        if prot & ffi::P_NOACCESS == 0 && pages > anonbudget::anon_pages_headroom() {
+            let mut delta: i64 = 0;
+            let mut expect = start;
+            for x in self.space().extents(start, pages) {
+                if x.start != expect {
+                    break;
                 }
-            } else {
-                delta += (i64::from(crate::reservations::counts(new))
-                    - i64::from(crate::reservations::counts(x.flags)))
-                    * (x.pages as i64);
+                let new = prot | (x.flags & P_META);
+                if x.entry.is_some() {
+                    if x.flags & ffi::P_ANONYMOUS != 0 {
+                        delta += (i64::from(charged(new)) - i64::from(charged(x.flags))) * (x.pages as i64);
+                    }
+                } else {
+                    delta += (i64::from(crate::reservations::counts(new))
+                        - i64::from(crate::reservations::counts(x.flags)))
+                        * (x.pages as i64);
+                }
+                expect = x.end();
             }
-            expect = x.end();
-        }
-        if delta > 0 && !anonbudget::anon_pages_would_fit(delta as u64) {
-            return Err(Errno::ENOMEM);
+            if delta > 0 && !anonbudget::anon_pages_would_fit(delta as u64) {
+                return Err(Errno::ENOMEM);
+            }
         }
 
         let mut charge: i64 = 0;
@@ -366,7 +376,7 @@ impl SpaceMut<'_> {
         let mut result = self.change_protection(start, pages, prot, &mut charge, &mut reached);
         // And what is reserved, for all of it at once: a guard page in a writable
         // reservation nothing had touched was left writable until 2026-12-25.
-        if reached > start {
+        if reached > start && self.space().has_reservation(start, reached) {
             result = result.and(self.protect_reserved(start, reached - start, flags as u32));
         }
         // Whatever was changed before a refusal stays changed, so the budget
@@ -454,10 +464,10 @@ impl SpaceMut<'_> {
                 // asked the host for read alone until 2026-11-12, and the next
                 // store to a neighbour killed the emulator with SIGSEGV.
                 let data = entry.data();
-                let in_shared_host_page = data.is_some_and(|d| d.in_shared_host_page());
+                let skip_host_mprotect = data.is_some_and(|d| d.in_shared_host_page() || d.host_rw_all());
                 let opened = (flags & !old) & (ffi::P_READ | ffi::P_WRITE) != 0
                     || (old & ffi::P_RWX == 0 && flags & ffi::P_RWX != 0);
-                let err = if opened && !in_shared_host_page {
+                let err = if opened && !skip_host_mprotect {
                     let host = entry.host().unwrap();
                     let file_writable = data
                         .and_then(|d| d.fd())
@@ -528,7 +538,7 @@ impl SpaceMut<'_> {
         debug_assert_eq!((set | clear) & !P_META, 0, "change_meta of a protection bit");
         // There is nothing in a reservation to copy or to have compiled.
         let (own, off) = (set & !(ffi::P_COW | ffi::P_CODE), clear & !(ffi::P_COW | ffi::P_CODE));
-        if own | off != 0 {
+        if own | off != 0 && self.space().has_reservation(start, start.saturating_add(pages)) {
             self.change_reserved(start, pages, |r| r.flags = (r.flags | own) & !off)?;
         }
         // `mapped` skips a whole absent subtree, which is what makes
@@ -660,50 +670,51 @@ impl SpaceMut<'_> {
     /// gain `P_COW`.
     pub fn copy_on_write_into(&mut self, dst: &mut SpaceMut<'_>, start: u64, pages: u64) {
         let dst_empty = dst.space().is_hole(start, pages);
-        let src = self.space();
-        let mut anon_copied: u64 = 0;
-        for (page, entry) in src.mapped(start, pages) {
-            if !dst_empty {
-                dst.clear_page(page);
-            }
-            let flags = entry.flags();
-            // MADV_DONTFORK: the child has nothing here at all.
-            if flags & ffi::P_DONTFORK != 0 {
-                continue;
-            }
-            // MADV_WIPEONFORK: the child has the mapping, zero-filled, and
-            // keeps the disposition; `map_nothing` charges the page. A refusal
-            // leaves the child a hole there, which is what it would see of a
-            // DONTFORK page -- better than the parent's bytes, which are what
-            // the advice exists to keep from it.
-            if flags & ffi::P_WIPEONFORK != 0 {
-                let keep = flags & !(ffi::P_CODE | ffi::P_COW | ffi::P_LOCKED);
+        let anon_copied = if dst_empty {
+            let (copied, wipe_pages) =
+                tree::copy_cow_empty_dst(self.root, dst.root, dst.pgdir_used, start, pages, charged);
+            for (page, keep) in wipe_pages {
                 let _ = dst.map_nothing(page, 1, keep);
-                continue;
             }
-            // A shared mapping is not copied on write, which is what MAP_SHARED
-            // means: both processes see each other's stores.
-            if entry.flags() & ffi::P_SHARED == 0 {
-                entry.add_flags(ffi::P_COW);
+            copied
+        } else {
+            let src = self.space();
+            let mut copied: u64 = 0;
+            for (page, entry) in src.mapped(start, pages) {
+                dst.clear_page(page);
+                let flags = entry.flags();
+                // MADV_DONTFORK: the child has nothing here at all.
+                if flags & ffi::P_DONTFORK != 0 {
+                    continue;
+                }
+                // MADV_WIPEONFORK: the child has the mapping, zero-filled, and
+                // keeps the disposition; `map_nothing` charges the page. A refusal
+                // leaves the child a hole there, which is what it would see of a
+                // DONTFORK page -- better than the parent's bytes, which are what
+                // the advice exists to keep from it.
+                if flags & ffi::P_WIPEONFORK != 0 {
+                    let keep = flags & !(ffi::P_CODE | ffi::P_COW | ffi::P_LOCKED);
+                    let _ = dst.map_nothing(page, 1, keep);
+                    continue;
+                }
+                // A shared mapping is not copied on write, which is what MAP_SHARED
+                // means: both processes see each other's stores.
+                if entry.flags() & ffi::P_SHARED == 0 {
+                    entry.add_flags(ffi::P_COW);
+                }
+                let data = entry.duplicate();
+                // Not P_CODE: the child's asbestos has no blocks for this page yet
+                // and re-marks on its own first compile. Not P_LOCKED: a lock is
+                // the process's, and Linux clears VM_LOCKED in the child.
+                let was = dst.put(page, data, entry.offset(), entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
+                debug_assert!(was.is_none(), "cleared above");
+                if charged(entry.flags()) {
+                    copied += 1;
+                }
             }
-            let data = entry.duplicate();
-            // Not P_CODE: the child's asbestos has no blocks for this page yet
-            // and re-marks on its own first compile. Not P_LOCKED: a lock is
-            // the process's, and Linux clears VM_LOCKED in the child.
-            let was = dst.put(page, data, entry.offset(), entry.flags() & !(ffi::P_CODE | ffi::P_LOCKED));
-            debug_assert!(was.is_none(), "cleared above");
-            // `charged()`, not `P_ANONYMOUS`. They are different questions -- the
-            // budget counts *accessible* anonymous pages, because a PROT_NONE one
-            // is address space and nothing else -- and this was the one of the
-            // five places that changes the count which asked the wrong one. The
-            // refund in `unmap_always` asks `charged()`, so every fork of a
-            // PROT_NONE reservation charged pages nothing would ever give back:
-            // 16384 per glibc malloc arena, permanent for the life of the
-            // emulator, against a cap of 1048576.
-            if charged(entry.flags()) {
-                anon_copied += 1;
-            }
-        }
+            copied
+        };
+        let src = self.space();
         // The child now has its own set of anonymous pages; they are decremented
         // per page when its mm is freed.
         anonbudget::anon_pages_add(anon_copied);

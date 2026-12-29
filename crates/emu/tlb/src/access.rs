@@ -35,9 +35,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::ffi;
-use crate::{WITHIN_PAGE, index, page_base, tlb_handle_miss};
+use crate::{index, page_base, tlb_handle_miss};
 
 const PAGE_SIZE: u64 = ffi::PAGE_SIZE as u64;
+const WITHIN_PAGE: u64 = PAGE_SIZE - 1;
 
 // ---------------------------------------------------------------------------
 // Atomics
@@ -150,7 +151,7 @@ impl<'a> Tlb<'a> {
         if entry.gen_ as u64 != now {
             return None;
         }
-        Some((entry.host | (addr & WITHIN_PAGE) as usize) as *mut u8)
+        Some(entry.host.wrapping_add((addr & WITHIN_PAGE) as usize) as *mut u8)
     }
 
     /// A host pointer to read `addr` through, resolving a miss.
@@ -357,25 +358,25 @@ impl<'a> Tlb<'a> {
             unsafe { AtomicU64::from_ptr(p.cast::<u64>()).load(Ordering::Acquire) }
         } else {
             // Intra-granule unaligned LSE2 pair: load the enclosing 16-byte
-            // aligned granule atomically as two 64-bit halves (stays in the
-            // same mapped page and never writes, so read-only pages work).
+            // aligned granule atomically (uses `load128_rw` when the page is
+            // writable so ARMv8.0-A validates pair atomicity, and `load128`
+            // on read-only/CoW pages where no concurrent guest store can race).
             let base = p.with_addr((p as usize) & !15);
             let shift = ((p as usize) & 15) * 8;
             // SAFETY: `atomic_aligned(addr, 8)` ensures `p..p+8` lies inside
             // `[base, base+16)` within the same page.
-            let (lo, hi) = unsafe {
-                (
-                    AtomicU64::from_ptr(base.cast::<u64>()).load(Ordering::Acquire),
-                    AtomicU64::from_ptr(base.add(8).cast::<u64>()).load(Ordering::Acquire),
-                )
+            let (lo, hi) = if self.cached(addr, true).is_some() {
+                unsafe { crate::cas128::load128_rw(base) }
+            } else {
+                unsafe { crate::cas128::load128(base) }
             };
             ((u128::from(lo) | (u128::from(hi) << 64)) >> shift) as u64
         };
         Some((word as u32, (word >> 32) as u32))
     }
 
-    /// `LDXP` 64-bit pair load: atomic read of a 16-byte aligned pair of `u64`s,
-    /// or `None` on alignment/read fault.
+    /// `LDXP` 64-bit pair load: single-copy atomic read of a 16-byte aligned
+    /// pair of `u64`s, or `None` on alignment/read fault.
     fn load_pair_u64(self, addr: u64) -> Option<(u64, u64)> {
         if !atomic_aligned(addr, 16) {
             self.note_alignment_fault(addr);
@@ -383,13 +384,14 @@ impl<'a> Tlb<'a> {
         }
         let p = self.read_ptr(addr)?;
         // SAFETY: `atomic_aligned(addr, 16)` guarantees 16-byte alignment
-        // within a translated readable page; `STXP` validates both halves
-        // atomically via `cas128`.
-        unsafe {
-            let lo = AtomicU64::from_ptr(p.cast::<u64>()).load(Ordering::Acquire);
-            let hi = AtomicU64::from_ptr(p.add(8).cast::<u64>()).load(Ordering::Acquire);
-            Some((lo, hi))
-        }
+        // within a translated readable page; use `load128_rw` when writable so
+        // ARMv8.0-A guarantees 128-bit atomicity against concurrent stores,
+        // and `load128` on read-only/CoW pages where no concurrent store races.
+        Some(if self.cached(addr, true).is_some() {
+            unsafe { crate::cas128::load128_rw(p) }
+        } else {
+            unsafe { crate::cas128::load128(p) }
+        })
     }
 
     /// The `LD<op>` family: an atomic read-modify-write that answers the old

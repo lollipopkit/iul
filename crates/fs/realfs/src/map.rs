@@ -33,15 +33,23 @@ struct Window {
     size: usize,
 }
 
-fn window(offset: i64, pages: u64) -> Window {
+fn window(offset: i64, pages: u64) -> Result<Window, c_int> {
+    if offset < 0 {
+        return Err(errno::EINVAL);
+    }
     let host_page = host_page() as i64;
     let aligned = (offset / host_page) * host_page;
     let correction = (offset - aligned) as usize;
-    Window {
+    let size = pages
+        .checked_mul(GUEST_PAGE)
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_add(correction))
+        .ok_or(errno::EOVERFLOW)?;
+    Ok(Window {
         offset: aligned,
         correction,
-        size: (pages * GUEST_PAGE) as usize + correction,
-    }
+        size,
+    })
 }
 
 /// Whether a mapping is private, and so shown through a read-only shared
@@ -148,7 +156,10 @@ pub unsafe fn map_host(fd: &ffi::fd,
     if prot as u32 & ffi::P_EXEC != 0 && fd.mount().is_some_and(ffi::mount::noexec) {
         return errno::EPERM;
     }
-    let w = window(offset, pages);
+    let w = match window(offset, pages) {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
     // SAFETY: a fresh mapping of a host descriptor the caller holds.
     let memory = unsafe {
         libc::mmap(std::ptr::null_mut(), w.size, host_prot(prot, flags), libc::MAP_SHARED, host.as_raw_fd(), w.offset)
@@ -312,7 +323,7 @@ mod tests {
     #[test]
     fn a_page_aligned_offset_needs_no_correction() {
         let page = host_page() as i64;
-        let w = window(page * 3, 2);
+        let w = window(page * 3, 2).unwrap();
         assert_eq!(w.offset, page * 3);
         assert_eq!(w.correction, 0);
         assert_eq!(w.size, 2 * GUEST_PAGE as usize);
@@ -324,7 +335,7 @@ mod tests {
         // mapping at 0 and remember that the data is 4 KB in. On a host whose
         // pages are also 4 KB there is nothing to correct.
         let page = host_page();
-        let w = window(GUEST_PAGE as i64, 1);
+        let w = window(GUEST_PAGE as i64, 1).unwrap();
         if page > GUEST_PAGE {
             assert_eq!(w.offset, 0);
             assert_eq!(w.correction, GUEST_PAGE as usize);
@@ -339,7 +350,7 @@ mod tests {
     fn the_window_always_covers_every_page_asked_for() {
         for pages in [1u64, 2, 17] {
             for off in [0i64, 1, 4095, 4096, 100_000] {
-                let w = window(off, pages);
+                let w = window(off, pages).unwrap();
                 assert!(
                     w.offset + w.size as i64 >= off + (pages * GUEST_PAGE) as i64,
                     "window({off}, {pages}) stops short of the last page"
@@ -347,6 +358,14 @@ mod tests {
                 assert_eq!(w.offset + w.correction as i64, off);
             }
         }
+    }
+
+    #[test]
+    fn window_rejects_negative_offset_and_overflowing_size() {
+        assert_eq!(window(-4096, 1).err(), Some(errno::EINVAL));
+        assert_eq!(window(i64::MIN, 1).err(), Some(errno::EINVAL));
+        assert_eq!(window(0, u64::MAX).err(), Some(errno::EOVERFLOW));
+        assert_eq!(window(4096, (usize::MAX as u64 / GUEST_PAGE) + 1).err(), Some(errno::EOVERFLOW));
     }
 
     #[test]

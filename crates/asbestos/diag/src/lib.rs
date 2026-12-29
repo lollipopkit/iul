@@ -63,10 +63,9 @@ pub use block::diag_block_prof;
 use block::dump_block_prof;
 mod gadget;
 mod watch;
-use watch::dump_stage_trace;
 pub use watch::{
     diag_arm_watchpoint, dump_gadget_profile_if_built, dump_watch_hits,
-    jit_trace_regs, jit_watch_write_hit, set_peek32_hook, stage_trace_on, watch_armed,
+    jit_trace_regs, jit_watch_write_hit, set_peek32_hook, watch_armed,
     watch_pages, watch_record_memptr, watch_window,
 };
 
@@ -131,6 +130,24 @@ pub fn dump_wx_stats() {
     );
 }
 
+/// `IUL_DISPATCH_COUNT=1`: dispatch loop and poke statistics.
+pub fn dump_dispatch_stats() {
+    if !util_iulenv::env().dispatch_count {
+        return;
+    }
+    eprintln!(
+        "[dispatch] iters={} cache_miss={} compile={} chain={} poke={} poke_foreign={} cycle={} poke_calls={}",
+        S_DISPATCH_ITERATIONS.load(RELAXED),
+        ST_BLOCK_CACHE_MISS.load(RELAXED),
+        ST_BLOCK_COMPILE.load(RELAXED),
+        ST_CHAIN_ATTEMPTS.load(RELAXED),
+        ST_INT_POKE.load(RELAXED),
+        ST_INT_POKE_FOREIGN.load(RELAXED),
+        ST_INT_CYCLE.load(RELAXED),
+        ST_POKE_CALLS.load(RELAXED),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // What an exiting process prints
 // ---------------------------------------------------------------------------
@@ -161,7 +178,7 @@ pub fn iul_dump_diagnostics_at_exit(is_init: bool, group_exit: bool) {
         dump_pc_trace();
     }
     dump_wx_stats();
-    dump_stage_trace();
+    dump_dispatch_stats();
     dump_block_prof();
     dump_gadget_profile_if_built();
 }

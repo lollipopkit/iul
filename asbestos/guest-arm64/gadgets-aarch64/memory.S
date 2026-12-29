@@ -681,7 +681,7 @@ stlr_misaligned:
 .gadget stxr
     first
     and _addr, _value, #0x00ffffffffffffff
-    lsr x23, _ops, #48          // log2 of the size
+    lsr x15, _ops, #48          // log2 of the size
     ldr x8, [_cpu, #CPU_excl_addr]
     ldr x14, [_cpu, #CPU_excl_val]
     second x3
@@ -692,11 +692,11 @@ stlr_misaligned:
     b.ne 1f
     // c_stxr_cas(tlb, addr, expected, new, size): 0 done, 1 not, -1 a fault
     mov x2, x14
-    mov w4, w23
+    mov w4, w15
     bl NAME(c_stxr_cas)
     b 2f
 1:  mov w8, #1
-    lsl w2, w8, w23
+    lsl w2, w8, w15
     bl NAME(c_exclusive_probe)
     // 0 unless it faults, and then the store has failed.
     cbnz w0, 2f

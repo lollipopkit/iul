@@ -14,6 +14,19 @@ impl Set {
         self.records.iter().find(|held| held.conflicts(request))
     }
 
+    /// Every distinct owner holding a lock that conflicts with `request`.
+    /// A write lock can conflict with multiple concurrent read-lock holders,
+    /// and any one of them may close a deadlock cycle.
+    pub fn conflicting_owners(&self, request: &Record) -> Vec<Owner> {
+        let mut owners = Vec::new();
+        for held in &self.records {
+            if held.conflicts(request) && !owners.contains(&held.owner) {
+                owners.push(held.owner);
+            }
+        }
+        owners
+    }
+
     /// The first lock the requester itself holds in the request's range.
     pub fn held_in(&self, request: &Record) -> Option<&Record> {
         self.records.iter().find(|held| held.owner == request.owner && held.overlaps(request))

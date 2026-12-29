@@ -90,69 +90,77 @@ struct ExtraEdge {
 }
 
 impl Graph {
-    fn outgoing(&self, node: SetId, extra: Option<ExtraEdge>) -> Vec<GraphNode> {
-        let mut outgoing: Vec<_> = self
-            .edges
-            .get(&node)
-            .into_iter()
-            .flatten()
-            .map(|edge| edge.target)
-            .collect();
-        if extra.is_some_and(|extra| extra.outer == node) {
-            outgoing.push(extra.expect("checked extra edge").target);
-        }
-        outgoing
-    }
-
-    fn outgoing_counted(&self, node: SetId, extra: Option<ExtraEdge>) -> Vec<GraphNode> {
-        let mut outgoing = Vec::new();
-        for edge in self.edges.get(&node).into_iter().flatten() {
-            outgoing.extend(std::iter::repeat_n(edge.target, edge.registrations));
-        }
-        if extra.is_some_and(|extra| extra.outer == node) {
-            outgoing.push(extra.expect("checked extra edge").target);
-        }
-        outgoing
-    }
-
     fn reaches(&self, start: SetId, target: SetId) -> bool {
-        self.reaches_with(start, target, None)
-    }
-
-    fn reaches_with(&self, start: SetId, target: SetId, extra: Option<ExtraEdge>) -> bool {
-        start == target
-            || self
-                .outgoing(start, extra)
-                .into_iter()
-                .any(|node| match node {
-                    GraphNode::Epoll(next) => self.reaches_with(next, target, extra),
-                    GraphNode::File(_) => false,
-                })
+        let mut visited = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if node == target {
+                return true;
+            }
+            if !visited.insert(node) {
+                continue;
+            }
+            for edge in self.edges.get(&node).into_iter().flatten() {
+                if let GraphNode::Epoll(next) = edge.target
+                    && !visited.contains(&next)
+                {
+                    stack.push(next);
+                }
+            }
+        }
+        false
     }
 
     fn longest_from(&self, node: SetId) -> usize {
-        self.outgoing(node, None)
-            .into_iter()
-            .filter_map(|node| match node {
-                GraphNode::Epoll(next) => Some(1 + self.longest_from(next)),
-                GraphNode::File(_) => None,
-            })
-            .max()
-            .unwrap_or(0)
+        fn dfs(graph: &Graph, node: SetId, memo: &mut HashMap<SetId, usize>) -> usize {
+            if let Some(&depth) = memo.get(&node) {
+                return depth;
+            }
+            let depth = graph
+                .edges
+                .get(&node)
+                .into_iter()
+                .flatten()
+                .filter_map(|edge| match edge.target {
+                    GraphNode::Epoll(next) => Some(1 + dfs(graph, next, memo)),
+                    GraphNode::File(_) => None,
+                })
+                .max()
+                .unwrap_or(0);
+            memo.insert(node, depth);
+            depth
+        }
+        dfs(self, node, &mut HashMap::new())
     }
 
     fn longest_to(&self, node: SetId) -> usize {
-        self.edges
-            .iter()
-            .flat_map(|(&outer, edges)| {
-                edges
-                    .iter()
-                    .filter(move |edge| edge.target == GraphNode::Epoll(node))
-                    .map(move |_| outer)
-            })
-            .map(|outer| 1 + self.longest_to(outer))
-            .max()
-            .unwrap_or(0)
+        let mut rev: HashMap<SetId, Vec<SetId>> = HashMap::new();
+        for (&outer, edges) in &self.edges {
+            for edge in edges {
+                if let GraphNode::Epoll(inner) = edge.target {
+                    rev.entry(inner).or_default().push(outer);
+                }
+            }
+        }
+        fn dfs(
+            node: SetId,
+            rev: &HashMap<SetId, Vec<SetId>>,
+            memo: &mut HashMap<SetId, usize>,
+        ) -> usize {
+            if let Some(&depth) = memo.get(&node) {
+                return depth;
+            }
+            let depth = rev
+                .get(&node)
+                .into_iter()
+                .flatten()
+                .map(|&outer| 1 + dfs(outer, rev, memo))
+                .max()
+                .unwrap_or(0);
+            memo.insert(node, depth);
+            depth
+        }
+        dfs(node, &rev, &mut HashMap::new())
     }
 
     fn path_limits_hold(&self, extra: ExtraEdge) -> bool {
@@ -164,76 +172,103 @@ impl Graph {
             }
             GraphNode::Epoll(inner) => self.collect_leaves(inner, &mut leaves),
         }
+        if leaves.is_empty() {
+            return true;
+        }
+
+        // Build reverse weighted adjacency once: `epoll_parent[child] = [(parent, weight)]`
+        // and `file_parents[leaf] = [(parent, weight)]`.
+        let mut rev_epoll: HashMap<SetId, Vec<(SetId, usize)>> = HashMap::new();
+        let mut file_parents: HashMap<FileId, Vec<(SetId, usize)>> = HashMap::new();
+        for (&outer, edges) in &self.edges {
+            for edge in edges {
+                match edge.target {
+                    GraphNode::Epoll(inner) => {
+                        rev_epoll.entry(inner).or_default().push((outer, edge.registrations));
+                    }
+                    GraphNode::File(file) if leaves.contains(&file) => {
+                        file_parents.entry(file).or_default().push((outer, edge.registrations));
+                    }
+                    GraphNode::File(_) => {}
+                }
+            }
+        }
+        match extra.target {
+            GraphNode::Epoll(inner) => {
+                let list = rev_epoll.entry(inner).or_default();
+                if let Some((_, w)) = list.iter_mut().find(|(p, _)| *p == extra.outer) {
+                    *w = w.saturating_add(1);
+                } else {
+                    list.push((extra.outer, 1));
+                }
+            }
+            GraphNode::File(file) => {
+                let list = file_parents.entry(file).or_default();
+                if let Some((_, w)) = list.iter_mut().find(|(p, _)| *p == extra.outer) {
+                    *w = w.saturating_add(1);
+                } else {
+                    list.push((extra.outer, 1));
+                }
+            }
+        }
+
         for leaf in leaves {
             let mut counts = [0usize; 5];
-            if !self.count_reverse_paths(
-                GraphNode::File(leaf),
-                0,
-                Some(extra),
-                &mut counts,
-                &LIMITS,
-            ) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn collect_leaves(&self, node: SetId, leaves: &mut HashSet<FileId>) {
-        for target in self.outgoing_counted(node, None) {
-            match target {
-                GraphNode::Epoll(inner) => self.collect_leaves(inner, leaves),
-                GraphNode::File(file) => {
-                    leaves.insert(file);
+            let mut layer: HashMap<SetId, usize> = HashMap::new();
+            for &(parent, weight) in file_parents.get(&leaf).into_iter().flatten() {
+                if rev_epoll.contains_key(&parent) {
+                    let entry = layer.entry(parent).or_insert(0);
+                    *entry = entry.saturating_add(weight);
                 }
             }
-        }
-    }
-
-    fn incoming(&self, target: GraphNode, extra: Option<ExtraEdge>) -> Vec<SetId> {
-        let mut incoming = Vec::new();
-        for (&outer, edges) in &self.edges {
-            for edge in edges.iter().filter(|edge| edge.target == target) {
-                incoming.extend(std::iter::repeat_n(outer, edge.registrations));
-            }
-        }
-        if extra.is_some_and(|extra| extra.target == target) {
-            incoming.push(extra.expect("checked extra edge").outer);
-        }
-        incoming
-    }
-
-    fn count_reverse_paths(
-        &self,
-        target: GraphNode,
-        depth: usize,
-        extra: Option<ExtraEdge>,
-        counts: &mut [usize; 5],
-        limits: &[usize; 5],
-    ) -> bool {
-        if depth > MAX_NESTING_EDGES {
-            return false;
-        }
-        for parent in self.incoming(target, extra) {
-            let grandparents = self.incoming(GraphNode::Epoll(parent), extra);
-            if grandparents.is_empty() {
-                if depth > 0 {
-                    counts[depth] += 1;
-                    if counts[depth] > limits[depth] {
-                        return false;
+            for depth in 1..=MAX_NESTING_EDGES {
+                if layer.is_empty() {
+                    break;
+                }
+                let mut next: HashMap<SetId, usize> = HashMap::new();
+                for (node, paths_to_node) in layer {
+                    for &(parent, edge_w) in rev_epoll.get(&node).into_iter().flatten() {
+                        let paths = paths_to_node.saturating_mul(edge_w);
+                        if !rev_epoll.contains_key(&parent) {
+                            counts[depth] = counts[depth].saturating_add(paths);
+                            if counts[depth] > LIMITS[depth] {
+                                return false;
+                            }
+                        } else {
+                            if depth == MAX_NESTING_EDGES {
+                                return false;
+                            }
+                            let entry = next.entry(parent).or_insert(0);
+                            *entry = entry.saturating_add(paths);
+                        }
                     }
                 }
-            } else if !self.count_reverse_paths(
-                GraphNode::Epoll(parent),
-                depth + 1,
-                extra,
-                counts,
-                limits,
-            ) {
-                return false;
+                layer = next;
             }
         }
         true
+    }
+
+    fn collect_leaves(&self, start: SetId, leaves: &mut HashSet<FileId>) {
+        let mut visited = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            for edge in self.edges.get(&node).into_iter().flatten() {
+                match edge.target {
+                    GraphNode::Epoll(inner) => {
+                        if !visited.contains(&inner) {
+                            stack.push(inner);
+                        }
+                    }
+                    GraphNode::File(file) => {
+                        leaves.insert(file);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn prepare_add(
@@ -241,6 +276,7 @@ impl Graph {
         outer: SetId,
         target: GraphNode,
     ) -> Result<GraphAddPlan, Error> {
+        let extra = ExtraEdge { outer, target };
         if let Some((index, edge)) = self.edges.get(&outer).and_then(|edges| {
             edges
                 .iter()
@@ -250,10 +286,12 @@ impl Graph {
             if edge.registrations == usize::MAX {
                 return Err(Error::OutOfMemory);
             }
+            if !self.path_limits_hold(extra) {
+                return Err(Error::Invalid);
+            }
             return Ok(GraphAddPlan::Existing { outer, index });
         }
 
-        let extra = ExtraEdge { outer, target };
         if let GraphNode::Epoll(inner) = target
             && (self.reaches(inner, outer)
                 || self.longest_to(outer) + 1 + self.longest_from(inner) > MAX_NESTING_EDGES)

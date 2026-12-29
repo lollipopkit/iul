@@ -446,8 +446,7 @@ pub fn sys_rt_sigtimedwait(
         if usercopy::GuestMem.read(timeout_addr, &mut raw) != 0 {
             return Err(Errno::EFAULT);
         }
-        let sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
-        let nsec = i64::from_le_bytes(raw[8..].try_into().unwrap());
+        let (sec, nsec) = timeabi::decode_timespec(&raw);
         if !timeabi::timespec_valid(sec, nsec) {
             return Err(Errno::EINVAL);
         }

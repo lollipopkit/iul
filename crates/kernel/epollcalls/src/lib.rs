@@ -456,8 +456,7 @@ fn read_timeout(addr: u64) -> Result<Duration, Errno> {
     if GuestMem.read(addr, &mut raw) != 0 {
         return Err(Errno::EFAULT);
     }
-    let sec = i64::from_le_bytes(raw[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(raw[8..].try_into().unwrap());
+    let (sec, nsec) = util_timeabi::decode_timespec(&raw);
     if !util_timeabi::timespec_valid(sec, nsec) {
         return Err(Errno::EINVAL);
     }

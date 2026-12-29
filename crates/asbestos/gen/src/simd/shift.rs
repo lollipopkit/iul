@@ -202,7 +202,9 @@ fn try_fuse_rotate(
     let imm = u16::from_le_bytes([left_k as u8, right_shift as u8]);
     let arr = if scalar { 6 } else { (2 * size + q) as usize };
     g.consume(1);
-    g.start(ROTL[arr], slot::ops(slot::vector(vn), 0, slot::vector(vd) / 2, imm));
+    let dest = slot::vector(vd);
+    g.start(ROTL[arr], slot::ops(slot::vector(vn), 0, dest / 2, imm));
+    g.left_in_vvalue(Some(dest));
     true
 }
 
@@ -267,6 +269,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             }
             let arr = if scalar { 6 } else { (2 * size + q) as usize };
             g.start(SHIFT_ADD[kind][arr], slot::ops(n, 0, d / 2, by as u16));
+            g.left_in_vvalue(Some(d));
         }
         Then::Inserted => {
             if !scalar && size == 3 && q == 0 {
@@ -276,6 +279,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
             let taken = if left { lane << amount & lane } else { lane.checked_shr(amount).unwrap_or(0) };
             g.start(SHIFT_INSERT[if scalar { 6 } else { 2 * size + q } as usize], slot::ops(n, 0, d / 2, by as u16));
             g.emit((0..64 / bits).fold(0, |v, i| v | taken << (i * bits)));
+            g.left_in_vvalue(Some(d));
         }
     }
     Some(DECODED)

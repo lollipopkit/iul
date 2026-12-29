@@ -29,8 +29,19 @@
  * loads and stores; register-offset forms (`[_cpu, w22, uxtw]` or
  * `[_cpu, x12, lsl #4]`) suffer a full ~10-cycle store-forwarding stall on
  * back-to-back vector register dependencies.
+ *
+ * Non-accumulator shapes load their first source into `q0` (`vector_begin`) and
+ * write their result from `q0` (`vector_end`), so `Gen::start_at` can enter at
+ * `+8` to skip `vector_begin` when the previous gadget left that register live
+ * in `q0`. Accumulator shapes (`one_kept`, `two_kept`, `usra`/`ssra`) begin
+ * with `vector_kept` (12 bytes loading `q0`) so `Gen::start_at` can enter at
+ * `+12` when the accumulator register is already live in `q0`.
  */
 .macro vector_begin
+    add x11, _cpu, w22, uxtw
+    ldr q0, [x11]
+.endm
+.macro vector_begin_v1
     add x11, _cpu, w22, uxtw
     ldr q1, [x11]
 .endm
@@ -68,10 +79,10 @@
     vector_end
 .endm
 .macro one_kept op:vararg
-    vector_begin
     vector_kept
+    vector_begin_v1
     \op
-    vector_end_kept
+    vector_end
 .endm
 .macro two op:vararg
     vector_begin
@@ -80,11 +91,11 @@
     vector_end
 .endm
 .macro two_kept op:vararg
-    vector_begin
-    vector_second
     vector_kept
+    vector_begin_v1
+    vector_second
     \op
-    vector_end_kept
+    vector_end
 .endm
 .macro three op:vararg
     vector_begin
@@ -189,7 +200,7 @@ make_insert 64, ldr, str, x10
 .macro make_shift_insert arrangement, bytes
 .gadget vector_shift_insert_\arrangement
     ldr x13, [_pc], #8
-    vector_begin
+    vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     ushl v1.\arrangement, v1.\arrangement, v2.\arrangement
@@ -207,7 +218,7 @@ make_shift_insert 4s, 16b
 make_shift_insert 2d, 16b
 .gadget vector_shift_insert_1d
     ldr x13, [_pc], #8
-    vector_begin
+    vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     ushl d1, d1, d2
@@ -222,13 +233,13 @@ make_shift_insert 2d, 16b
  */
 .macro make_shift_add name, shift, arrangement
 .gadget vector_\name\()_\arrangement
-    vector_begin
+    vector_kept
+    vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     \shift v1.\arrangement, v1.\arrangement, v2.\arrangement
-    vector_kept
     add v0.\arrangement, v0.\arrangement, v1.\arrangement
-    vector_end_kept
+    vector_end
 .endm
 .macro make_shift_add_group name, shift
     make_shift_add \name, \shift, 8b
@@ -239,13 +250,13 @@ make_shift_insert 2d, 16b
     make_shift_add \name, \shift, 4s
     make_shift_add \name, \shift, 2d
 .gadget vector_\name\()_1d
-    vector_begin
+    vector_kept
+    vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     \shift d1, d1, d2
-    vector_kept
     add d0, d0, d1
-    vector_end_kept
+    vector_end
 .endm
 make_shift_add_group ssra,  sshl
 make_shift_add_group usra,  ushl
@@ -264,8 +275,8 @@ make_shift_add_group ursra, urshl
     lsr x13, _ops, #56
     dup v2.16b, w11
     dup v3.16b, w13
-    ushl v0.\arrangement, v1.\arrangement, v2.\arrangement
-    ushl v1.\arrangement, v1.\arrangement, v3.\arrangement
+    ushl v1.\arrangement, v0.\arrangement, v3.\arrangement
+    ushl v0.\arrangement, v0.\arrangement, v2.\arrangement
     orr v0.\bytes, v0.\bytes, v1.\bytes
     vector_end
 .endm
@@ -282,8 +293,8 @@ make_rotl 2d,  16b
     lsr x13, _ops, #56
     dup v2.16b, w11
     dup v3.16b, w13
-    ushl d0, d1, d2
-    ushl d1, d1, d3
+    ushl d1, d0, d3
+    ushl d0, d0, d2
     orr v0.8b, v0.8b, v1.8b
     vector_end
 
@@ -299,7 +310,7 @@ make_rotl 2d,  16b
     vector_begin
     vector_second
     vector_third
-    eor v0.16b, v1.16b, v2.16b
+    eor v0.16b, v0.16b, v2.16b
     eor v0.16b, v0.16b, v3.16b
     vector_end
 
@@ -307,28 +318,28 @@ make_rotl 2d,  16b
     vector_begin
     vector_second
     vector_third
-    bic v0.16b, v2.16b, v3.16b
-    eor v0.16b, v1.16b, v0.16b
+    bic v1.16b, v2.16b, v3.16b
+    eor v0.16b, v0.16b, v1.16b
     vector_end
 
 .gadget vector_rax1
     vector_begin
     vector_second
-    shl v0.2d, v2.2d, #1
-    usra v0.2d, v2.2d, #63
-    eor v0.16b, v1.16b, v0.16b
+    shl v1.2d, v2.2d, #1
+    usra v1.2d, v2.2d, #63
+    eor v0.16b, v0.16b, v1.16b
     vector_end
 
 .gadget vector_xar
     vector_begin
     vector_second
-    eor v1.16b, v1.16b, v2.16b
+    eor v0.16b, v0.16b, v2.16b
     ubfx x11, _ops, #48, #8
     lsr x13, _ops, #56
     dup v2.16b, w11
     dup v3.16b, w13
-    ushl v0.2d, v1.2d, v2.2d
-    ushl v1.2d, v1.2d, v3.2d
+    ushl v1.2d, v0.2d, v3.2d
+    ushl v0.2d, v0.2d, v2.2d
     orr v0.16b, v0.16b, v1.16b
     vector_end
 
@@ -362,13 +373,13 @@ make_table 4, v4.16b, v5.16b, v6.16b, v7.16b
     vector_begin
     vector_second
     load_flags
-    fcsel s0, s1, s2, \cond
+    fcsel s0, s0, s2, \cond
     vector_end
 .gadget fcsel_d_\cond
     vector_begin
     vector_second
     load_flags
-    fcsel d0, d1, d2, \cond
+    fcsel d0, d0, d2, \cond
     vector_end
 .endr
 

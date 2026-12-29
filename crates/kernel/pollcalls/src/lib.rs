@@ -81,9 +81,10 @@ impl Remaining {
 
     fn finish(self) {
         let left = self.deadline_ns.saturating_sub(timeabi::monotonic_ns());
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&((left / 1_000_000_000) as i64).to_le_bytes());
-        b[8..].copy_from_slice(&((left % 1_000_000_000) as i64).to_le_bytes());
+        let b = timeabi::encode_timespec(
+            (left / 1_000_000_000) as i64,
+            (left % 1_000_000_000) as i64,
+        );
         let _ = GuestMem.write(self.addr, &b);
     }
 }

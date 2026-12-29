@@ -245,7 +245,10 @@ fn write_chunked(
     let mut done = 0u64;
     while done < total {
         let chunk = ((total - done) as usize).min(cap);
-        if GuestMem.read(buf_addr + done, &mut buf[..chunk]) != 0 {
+        let Some(chunk_addr) = buf_addr.checked_add(done) else {
+            return partial(done, Errno::EFAULT);
+        };
+        if GuestMem.read(chunk_addr, &mut buf[..chunk]) != 0 {
             return partial(done, Errno::EFAULT);
         }
         let wrote = match positional {

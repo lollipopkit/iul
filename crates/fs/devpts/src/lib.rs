@@ -16,7 +16,7 @@ use taskview::ffi;
 
 use std::ffi::CStr;
 
-use libc::{c_char, c_int};
+use libc::{c_char, c_int, c_ulong};
 
 use guest_errno::Errno;
 use guest_errno::c_int_::{EINVAL, ENOENT, ENOTDIR, EROFS};
@@ -273,15 +273,28 @@ fn devpts_readdir(fd: &ffi::fd) -> Result<Option<ffi::dir_entry>, c_int> {
     Ok(Some(entry))
 }
 
+fn devpts_telldir(fd: &ffi::fd) -> c_ulong {
+    let Some(s) = state(fd) else {
+        return 0;
+    };
+    let next = s.next.lock().unwrap_or_else(|p| p.into_inner());
+    (*next).max(0) as c_ulong
+}
+
+fn devpts_seekdir(fd: &ffi::fd, off: c_ulong) {
+    let Some(s) = state(fd) else {
+        return;
+    };
+    let clamped = i32::try_from(off).unwrap_or(i32::MAX);
+    *s.next.lock().unwrap_or_else(|p| p.into_inner()) = clamped;
+}
+
 // ============================================================
 // The tables
 // ============================================================
 
 /// A `/dev/pts` descriptor, which is only ever the directory itself: the slave
 /// nodes in it are opened through `crates/fs/devices`.
-///
-/// Two operations, where the table this replaced had to write `None` thirteen
-/// times to say so.
 struct DevptsDriver;
 
 static DEVPTS_FDOPS: DevptsDriver = DevptsDriver;
@@ -292,6 +305,12 @@ impl ffi::FdOps for DevptsDriver {
     }
     fn readdir(&self, fd: &ffi::fd) -> Result<Option<ffi::dir_entry>, c_int> {
         devpts_readdir(fd)
+    }
+    fn telldir(&self, fd: &ffi::fd) -> c_ulong {
+        devpts_telldir(fd)
+    }
+    fn seekdir(&self, fd: &ffi::fd, off: c_ulong) {
+        devpts_seekdir(fd, off)
     }
 }
 
@@ -391,5 +410,22 @@ mod tests {
         // major 136 is TTY_PSEUDO_SLAVE_MAJOR; minor is the pty number.
         assert_eq!(dev_make(136, 0), 136 << 8);
         assert_eq!(dev_make(136, 5), (136 << 8) | 5);
+    }
+
+    #[test]
+    fn telldir_and_seekdir_round_trip_and_clamp() {
+        use ffi::FdOps;
+        let fd = ffi::fd::with_ops(Some(&DEVPTS_FDOPS));
+        fd.set_fs_data(DevptsFd {
+            node: Node::Root,
+            next: std::sync::Mutex::new(0),
+        });
+        assert_eq!(DEVPTS_FDOPS.telldir(&fd), 0);
+        DEVPTS_FDOPS.seekdir(&fd, 7);
+        assert_eq!(DEVPTS_FDOPS.telldir(&fd), 7);
+        DEVPTS_FDOPS.seekdir(&fd, 0);
+        assert_eq!(DEVPTS_FDOPS.telldir(&fd), 0);
+        DEVPTS_FDOPS.seekdir(&fd, c_ulong::MAX);
+        assert_eq!(DEVPTS_FDOPS.telldir(&fd), i32::MAX as c_ulong);
     }
 }

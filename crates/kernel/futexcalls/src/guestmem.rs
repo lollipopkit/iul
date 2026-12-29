@@ -212,7 +212,7 @@ fn dbg_set(pid: c_int, uaddr: u64) {
     if !dbg_on() {
         return;
     }
-    let mut table = parked().lock().unwrap();
+    let mut table = parked().lock().unwrap_or_else(|e| e.into_inner());
     for e in table.iter_mut() {
         if e.pid == pid || e.pid == 0 {
             *e = Parked { pid, uaddr };
@@ -223,7 +223,7 @@ fn dbg_set(pid: c_int, uaddr: u64) {
 
 /// What `pid` is parked on, or 0.
 fn dbg_get(pid: c_int) -> u64 {
-    let table = parked().lock().unwrap();
+    let table = parked().lock().unwrap_or_else(|e| e.into_inner());
     table.iter().find(|e| e.pid == pid).map_or(0, |e| e.uaddr)
 }
 

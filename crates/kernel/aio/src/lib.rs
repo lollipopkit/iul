@@ -115,6 +115,12 @@ pub(crate) fn teardown(ctx: &Arc<Context>, ring_at: Option<u64>) {
     }
 }
 
+/// Asynchronous variant of [`teardown`] for `ring_unmapped`, which runs while
+/// `mm.write()` is held and must not drop arbitrary guest file descriptors.
+pub(crate) fn teardown_deferred(ctx: &Arc<Context>) {
+    poll::defer_cancel_all(ctx.kill());
+}
+
 pub fn sys_io_setup(nr_events: u32, ctxp: u64) -> Result<(), Errno> {
     strace!("io_setup({nr_events}, {ctxp:#x})");
     if read_u64(ctxp)? != 0 || nr_events == 0 {
@@ -167,7 +173,11 @@ pub fn sys_io_submit(ctx_id: u64, nr: i64, iocbpp: u64) -> Result<i64, Errno> {
     let mut done = 0i64;
     let mut refused = None;
     while done < nr {
-        let one = read_u64(iocbpp + done as u64 * 8).and_then(|cb| submit::submit_one(&ctx, cb));
+        let entry_addr = (done as u64)
+            .checked_mul(8)
+            .and_then(|off| iocbpp.checked_add(off))
+            .ok_or(Errno::EFAULT);
+        let one = entry_addr.and_then(read_u64).and_then(|cb| submit::submit_one(&ctx, cb));
         if let Err(e) = one {
             refused = Some(e);
             break;
@@ -187,7 +197,8 @@ pub fn sys_io_cancel(ctx_id: u64, iocb: u64, _result: u64) -> Result<(), Errno> 
     // `EFAULT` whatever the context is. `result` is never written: the event
     // always arrives through the ring, and `EINPROGRESS` says it will.
     let mut key = [0u8; 4];
-    if GuestMem.read(iocb.wrapping_add(abi::KEY_OFFSET), &mut key) != 0 {
+    let key_addr = iocb.checked_add(abi::KEY_OFFSET).ok_or(Errno::EFAULT)?;
+    if GuestMem.read(key_addr, &mut key) != 0 {
         return Err(Errno::EFAULT);
     }
     if u32::from_le_bytes(key) != 0 {
@@ -206,7 +217,7 @@ fn read_timeout(addr: u64) -> Result<abi::Timeout, Errno> {
         return Ok(abi::Timeout::Never);
     }
     let sec = read_u64(addr)? as i64;
-    let nsec = read_u64(addr + 8)? as i64;
+    let nsec = read_u64(addr.checked_add(8).ok_or(Errno::EFAULT)?)? as i64;
     Ok(abi::timeout(sec, nsec))
 }
 
@@ -250,7 +261,7 @@ pub fn sys_io_pgetevents(
     let mut has_temp_mask = false;
     if usig != 0 {
         let mask_at = read_u64(usig)?;
-        let size = read_u64(usig + 8)?;
+        let size = read_u64(usig.checked_add(8).ok_or(Errno::EFAULT)?)?;
         if mask_at != 0 {
             let mut mask = 0u64;
             let err = signaldeliver::user_get_sigset(mask_at, size, &mut mask);

@@ -1,7 +1,6 @@
 //! Tests for guest message header layout and validation rules.
 
 use super::*;
-use core::mem::size_of;
 
 /// Every expectation below is a line of `msg_probe`'s output from an
 /// arm64 container, not a reading of a manual page.
@@ -303,11 +302,4 @@ fn only_the_reporting_flags_come_back() {
     assert_eq!(recv_flags(0x40 | MSG_TRUNC), MSG_TRUNC);
     assert_eq!(recv_flags(-1), RECV_REPORTED);
     assert_eq!(recv_flags(0), 0);
-}
-
-// ----------------------------------------------------------- the ABI
-
-#[test]
-fn the_abi_struct_is_the_size_its_fields_are() {
-    assert_eq!(size_of::<CheckedAbi>(), 8 * 3 + 4 * 4);
 }

@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use guest_errno::Errno;
 use pollset::Watcher;
 use taskview::ffi;
 
@@ -138,7 +139,8 @@ pub(crate) fn submit(
     obj: u64,
     data: u64,
     requested: u16,
-) {
+) -> Result<(), Errno> {
+    ensure_service()?;
     let timed = fd.ops.is_some_and(|ops| ops.poll_follows_host_fd() || ops.caps() == ffi::Caps::NONE);
     let req = Arc::new(PollReq {
         ctx: Arc::downgrade(ctx),
@@ -151,7 +153,7 @@ pub(crate) fn submit(
         done: AtomicBool::new(false),
     });
     if !ctx.add_poll(slot, Arc::clone(&req)) {
-        return;
+        return Ok(());
     }
     {
         let w = req.as_watcher();
@@ -167,6 +169,7 @@ pub(crate) fn submit(
     if ready != 0 {
         req.finish(ready);
     }
+    Ok(())
 }
 
 /// Cancel every request a dead context handed back, and drop them -- the
@@ -177,31 +180,59 @@ pub(crate) fn cancel_all(reqs: Vec<Arc<PollReq>>) {
     }
 }
 
+/// Hand dead-context poll requests to the poll service thread to cancel and
+/// drop outside the caller's lock context (e.g. `mm.write()` in `ring_unmapped`).
+pub(crate) fn defer_cancel_all(reqs: Vec<Arc<PollReq>>) {
+    if reqs.is_empty() {
+        return;
+    }
+    let mut a = armed();
+    a.to_cancel.extend(reqs);
+    a.kicked = true;
+    if !a.started
+        && std::thread::Builder::new()
+            .name("iul-aio-poll".into())
+            .spawn(service)
+            .is_ok()
+    {
+        a.started = true;
+    }
+    WAKE.notify_one();
+}
+
 // ----------------------------------------------------------- the service
 
 struct Armed {
     reqs: Vec<Arc<PollReq>>,
+    to_cancel: Vec<Arc<PollReq>>,
     kicked: bool,
     started: bool,
 }
 
-static ARMED: Mutex<Armed> = Mutex::new(Armed { reqs: Vec::new(), kicked: false, started: false });
+static ARMED: Mutex<Armed> =
+    Mutex::new(Armed { reqs: Vec::new(), to_cancel: Vec::new(), kicked: false, started: false });
 static WAKE: Condvar = Condvar::new();
 
 fn armed() -> MutexGuard<'static, Armed> {
     ARMED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn ensure_service() -> Result<(), Errno> {
+    let mut a = armed();
+    if a.started {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name("iul-aio-poll".into())
+        .spawn(service)
+        .map_err(|_| Errno::EAGAIN)?;
+    a.started = true;
+    Ok(())
+}
+
 fn arm(req: &Arc<PollReq>) {
     let mut a = armed();
     a.reqs.push(Arc::clone(req));
-    if !a.started {
-        a.started = true;
-        std::thread::Builder::new()
-            .name("iul-aio-poll".into())
-            .spawn(service)
-            .expect("aio poll service thread");
-    }
     WAKE.notify_one();
 }
 
@@ -220,9 +251,9 @@ fn kick() {
 
 fn service() {
     loop {
-        let snapshot = {
+        let (snapshot, to_cancel) = {
             let mut a = armed();
-            while !a.kicked {
+            while !a.kicked && a.to_cancel.is_empty() {
                 if a.reqs.iter().any(|r| r.timed) {
                     a = WAKE.wait_timeout(a, HOST_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
                     break;
@@ -230,8 +261,11 @@ fn service() {
                 a = WAKE.wait(a).unwrap_or_else(|e| e.into_inner());
             }
             a.kicked = false;
-            a.reqs.clone()
+            (a.reqs.clone(), std::mem::take(&mut a.to_cancel))
         };
+        for req in to_cancel {
+            req.cancel();
+        }
         for req in &snapshot {
             if req.done.load(Ordering::Acquire) {
                 continue;

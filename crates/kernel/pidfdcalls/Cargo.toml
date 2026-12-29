@@ -23,8 +23,6 @@ kernel-pids = { path = "../pids" }
 kernel-creds = { path = "../creds" }
 kernel-signalcalls = { path = "../signalcalls" }
 util-strace = { path = "../../util/strace" }
-# The `si_signo` of a caller's siginfo, read before the signal is sent.
-kernel-usercopy = { path = "../usercopy" }
 
 # The `POLL_*` bits, which are Rust constants in the crate that owns the
 # readiness model. `fs/poll.h` had them as `#define`s no C read.

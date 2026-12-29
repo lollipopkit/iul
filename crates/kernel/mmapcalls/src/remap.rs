@@ -72,13 +72,18 @@ pub enum Backing {
 
 /// From the range's last page: the mapping's flags, the file offset its
 /// `struct data` was mapped from, and the page's own offset inside that data.
-pub fn backing(flags: u32, data_file_offset: u64, offset_in_data: u64) -> Backing {
+/// Returns `None` if advancing past the last page would overflow `loff_t`.
+pub fn backing(flags: u32, data_file_offset: u64, offset_in_data: u64) -> Option<Backing> {
     if flags & ffi::P_ANONYMOUS != 0 {
-        Backing::Anonymous
+        Some(Backing::Anonymous)
     } else {
-        Backing::File {
-            offset: data_file_offset + offset_in_data + PAGE_SIZE,
+        let offset = data_file_offset
+            .checked_add(offset_in_data)?
+            .checked_add(PAGE_SIZE)?;
+        if offset > i64::MAX as u64 {
+            return None;
         }
+        Some(Backing::File { offset })
     }
 }
 
@@ -132,12 +137,14 @@ mod tests {
         // into it continues at 0x14000.
         assert_eq!(
             backing(RW | ffi::P_SHARED, 0x10000, 0x3000),
-            Backing::File { offset: 0x14000 }
+            Some(Backing::File { offset: 0x14000 })
         );
         assert_eq!(
             backing(RW | ffi::P_ANONYMOUS, 0x10000, 0x3000),
-            Backing::Anonymous
+            Some(Backing::Anonymous)
         );
+        assert_eq!(backing(RW | ffi::P_SHARED, u64::MAX - PAGE_SIZE, PAGE_SIZE), None);
+        assert_eq!(backing(RW | ffi::P_SHARED, i64::MAX as u64 & !(PAGE_SIZE - 1), 0), None);
     }
 
     #[test]

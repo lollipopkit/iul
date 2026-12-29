@@ -7,7 +7,7 @@ use std::ffi::c_int;
 
 use sockabi::guest;
 
-use super::{Errno, SOCKET_TYPE_MASK, Sock, fd_create, ffi, host, rx_err, state_of};
+use super::{Errno, SOCKET_TYPE_MASK, Sock, fd_new, ffi, host, rx_err, state_of};
 
 /// `socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, NETLINK_ROUTE)`.
 ///
@@ -46,20 +46,14 @@ pub(super) fn netlink_socket(ty: c_int, protocol: c_int) -> Result<c_int, Errno>
         let _ = rustix::net::sockopt::set_socket_send_buffer_size(fd, want);
         let _ = rustix::net::sockopt::set_socket_recv_buffer_size(fd, want);
     }
-    // fd_create consumes the guest's end whatever happens, and the kernel's
-    // end closes as it drops on either refusal.
+    // Build and initialise `netlink_end` BEFORE publishing the descriptor into
+    // the fd table so no sibling thread can observe a half-initialised netlink fd.
     let [guest_end, kernel_end] = pair;
-    let num = fd_create(guest_end, guest::PF_NETLINK, ty, protocol)?;
-    let Some(fd) = fs_fdobj::f_get(num) else {
-        return Err(Errno::EBADF);
-    };
-    let fd = &*fd;
-    // The socket was made a line ago, so it has a state and the cell is
-    // empty: `set` hands the value back only to a second setter.
-    if let Some(state) = state_of(fd) {
+    let fd = fd_new(guest_end, guest::PF_NETLINK, ty, protocol).ok_or(Errno::ENOMEM)?;
+    if let Some(state) = state_of(&fd) {
         let _ = state.netlink_end.set(kernel_end);
     }
-    Ok(num)
+    Errno::split(fs_fdobj::f_install(fd, ty & !SOCKET_TYPE_MASK) as i64).map(|n| n as c_int)
 }
 
 /// The netlink socket `fd` is, for a caller outside this crate that will hand
@@ -98,7 +92,7 @@ pub fn netlink_deliver(fd: &ffi::fd, datagram: &[u8]) -> Result<(), Errno> {
 
 /// The longest message a netlink socket takes: `sk_sndbuf`, at its default of
 /// `net.core.wmem_default`, less the 32 bytes `netlink_sendmsg` leaves.
-const SEND_MAX: usize = 212_992 - 32;
+pub(super) const SEND_MAX: usize = 212_992 - 32;
 
 /// Answer one buffer of netlink requests, writing the replies into the kernel's
 /// end of the pair.

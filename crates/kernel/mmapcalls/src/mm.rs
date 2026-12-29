@@ -481,7 +481,7 @@ pub(crate) fn extension_of(held: &impl Held, last: u64, flags: u32) -> Option<Ex
         .file_page()
         .unwrap_or_else(|| (entry.data().expect("a mapped page has a mapping"), entry.offset()));
     let (file_offset, offset_in_data, fd) = (data.file_offset() as u64, offset_in_data as u64, data.fd().cloned());
-    let backing = remap::backing(flags, file_offset, offset_in_data);
+    let backing = remap::backing(flags, file_offset, offset_in_data)?;
     if matches!(backing, remap::Backing::File { .. }) && fd.is_none() {
         return None;
     }
@@ -507,6 +507,21 @@ pub(crate) fn extension_would_fit(pages: u64, flags: u32, ext: &Extension) -> bo
 /// Map `pages` fresh pages at `at` as the continuation of the range `ext` was
 /// read from, with nothing mapped on failure.
 ///
+/// Whether a file-backed extension of `pages` stays within signed `loff_t` (`i64::MAX`).
+pub(crate) fn extension_offset_ok(pages: u64, ext: &Extension) -> Result<(), guest_errno::Errno> {
+    if let remap::Backing::File { offset } = ext.backing {
+        let byte_len = pages
+            .checked_mul(1u64 << ffi::PAGE_BITS)
+            .ok_or(guest_errno::Errno::EOVERFLOW)?;
+        if offset > i64::MAX as u64
+            || offset.checked_add(byte_len).is_none_or(|end| end > i64::MAX as u64)
+        {
+            return Err(guest_errno::Errno::EOVERFLOW);
+        }
+    }
+    Ok(())
+}
+
 /// `at..at + pages` is a hole: what `mremap` checked before calling. A
 /// correctness rule rather than a safety one -- mapping over occupied pages
 /// replaces them, which is wrong and not unsound -- so this is not `unsafe`
@@ -530,6 +545,7 @@ pub(crate) fn extend(
             if private_memory(flags) { guard.map_private(at, pages, flags) } else { guard.map_nothing(at, pages, flags) }
         }
         remap::Backing::File { offset } => {
+            extension_offset_ok(pages, ext)?;
             let fd = ext.fd.as_ref().expect("`extension_of` refuses a file range with no descriptor");
             let err = map_file_pages(
                 guard,
@@ -595,23 +611,29 @@ pub(crate) fn mmap_exec_trace(addr: u64, len: u64, prot: c_uint, flags: c_uint, 
 /// `MADV_DONTNEED`ing its embedded bytecode cache is the case it was written
 /// for.
 fn hits_file(addr: u64, len: u64) -> bool {
-    if !util_iulenv::env().vma_trace {
+    if !util_iulenv::env().vma_trace || len == 0 {
         return false;
     }
     let Some(guard) = pagetable::memlock::ReadGuard::current() else {
         return false;
     };
-    let mut found = false;
-    let mut p = addr;
-    while p < addr + len && !found {
-        if let Some(pt) = guard.pt(p >> ffi::PAGE_BITS)
-            && pt.flags() & ffi::P_ANONYMOUS == 0
-        {
-            found = pt.data().is_some_and(|data| data.fd().is_some());
-        }
-        p += ffi::PAGE_SIZE as u64;
+    let start_page = addr >> ffi::PAGE_BITS;
+    let max_pages = ffi::USER_ADDR_MAX_PAGE.saturating_add(1);
+    if start_page >= max_pages {
+        return false;
     }
-    found
+    let end_page = addr
+        .saturating_add(len)
+        .saturating_add((ffi::PAGE_SIZE as u64) - 1)
+        >> ffi::PAGE_BITS;
+    let pages = end_page.min(max_pages).saturating_sub(start_page);
+    guard.space().extents(start_page, pages).any(|ext| {
+        ext.flags & ffi::P_ANONYMOUS == 0
+            && guard
+                .pt(ext.start)
+                .and_then(|pt| pt.data())
+                .is_some_and(|data| data.fd().is_some())
+    })
 }
 
 /// The `IUL_VMA_TRACE` and `IUL_PROT_TRACE` diagnostics. `op` is 0 for
@@ -641,7 +663,7 @@ pub(crate) fn mmap_trace(op: c_int, addr: u64, len: u64, prot: c_int) {
     }
     if util_iulenv::env().prot_trace && op != 2 {
         // The window the trace is about: where a JIT puts its code cage.
-        let end = addr + len;
+        let end = addr.saturating_add(len);
         if end > 0xed00_0000 && addr < 0xf000_0000 {
             printk(&if op == 1 {
                 format!("[PROT_TRACE] mprotect({addr:#x}, {len:#x}, prot={prot:#x})")
