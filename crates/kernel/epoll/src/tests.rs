@@ -749,4 +749,48 @@ mod host {
             assert!(passes < 20, "{passes}");
         }
     }
+
+    /// Two edge-triggered host sockets become ready at once, and a wait takes only
+    /// one of them: `backend.drain` has already consumed both kqueue transitions, so
+    /// the notify pipe must be woken for the remaining event in `core.ready`.
+    /// Otherwise a nested epoll or second waiter sleeping on `backend.fd` hangs.
+    #[test]
+    fn partial_drain_wakes_backend_when_more_ready_events_remain() {
+        let epoll = epoll_state_new().unwrap();
+        let (a_mine, mut a_theirs) = UnixStream::pair().unwrap();
+        let (b_mine, mut b_theirs) = UnixStream::pair().unwrap();
+        let a_member = Arc::new(Socket(a_mine, false.into()));
+        let b_member = Arc::new(Socket(b_mine, false.into()));
+        let a_list: Arc<Watchers> = Arc::default();
+        let b_list: Arc<Watchers> = Arc::default();
+
+        assert_eq!(
+            epoll_add::<Socket>(&epoll, None, &Arc::downgrade(&a_member), &a_list, 3, READ | EDGE, 3),
+            1
+        );
+        assert_eq!(
+            epoll_add::<Socket>(&epoll, None, &Arc::downgrade(&b_member), &b_list, 4, READ | EDGE, 4),
+            1
+        );
+
+        a_theirs.write_all(b"a").unwrap();
+        b_theirs.write_all(b"b").unwrap();
+
+        let mut one = [Event { events: 0, _pad: 0, data: 0 }; 1];
+        assert_eq!(epoll_take_ready::<Socket>(&epoll, &mut one, Duration::from_millis(500)), 1);
+        assert!(epoll_is_ready(&epoll), "second event must still be queued");
+
+        let mut pfd = libc::pollfd {
+            fd: epoll_backend_fd(&epoll),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid pollfd on the live epoll backend kqueue fd.
+        let polled = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+        assert_eq!(polled, 1, "backend fd must stay readable while core.ready is non-empty");
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+        assert_eq!(epoll_take_ready::<Socket>(&epoll, &mut one, Duration::ZERO), 1);
+        assert!(!epoll_is_ready(&epoll));
+    }
 }

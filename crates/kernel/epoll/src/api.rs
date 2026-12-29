@@ -334,10 +334,10 @@ pub fn epoll_take_ready<M: Members>(
         // takes this same lock.
         let mut asked: Vec<Arc<M::Member>> = Vec::new();
         let mut core = lock_core(epoll);
+        let was_ready = core.is_ready();
         for (description, events) in transitions.iter() {
             core.notify(description, events);
         }
-        let was_ready = core.is_ready();
         // A member that cannot be upgraded is closing: not ready, and its
         // `detach` is about to remove it.
         let events = match core.take_ready(max_events, |member, wanted| {
@@ -349,7 +349,12 @@ pub fn epoll_take_ready<M: Members>(
             ready
         }) {
             Ok(events) => events,
-            Err(error) => return error_code(error),
+            Err(error) => {
+                if !was_ready && core.is_ready() {
+                    epoll.backend.wake();
+                }
+                return error_code(error);
+            }
         };
         for delivery in events.iter().filter(|delivery| delivery.refresh_backend) {
             let Some(fd) = core.description_member(delivery.description).and_then(upgrade::<M>) else {
@@ -361,8 +366,14 @@ pub fn epoll_take_ready<M: Members>(
                 core.watch(&epoll.backend, host_fd, delivery.description);
             }
         }
-        if was_ready && !core.is_ready() {
+        let is_ready = core.is_ready();
+        if was_ready && !is_ready {
             epoll.backend.drain_notify();
+        } else if !was_ready && is_ready {
+            // `backend.drain` consumed the host edge transitions above, while
+            // more events remain queued in `core.ready`; wake the notify pipe
+            // so nested epolls and concurrent waiters stay signalled.
+            epoll.backend.wake();
         }
         for (slot, delivery) in out.iter_mut().zip(events.iter()) {
             *slot = delivery.event;
