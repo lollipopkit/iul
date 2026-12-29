@@ -284,14 +284,14 @@ fn after_exec(path: &CStr, stat: &ffi::statbuf, started: load::Started) {
     if taskview::with_current_ptrace(|p| p.is_traced()) == Some(true) {
         let stopped = signaldeliver::receive::ptrace_exec_event_stop();
         if !stopped {
-            // `mut`, because the two below are union members and a bindgen
-            // union field cannot be named in a struct literal.
             let mut info = ffi::siginfo_ {
                 code: ffi::SI_USER_ as _,
                 ..Default::default()
             };
-            info.__bindgen_anon_1.kill.pid = taskview::current_pid();
-            info.__bindgen_anon_1.kill.uid = taskview::with_current_creds(|c| c.uid()).unwrap_or(0);
+            info.set_kill(
+                taskview::current_pid(),
+                taskview::with_current_creds(|c| c.uid()).unwrap_or(0),
+            );
             signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
         }
     }

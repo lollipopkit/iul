@@ -239,9 +239,7 @@ pub(super) fn report_thread_exit(me: kernel_pids::Task<'_>, status: c_int) -> bo
         kernel_tgroup::tgroup_notify_child_exit(g);
     }
     let mut info = ffi::siginfo_ { sig: ffi::SIGCHLD_ as c_int, ..Default::default() };
-    info.__bindgen_anon_1.child.pid = me.pid();
-    info.__bindgen_anon_1.child.uid = report.uid;
-    info.__bindgen_anon_1.child.status = status as i32;
+    info.set_child(me.pid(), report.uid, status as i32, 0, 0);
     kernel_sigqueue::childinfo::decode_in_place(&mut info);
     signaldeliver::send_exit_signal(tracer, ffi::SIGCHLD_ as c_int, info);
     true
@@ -430,11 +428,13 @@ fn notify_exit(
     // The pid is the *process's*, which is the leader's -- `task` is
     // whichever thread of the group happened to exit last, and telling a
     // parent a TID it never forked is not an answer to "which child".
-    info.__bindgen_anon_1.child.pid = leader.pid();
-    info.__bindgen_anon_1.child.uid = task.creds().uid();
-    info.__bindgen_anon_1.child.status = task.exit_code() as i32;
-    info.__bindgen_anon_1.child.utime = clock_from_timeval(utime) as i64;
-    info.__bindgen_anon_1.child.stime = clock_from_timeval(stime) as i64;
+    info.set_child(
+        leader.pid(),
+        task.creds().uid(),
+        task.exit_code() as i32,
+        clock_from_timeval(utime) as i64,
+        clock_from_timeval(stime) as i64,
+    );
     // Decoded, not the raw wait(2) word. A handler installed with
     // SA_SIGINFO reads si_code and si_status straight out of this, and it
     // used to get SI_KERNEL and 7936 for a child that exited 31. waitid was

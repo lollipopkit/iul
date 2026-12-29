@@ -296,8 +296,6 @@ pub fn signal_kill_task_for_rs(
         // thread's: Linux's prepare_kill_siginfo uses task_tgid_vnr(current) on
         // both paths, and a multithreaded sender reported the sending thread's
         // tid.
-        // `mut`: the union members below are bindgen's and cannot be named in
-        // a struct literal.
         let mut info = ffi::siginfo_ {
             code: if thread_directed {
                 ffi::SI_TKILL_ as c_int
@@ -306,9 +304,10 @@ pub fn signal_kill_task_for_rs(
             },
             ..Default::default()
         };
-        // Writing a union member is safe; reading one is what is not.
-        info.__bindgen_anon_1.kill.pid = taskview::current_tgid();
-        info.__bindgen_anon_1.kill.uid = taskview::with_current_creds(|c| c.uid()).unwrap_or(0);
+        info.set_kill(
+            taskview::current_tgid(),
+            taskview::with_current_creds(|c| c.uid()).unwrap_or(0),
+        );
         info
     });
     if thread_directed {

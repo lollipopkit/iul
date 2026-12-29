@@ -93,11 +93,7 @@ fn child_info(me: &kernel_pids::Task<'_>, leader: Option<kernel_pids::Task<'_>>,
         code,
         ..SigInfo::default()
     };
-    // The union's `child` arm, which is the one `code` names. A write to a
-    // union field is safe; only a read is not.
-    info.__bindgen_anon_1.child.pid = leader.map_or(0, |l| l.pid());
-    info.__bindgen_anon_1.child.uid = me.uid();
-    info.__bindgen_anon_1.child.status = status;
+    info.set_child(leader.map_or(0, |l| l.pid()), me.uid(), status, 0, 0);
     info
 }
 
@@ -653,7 +649,7 @@ fn no_frame(addr: u64) -> Result<i64, Errno> {
         code: if above { ffi::SEGV_MAPERR_ } else { ffi::SEGV_ACCERR_ } as c_int,
         ..Default::default()
     };
-    info.__bindgen_anon_1.fault.addr = addr;
+    info.set_fault_addr(addr);
     crate::force_deliver_signal(ffi::SIGSEGV_ as c_int, info);
     Err(Errno::EFAULT)
 }

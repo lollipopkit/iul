@@ -215,8 +215,10 @@ fn event_info(event: c_int) -> SigInfo {
         code: ffi::SIGTRAP_ as c_int | (event << 8),
         ..SigInfo::default()
     };
-    info.__bindgen_anon_1.kill.pid = taskview::current_pid();
-    info.__bindgen_anon_1.kill.uid = taskview::with_current_creds(|c| c.uid()).unwrap_or(0);
+    info.set_kill(
+        taskview::current_pid(),
+        taskview::with_current_creds(|c| c.uid()).unwrap_or(0),
+    );
     info
 }
 

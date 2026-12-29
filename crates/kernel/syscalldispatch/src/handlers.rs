@@ -128,17 +128,12 @@ pub unsafe fn handle_int_breakpoint() {
     if util_iulenv::env().brk_force_default {
         taskview::with_current_queue(|queue| queue.force_default(ffi::SIGTRAP_ as c_int));
     }
-    // `mut`: a union member is written below, and a bindgen union
-    // field cannot be named in a struct literal.
     let mut info = ffi::siginfo_ {
         sig: ffi::SIGTRAP_ as c_int,
+        code: TRAP_BRKPT,
         ..Default::default()
     };
-    // `TRAP_BRKPT`: a breakpoint, which is what a crash reporter prints
-    // and what tells this apart from a single-step or a watchpoint. It was
-    // `SI_KERNEL` (128), which says only "the kernel sent it".
-    info.code = TRAP_BRKPT;
-    info.__bindgen_anon_1.fault.addr = pc;
+    info.set_fault_addr(pc);
     signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
 }
 
@@ -150,13 +145,11 @@ pub unsafe fn handle_int_undefined() {
     let task = current();
     let cpu = unsafe { (*task).cpu.get() };
     let pc = unsafe { (*cpu).pc };
-    // `mut`: a union member is written below, and a bindgen union
-    // field cannot be named in a struct literal.
     let mut info = ffi::siginfo_ {
         code: ILL_ILLOPC,
         ..Default::default()
     };
-    info.__bindgen_anon_1.fault.addr = pc;
+    info.set_fault_addr(pc);
     if !signaldeliver::force_deliver_signal(ffi::SIGILL_ as c_int, info) {
         // The guest has a handler, and this is how some programs ask what the CPU has.
         // Each such question was thirty lines on the application's stderr until 2026-12-26.

@@ -341,22 +341,18 @@ fn amend(n: &Notification, whose: Whose) -> bool {
     let Some(info) = slot else {
         return false;
     };
-    info.__bindgen_anon_1.timer.overrun = n.overrun;
+    info.set_timer_overrun(n.overrun);
     true
 }
 
 fn timer_id(info: &ffi::siginfo_) -> c_int {
-    // SAFETY: every member of the union is plain integers, all of them
-    // initialised in any `siginfo_`; the caller has checked the code.
-    unsafe { info.__bindgen_anon_1.timer.timer }
+    info.timer_id()
 }
 
 fn notification_info(n: &Notification) -> ffi::siginfo_ {
     let mut info = timer_info();
     // The union member is chosen by the SI_TIMER code beside it.
-    info.__bindgen_anon_1.timer.timer = n.timer_id;
-    info.__bindgen_anon_1.timer.overrun = n.overrun;
-    info.__bindgen_anon_1.timer.value.sv_ptr = n.sig_value;
+    info.set_timer(n.timer_id, n.overrun, n.sig_value);
     info
 }
 

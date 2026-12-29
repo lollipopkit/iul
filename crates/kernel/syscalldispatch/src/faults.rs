@@ -329,7 +329,7 @@ pub unsafe fn handle_int_gpf() {
         },
         ..Default::default()
     };
-    info.__bindgen_anon_1.fault.addr = addr;
+    info.set_fault_addr(addr);
     if env.exec_trace {
         dump_stack(8);
         dump_maps();
