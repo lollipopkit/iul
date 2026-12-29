@@ -182,9 +182,9 @@ def check_text_lines(rel: pathlib.Path, lineno: int, text: str, findings: list[s
 
 def main() -> int:
     files = sorted(GADGET_DIR.glob("*.S")) + sorted(GADGET_DIR.glob("*.h"))
-    generic_h = ROOT / "asbestos/guest-arm64/gadgets-generic.h"
-    if generic_h.exists():
-        files.append(generic_h)
+    generic_h = ROOT / "asbestos/gadgets-generic.h"
+    assert generic_h.exists(), f"expected {generic_h} to exist"
+    files.append(generic_h)
 
     asm_count = sum(1 for f in files if f.suffix == ".S")
     assert asm_count >= 6, f"expected >= 6 gadget .S files in {GADGET_DIR}, found {asm_count}"

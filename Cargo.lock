@@ -2212,7 +2212,6 @@ dependencies = [
 name = "kernel-taskview"
 version = "0.2.1"
 dependencies = [
- "iul-buildcfg",
  "kernel-abi",
  "kernel-creds",
  "kernel-ctty",
