@@ -245,12 +245,16 @@ pub fn read_string(
         let Some(src) = mem.map(at, len, Access::Read) else {
             return Err(EFAULT);
         };
-        // SAFETY: map promised `len` readable bytes; `buf[done..done + len]`
-        // is in bounds because `len <= buf.len() - done`.
-        unsafe { std::ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(done), len) };
-        if let Some(i) = buf[done..done + len].iter().position(|&b| b == 0) {
+        // Locate the terminator inside the mapped page before copying so short
+        // strings (e.g. 20-byte paths) do not copy up to 4 KiB per syscall.
+        // SAFETY: `map` promised `len` readable bytes at `src`.
+        let page = unsafe { std::slice::from_raw_parts(src, len) };
+        if let Some(i) = page.iter().position(|&b| b == 0) {
+            let copy_len = i + 1;
+            buf[done..done + copy_len].copy_from_slice(&page[..copy_len]);
             return Ok(done + i);
         }
+        buf[done..done + len].copy_from_slice(page);
         done += len;
     }
     Err(ENAMETOOLONG)

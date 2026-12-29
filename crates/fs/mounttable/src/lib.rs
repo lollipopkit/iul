@@ -39,7 +39,7 @@
 
 use std::ffi::{CStr, c_int};
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use taskview::ffi;
 
@@ -67,15 +67,22 @@ struct Table {
 
 /// One mount namespace's table: a part of its `nsproxy::Space`, copied into
 /// a namespace made from it ([`taskview::nsproxy::Inherit`]).
-pub struct Mounts(Mutex<Table>);
+///
+/// Uses an `RwLock` so concurrent path walks across threads read the mount
+/// table in parallel while rare `mount`/`umount` mutations take exclusive access.
+pub struct Mounts(RwLock<Table>);
 
 impl Mounts {
     fn new(table: Table) -> Arc<Mounts> {
-        Arc::new(Mounts(Mutex::new(table)))
+        Arc::new(Mounts(RwLock::new(table)))
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut Table) -> T) -> T {
-        f(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    fn read<T>(&self, f: impl FnOnce(&Table) -> T) -> T {
+        f(&self.0.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&mut Table) -> T) -> T {
+        f(&mut self.0.write().unwrap_or_else(|p| p.into_inner()))
     }
 }
 
@@ -84,7 +91,7 @@ pub fn mounts_of(mnt: &taskview::nsproxy::Space) -> Arc<Mounts> {
 }
 
 pub fn with_mounts_in<T>(mounts: &Mounts, f: impl FnOnce(&[&ffi::mount]) -> T) -> T {
-    mounts.with(|t| {
+    mounts.read(|t| {
         let ms: Vec<&ffi::mount> = t.mounts.iter().map(Arc::as_ref).collect();
         f(&ms)
     })
@@ -111,7 +118,7 @@ impl taskview::nsproxy::Inherit for Mounts {
     /// the originals', since a listing is in the order of the ids and the
     /// table is not.
     fn inherit(&self) -> Arc<Mounts> {
-        let copied = self.with(|t| {
+        let copied = self.read(|t| {
             let mut ids: Vec<(u32, u32)> = t.mounts.iter().map(|m| (m.id, 0)).collect();
             ids.sort_unstable();
             ids.iter_mut().for_each(|(_, new)| *new = next_mount_id());
@@ -133,8 +140,12 @@ fn current_mounts() -> Arc<Mounts> {
     taskview::with_current_nsproxy(|ns| ns.mnt.inherited::<Mounts>())
 }
 
-fn with<T>(f: impl FnOnce(&mut Table) -> T) -> T {
-    current_mounts().with(f)
+fn with_read<T>(f: impl FnOnce(&Table) -> T) -> T {
+    current_mounts().read(f)
+}
+
+fn with_write<T>(f: impl FnOnce(&mut Table) -> T) -> T {
+    current_mounts().write(f)
 }
 
 fn point_of(mount: &ffi::mount) -> &[u8] {
@@ -283,14 +294,12 @@ impl DetachedMount {
     }
 }
 
-/// The mount that owns this path, with a reference taken.
+/// The mount that owns `path` (a normalized slice without NUL) and the byte
+/// prefix length to trim so `&path[trim..]` is relative to that mount.
 ///
-/// The path is normalised; the root mount's point is the empty string, so there
-/// is always an answer — this panics rather than answering null, which is why
-/// no caller checks.
-pub fn mount_find(path: &CStr) -> MountRef {
-    let path = path.to_bytes();
-    with(|t| {
+/// Avoids copying or shifting the caller's path buffer.
+pub fn find_mount_for_bytes(path: &[u8]) -> (MountRef, usize) {
+    let mount = with_read(|t| {
         // The first match in descending-length order is the longest, which is
         // the one that owns it.
         let found = t
@@ -301,10 +310,21 @@ pub fn mount_find(path: &CStr) -> MountRef {
             // unless nothing is mounted -- which would mean no root.
             .or_else(|| t.mounts.last())
             .expect("no root filesystem is mounted");
-        // Under the table lock, which is what keeps a mount in the table
-        // alive and makes the retain legal here.
+        // Under the table read lock, which prevents any concurrent umount from
+        // unlinking the mount before its refcount rises above zero.
         MountRef::of(found)
-    })
+    });
+    let trim = if path == b"/" { path.len() } else { point_of(&mount).len() };
+    (mount, trim)
+}
+
+/// The mount that owns this path, with a reference taken.
+///
+/// The path is normalised; the root mount's point is the empty string, so there
+/// is always an answer — this panics rather than answering null, which is why
+/// no caller checks.
+pub fn mount_find(path: &CStr) -> MountRef {
+    find_mount_for_bytes(path.to_bytes()).0
 }
 
 /// The mount that owns the path in `buf`, with a reference taken, **and the
@@ -325,9 +345,7 @@ pub fn mount_find(path: &CStr) -> MountRef {
 /// above it was asked of `/`, found nothing, and so refused nothing.
 pub fn find_mount_and_trim_path(buf: &mut [u8]) -> MountRef {
     let len = buf.iter().position(|&b| b == 0).expect("a NUL-terminated path");
-    let path = CStr::from_bytes_with_nul(&buf[..=len]).expect("the first NUL ends it");
-    let mount = mount_find(path);
-    let point = if &buf[..len] == b"/" { len } else { point_of(&mount).len() };
+    let (mount, point) = find_mount_for_bytes(&buf[..len]);
     // `copy_within` is `memmove`: the two ranges overlap whenever the point is
     // shorter than what follows it, which is every path below a mount point.
     buf.copy_within(point..len, 0);
@@ -337,7 +355,7 @@ pub fn find_mount_and_trim_path(buf: &mut [u8]) -> MountRef {
 
 /// Adds a mount, keeping the order the lookup depends on.
 pub fn mounts_insert(mount: Arc<ffi::mount>) {
-    with(|t| {
+    with_write(|t| {
         let len = point_of(&mount).len();
         // Before the first entry whose point is no longer than this one, which
         // keeps the list in descending order. A new mount at the same length as
@@ -374,7 +392,7 @@ fn take_at(t: &mut Table, at: usize) -> Result<Arc<ffi::mount>, c_int> {
 /// in use.
 pub fn mounts_take_point(point: &CStr) -> Result<Arc<ffi::mount>, c_int> {
     let point = point.to_bytes();
-    with(|t| {
+    with_write(|t| {
         let at = t.mounts.iter().position(|m| point_of(m) == point).ok_or(EINVAL)?;
         take_at(t, at)
     })
@@ -386,7 +404,7 @@ pub fn mounts_take_point(point: &CStr) -> Result<Arc<ffi::mount>, c_int> {
 /// mount at `/mnt/x` is under `/mnt`, and one at `/mnt-other` is not.
 pub fn contains_mount_point(path: &CStr) -> bool {
     let path = path.to_bytes();
-    with(|t| t.mounts.iter().any(|m| owns(path, point_of(m))))
+    with_read(|t| t.mounts.iter().any(|m| owns(path, point_of(m))))
 }
 
 /// Is something mounted exactly at `path`? `/` is the root's point, which
@@ -394,12 +412,12 @@ pub fn contains_mount_point(path: &CStr) -> bool {
 pub fn is_mount_point(path: &CStr) -> bool {
     let path = path.to_bytes();
     let path = if path == b"/" { &b""[..] } else { path };
-    with(|t| t.mounts.iter().any(|m| point_of(m) == path))
+    with_read(|t| t.mounts.iter().any(|m| point_of(m) == path))
 }
 
 /// How many mounts there are.
 pub fn mounts_len() -> usize {
-    with(|t| t.mounts.len())
+    with_read(|t| t.mounts.len())
 }
 
 /// Every mount, in table order, **with the lock held** for the length of the
@@ -411,7 +429,7 @@ pub fn mounts_len() -> usize {
 ///
 /// Nothing may mount or umount from inside `f` — the lock is not recursive.
 pub fn with_mounts<T>(f: impl FnOnce(&[&ffi::mount]) -> T) -> T {
-    with(|t| {
+    with_read(|t| {
         let mounts: Vec<&ffi::mount> = t.mounts.iter().map(Arc::as_ref).collect();
         f(&mounts)
     })

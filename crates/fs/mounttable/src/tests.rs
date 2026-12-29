@@ -30,7 +30,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn fresh() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    with(|t| t.mounts.clear());
+    with_write(|t| t.mounts.clear());
     g
 }
 
@@ -203,7 +203,7 @@ fn a_copy_shares_the_filesystem_and_not_the_id() {
     let p = insert("/copied");
     let held = mount_find(c"/copied/x");
     let copy = taskview::nsproxy::Inherit::inherit(&*current_mounts());
-    let theirs = copy.with(|t| Arc::clone(t.mounts.iter().find(|m| point_of(m) == b"/copied").unwrap()));
+    let theirs = copy.read(|t| Arc::clone(t.mounts.iter().find(|m| point_of(m) == b"/copied").unwrap()));
     // SAFETY: in the table, and this test's.
     let ours = unsafe { &*p };
     assert!(Arc::ptr_eq(&ours.sb, &theirs.sb), "one superblock");
@@ -224,7 +224,7 @@ fn copies_are_numbered_in_the_order_of_their_originals() {
         unsafe { (*insert(point)).id = next_mount_id() };
     }
     let by_id = |mounts: &Mounts| {
-        let mut points: Vec<(u32, Vec<u8>)> = mounts.with(|t| t.mounts.iter().map(|m| (m.id, point_of(m).to_vec())).collect());
+        let mut points: Vec<(u32, Vec<u8>)> = mounts.read(|t| t.mounts.iter().map(|m| (m.id, point_of(m).to_vec())).collect());
         points.sort();
         points.into_iter().map(|(_, point)| point).collect::<Vec<_>>()
     };
@@ -239,7 +239,7 @@ fn a_busy_mount_of_a_dropped_table_is_parked_until_idle() {
     let _g = fresh();
     insert("/parked");
     let copy = taskview::nsproxy::Inherit::inherit(&*current_mounts());
-    let theirs = copy.with(|t| Arc::clone(t.mounts.iter().find(|m| point_of(m) == b"/parked").unwrap()));
+    let theirs = copy.read(|t| Arc::clone(t.mounts.iter().find(|m| point_of(m) == b"/parked").unwrap()));
     // SAFETY: held by the `Arc` above, which outlives the reference.
     let held = unsafe { MountRef::retain(Arc::as_ptr(&theirs).cast_mut()) };
     drop(copy);
