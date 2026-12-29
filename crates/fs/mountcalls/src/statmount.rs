@@ -246,7 +246,10 @@ impl Answer {
             return Ok(());
         }
         let start = self.strings.len();
-        if STATMOUNT_SIZE + start + bytes.len() >= self.bufsize {
+        let needed = STATMOUNT_SIZE
+            .checked_add(start)
+            .and_then(|n| n.checked_add(bytes.len()));
+        if needed.is_none_or(|n| n >= self.bufsize) {
             return Err(Errno::EOVERFLOW);
         }
         self.strings.extend_from_slice(bytes);
@@ -356,8 +359,11 @@ pub fn sys_statmount(req_addr: u64, buf_addr: u64, bufsize: u64, flags: u32) -> 
     let copysize = bufsize.min(STATMOUNT_SIZE);
     sm[0..4].copy_from_slice(&((copysize + a.strings.len()) as u32).to_le_bytes());
     sm[8..16].copy_from_slice(&a.mask.to_le_bytes());
-    if !a.strings.is_empty() && GuestMem.write(buf_addr + STATMOUNT_SIZE as u64, &a.strings) != 0 {
-        return Err(Errno::EFAULT);
+    if !a.strings.is_empty() {
+        let str_addr = buf_addr.checked_add(STATMOUNT_SIZE as u64).ok_or(Errno::EFAULT)?;
+        if GuestMem.write(str_addr, &a.strings) != 0 {
+            return Err(Errno::EFAULT);
+        }
     }
     if GuestMem.write(buf_addr, &sm[..copysize]) != 0 {
         return Err(Errno::EFAULT);
@@ -387,7 +393,11 @@ pub fn sys_listmount(req_addr: u64, ids_addr: u64, nr: u64, flags: u32) -> Resul
     let listed = listed(&rows, &root, req.mnt_id)?;
     let ids = page(listed, last, flags & LISTMOUNT_REVERSE != 0, nr as usize);
     for (i, id) in ids.iter().enumerate() {
-        if GuestMem.write_u64(ids_addr + 8 * i as u64, *id) != 0 {
+        let dst = (i as u64)
+            .checked_mul(8)
+            .and_then(|off| ids_addr.checked_add(off))
+            .ok_or(Errno::EFAULT)?;
+        if GuestMem.write_u64(dst, *id) != 0 {
             return Err(Errno::EFAULT);
         }
     }
@@ -486,5 +496,37 @@ mod tests {
         assert_eq!(point_from(b"/jail", b"/jail"), b"/");
         assert_eq!(point_from(b"/jail", b"/proc"), b"");
         assert_eq!(point_from(b"/jail", b"/jailed"), b"");
+    }
+
+    #[test]
+    fn request_validation_and_bufsize_overflow_edges() {
+        let valid_id = ffi::unique_mount_id(1);
+        assert_eq!(
+            check_request(&Request { fd: 1, mnt_id: valid_id, param: 0, mnt_ns_id: 0 }),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            check_request(&Request { fd: 0, mnt_id: ffi::MNT_UNIQUE_ID_OFFSET, param: 0, mnt_ns_id: 0 }),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            check_request(&Request { fd: 0, mnt_id: valid_id, param: 0, mnt_ns_id: 2 }),
+            Err(Errno::ENOENT)
+        );
+        assert!(check_request(&Request { fd: 0, mnt_id: valid_id, param: 0, mnt_ns_id: MNT_NS_ID }).is_ok());
+        assert!(check_request(&Request { fd: 0, mnt_id: LSMT_ROOT, param: 0, mnt_ns_id: 0 }).is_ok());
+
+        // `OPT_ARRAY` splits comma-separated options with NUL terminators, and
+        // `bufsize == STATMOUNT_SIZE` refuses any non-empty string with EOVERFLOW.
+        let r = Row { options: b"rw,nosuid,,nodev".to_vec(), ..row(2, "/tmp") };
+        let a = describe(&r, std::slice::from_ref(&r), b"", OPT_ARRAY | SUPPORTED_MASK, 4096).unwrap();
+        assert_eq!(a.mask, OPT_ARRAY | SUPPORTED_MASK);
+        assert_eq!(u32::from_le_bytes(a.sm[128..132].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(a.sm[144..152].try_into().unwrap()), STATMOUNT_SUPPORTED);
+        assert_eq!(a.strings, b"\0rw\0nosuid\0nodev\0");
+        assert_eq!(
+            describe(&r, std::slice::from_ref(&r), b"", OPT_ARRAY, STATMOUNT_SIZE).err(),
+            Some(Errno::EOVERFLOW)
+        );
     }
 }

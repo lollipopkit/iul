@@ -613,3 +613,75 @@ fn fionread_counts_what_is_there() {
     read(&r, 40);
     assert_eq!(r.queued(), 60);
 }
+
+#[test]
+fn lockfree_poll_agrees_with_inner_across_all_transitions() {
+    let assert_synced = |r: &End, w: &End, rw: &End| {
+        let inner_bits = r.pipe.inner.lock().ready_bits();
+        assert_eq!(r.pipe.ready_bits.load(Ordering::Acquire), inner_bits);
+        let expected_r = if inner_bits & READY_READ != 0 { POLL_READ } else { 0 }
+            | if inner_bits & READY_NO_WRITERS != 0 { POLL_HUP } else { 0 };
+        let expected_w = if inner_bits & READY_NO_READERS != 0 {
+            POLL_ERR
+        } else if inner_bits & READY_WRITE != 0 {
+            POLL_WRITE
+        } else {
+            0
+        };
+        assert_eq!(r.poll(), expected_r);
+        assert_eq!(w.poll(), expected_w);
+        assert_eq!(rw.poll(), expected_r | expected_w);
+    };
+
+    let (r, w) = pair();
+    let rw = w.reopen(true, true);
+    assert_synced(&r, &w, &rw);
+    assert_eq!(r.poll(), 0);
+    assert_eq!(w.poll(), POLL_WRITE);
+
+    // Write makes read end ready while leaving room >= PIPE_BUF.
+    assert_eq!(write(&w, 64), 64);
+    assert_synced(&r, &w, &rw);
+    assert_eq!(r.poll(), POLL_READ);
+    assert_eq!(w.poll(), POLL_WRITE);
+
+    // Fill to capacity: write end loses POLL_WRITE.
+    let room = w.capacity() - r.queued();
+    assert_eq!(write(&w, room), room as isize);
+    assert_synced(&r, &w, &rw);
+    assert_eq!(r.poll(), POLL_READ);
+    assert_eq!(w.poll(), 0);
+
+    // Grow capacity: write end regains POLL_WRITE.
+    let doubled = (w.capacity() * 2) as u32;
+    assert_eq!(w.set_capacity(doubled, false), doubled as isize);
+    assert_synced(&r, &w, &rw);
+    assert_eq!(w.poll(), POLL_WRITE);
+
+    // Drain via splice into a second pipe and check both pipes stay in sync.
+    let (r2, w2) = pair();
+    let rw2 = r2.reopen(true, true);
+    let queued = r.queued();
+    assert_eq!(r.splice(&w2, queued, true, true), Written::from(queued as isize));
+    assert_synced(&r, &w, &rw);
+    assert_synced(&r2, &w2, &rw2);
+    assert_eq!(r.poll(), 0);
+    assert_eq!(r2.poll(), POLL_READ);
+
+    // Tee from pipe2 back into pipe1.
+    assert_eq!(r2.tee(&w, 128, true, true), Written::from(128));
+    assert_synced(&r, &w, &rw);
+    assert_synced(&r2, &w2, &rw2);
+    assert_eq!(r.poll(), POLL_READ);
+
+    // Closing last writer sets POLL_HUP on reader; closing last reader sets POLL_ERR on writer.
+    drop(rw);
+    drop(w);
+    assert_eq!(r.pipe.ready_bits.load(Ordering::Acquire), r.pipe.inner.lock().ready_bits());
+    assert_eq!(r.poll(), POLL_READ | POLL_HUP);
+
+    drop(rw2);
+    drop(r2);
+    assert_eq!(w2.pipe.ready_bits.load(Ordering::Acquire), w2.pipe.inner.lock().ready_bits());
+    assert_eq!(w2.poll(), POLL_ERR);
+}

@@ -130,10 +130,13 @@ fn find(id: i32, want: u16) -> Result<Arc<SemSet>, Errno> {
         .get(id)
         .ok_or(Errno::EINVAL)?;
     let (caller, euid, _) = creds();
-    let perm = set.state.lock().perm;
-    if set.state.lock().removed {
-        return Err(Errno::EIDRM);
-    }
+    let perm = {
+        let s = set.state.lock();
+        if s.removed {
+            return Err(Errno::EIDRM);
+        }
+        s.perm
+    };
     may(&perm, caller.ipc_owner, euid, in_group, want)?;
     Ok(set)
 }

@@ -525,6 +525,25 @@ mod core_tests {
     }
 
     #[test]
+    fn nested_graph_enforces_path_limits_on_duplicate_registrations() {
+        let mut graph = Graph::default();
+        assert_eq!(graph.add_target(SetId::raw(40), GraphNode::File(FileId::raw(99))), 0);
+        assert_eq!(graph.add(SetId::raw(30), SetId::raw(40)), 0);
+        assert_eq!(graph.add(SetId::raw(20), SetId::raw(30)), 0);
+        assert_eq!(graph.add(SetId::raw(10), SetId::raw(20)), 0);
+        // Repeatedly registering dup'd descriptors of set 10 in set 100
+        // multiplies reverse paths and must hit the depth-4 limit of 10.
+        for _ in 0..10 {
+            assert_eq!(graph.add(SetId::raw(100), SetId::raw(10)), 0);
+        }
+        assert_eq!(
+            graph.add(SetId::raw(100), SetId::raw(10)),
+            EINVAL,
+            "eleventh dup registration on an existing edge must be refused"
+        );
+    }
+
+    #[test]
     fn every_alias_delete_decrements_its_graph_count() {
         let mut core = Core::default();
         let target = GraphNode::Epoll(SetId::raw(2));

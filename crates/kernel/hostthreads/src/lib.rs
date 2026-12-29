@@ -68,13 +68,13 @@ impl HostThreads {
 
     /// A thread of this group now exists. Balanced by [`HostThreads::finished`].
     pub fn started(self: &Arc<Self>) -> Arc<HostThreads> {
-        *self.live.lock().unwrap() += 1;
+        *self.live.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Arc::clone(self)
     }
 
     /// This thread's host pthread is done. Consumes the handle `started` gave.
     pub fn finished(self: Arc<Self>) {
-        let mut live = self.live.lock().unwrap();
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         // Saturating rather than wrapping: an unbalanced call is a bug in the
         // caller, and a count of `usize::MAX` would hang every later wait
         // instead of only being wrong.
@@ -84,7 +84,7 @@ impl HostThreads {
     }
 
     pub fn live(&self) -> usize {
-        *self.live.lock().unwrap()
+        *self.live.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Wait until at most `want` threads are live. True if that happened,
@@ -95,13 +95,16 @@ impl HostThreads {
     /// force-kill path, which is what the emulator did before this existed.
     pub fn wait_for(&self, want: usize, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut live = self.live.lock().unwrap();
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         while *live > want {
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (guard, r) = self.cond.wait_timeout(live, deadline - now).unwrap();
+            let (guard, r) = self
+                .cond
+                .wait_timeout(live, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
             live = guard;
             if r.timed_out() && *live > want {
                 return false;

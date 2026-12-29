@@ -54,7 +54,7 @@ pub fn sockrestart_begin_listen(sock: &fs_fdobj::Owned, backlog: c_int, protocol
         return;
     }
     let id = ffi::FdId::of(sock);
-    let mut r = registry().lock().unwrap();
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     match r.listening.iter_mut().find(|l| l.sock == id) {
         Some(l) => {
             l.backlog = backlog;
@@ -74,7 +74,7 @@ pub fn sockrestart_end_listen(sock: &ffi::fd) {
         return;
     }
     let id = ffi::FdId::of(sock);
-    let mut r = registry().lock().unwrap();
+    let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
     r.listening.retain(|l| l.sock != id);
 }
 
@@ -94,7 +94,7 @@ pub fn sockrestart_begin_listen_wait_bare() {
     });
     if entered {
         let me = my_waiter();
-        registry().lock().unwrap().waiting.push(me);
+        registry().lock().unwrap_or_else(|e| e.into_inner()).waiting.push(me);
     }
 }
 
@@ -114,7 +114,7 @@ pub fn sockrestart_end_listen_wait_bare() {
     });
     if left {
         let me = my_waiter();
-        let mut r = registry().lock().unwrap();
+        let mut r = registry().lock().unwrap_or_else(|e| e.into_inner());
         r.waiting.retain(|w| !Arc::ptr_eq(w, &me));
     }
 }
@@ -149,7 +149,7 @@ fn lock_accepting(w: &Waiter) -> std::sync::MutexGuard<'_, Option<ffi::FdId>> {
 /// see `util_hostsig::park`.
 pub fn sockrestart_wake_accepting(sock: &ffi::fd) {
     let id = ffi::FdId::of(sock);
-    let r = registry().lock().unwrap();
+    let r = registry().lock().unwrap_or_else(|e| e.into_inner());
     for w in &r.waiting {
         if *lock_accepting(w) != Some(id) {
             continue;

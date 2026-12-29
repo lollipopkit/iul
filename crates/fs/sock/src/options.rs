@@ -130,6 +130,27 @@ pub fn sys_setsockopt(
         _ => {}
     }
 
+    // Validate guest `struct timeval { i64 tv_sec; i64 tv_usec; }` before
+    // forwarding to Darwin (whose `tv_usec` is 32-bit `suseconds_t` and would
+    // silently truncate out-of-range upper 32 bits instead of returning `EDOM`).
+    if level == guest::SOL_SOCKET
+        && matches!(
+            option,
+            guest::SO_RCVTIMEO_OLD
+                | guest::SO_RCVTIMEO_NEW
+                | guest::SO_SNDTIMEO_OLD
+                | guest::SO_SNDTIMEO_NEW
+        )
+    {
+        if (value_len as usize) < 16 {
+            return Err(Errno::EINVAL);
+        }
+        let tv_usec = i64::from_le_bytes(value[8..16].try_into().unwrap());
+        if !(0..1_000_000).contains(&tv_usec) {
+            return Err(Errno::EDOM);
+        }
+    }
+
     let real = sock.real()?;
     host::setsockopt(real, sockabi::level_to_real(level), opt.real, &value[..value_len as usize])
         .map_err(rx_err)?;
@@ -264,6 +285,12 @@ pub fn sys_getsockopt(
         fits!(4);
         let real_error =
             host::getsockopt_int(sock.real()?, libc::SOL_SOCKET, libc::SO_ERROR).map_err(rx_err)?;
+        // A failed non-blocking connect is no longer in progress once its error
+        // is observed; a successful one stays `SS_CONNECTING` until a second
+        // `connect()` collects 0 (Linux `inet_stream_connect` semantics).
+        if real_error != 0 {
+            sock.state().connect_in_progress.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let mapped = if real_error == 0 {
             0
         } else {

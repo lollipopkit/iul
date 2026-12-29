@@ -12,6 +12,7 @@
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 /// The wake channel for one transient poll set.
@@ -48,7 +49,9 @@ type Ends = (OwnedFd, OwnedFd);
 
 fn drain_fd(fd: &OwnedFd) {
     let mut bytes = [0u8; 256];
-    while matches!(rustix::io::read(fd, &mut bytes), Ok(n) if n > 0) {}
+    // `Waiter::notify` writes at most one byte while `pending` is set, so a
+    // short read already emptied the pipe without needing a second EAGAIN read.
+    while matches!(rustix::io::read(fd, &mut bytes), Ok(n) if n == bytes.len()) {}
 }
 
 /// A nonblocking pipe, kept by the thread that last used one.
@@ -225,6 +228,10 @@ impl Waiter {
 #[derive(Default)]
 pub struct Watchers {
     inner: Mutex<Inner>,
+    /// Approximate count of registered waiters + durable watchers; paired with
+    /// `SeqCst` fences on registration and notification so unpolled descriptors
+    /// skip acquiring `inner` on every write/read without missing wakeups.
+    active: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -265,6 +272,8 @@ impl Watchers {
             return false;
         }
         inner.waiters.push(Arc::clone(waiter));
+        self.active.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
         true
     }
 
@@ -280,6 +289,7 @@ impl Watchers {
             .position(|other| Arc::ptr_eq(other, waiter))
         {
             inner.waiters.swap_remove(index);
+            self.active.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -293,7 +303,13 @@ impl Watchers {
     /// infallible once the work is committed, without ever taking the two locks
     /// the wrong way round.
     pub fn watchers_locked(&self) -> Locked<'_> {
-        Locked { inner: self.lock() }
+        let inner = self.lock();
+        // Count the in-flight `Locked` guard as active before returning so a
+        // concurrent `notify()` cannot observe `active == 0` and skip the mutex
+        // between a caller's readiness check and its `Locked::commit()`.
+        self.active.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        Locked { active: &self.active, inner }
     }
 
     /// Drop the claims of watchers that are already gone.
@@ -303,9 +319,15 @@ impl Watchers {
     /// in to reclaim whatever no longer upgrades. Nothing else can be in that
     /// state: a live watcher holds an `Arc` of itself through whatever owns it.
     pub fn drop_dead_watchers(&self) {
-        self.lock()
+        let mut inner = self.lock();
+        let before = inner.watchers.len();
+        inner
             .watchers
             .retain(|(watcher, _)| watcher.strong_count() != 0);
+        let removed = before - inner.watchers.len();
+        if removed != 0 {
+            self.active.fetch_sub(removed, Ordering::Release);
+        }
     }
 
     /// Publish a readiness transition to everything watching this description.
@@ -316,6 +338,13 @@ impl Watchers {
     /// holding a lock this description's own poll operation takes, because a
     /// watcher may ask for that.
     pub fn notify(&self, events: u32) {
+        // Pair with the `SeqCst` fence in `add_waiter`/`Locked::commit` so a
+        // producer cannot observe `active == 0` while a racing poller misses
+        // the readiness change that preceded this notify.
+        fence(Ordering::SeqCst);
+        if self.active.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let inner = self.lock();
         for waiter in inner.waiters.iter() {
             waiter.notify();
@@ -337,7 +366,14 @@ impl Watchers {
         // reaches a watcher's own teardown, which may need locks that are taken
         // before this one. Nothing can register again — the description has no
         // references left.
-        let watchers = std::mem::take(&mut self.lock().watchers);
+        let watchers = {
+            let mut inner = self.lock();
+            let w = std::mem::take(&mut inner.watchers);
+            if !w.is_empty() {
+                self.active.fetch_sub(w.len(), Ordering::Release);
+            }
+            w
+        };
         for (watcher, key) in watchers {
             if let Some(watcher) = watcher.upgrade() {
                 watcher.detach(key);
@@ -353,7 +389,14 @@ impl Watchers {
 
 /// The list, held. See [`Watchers::watchers_locked`].
 pub struct Locked<'a> {
+    active: &'a AtomicUsize,
     inner: MutexGuard<'a, Inner>,
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl Locked<'_> {
@@ -386,14 +429,21 @@ impl Locked<'_> {
             return;
         }
         self.inner.watchers.push((weak, key));
+        self.active.fetch_add(1, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
     }
 
     /// Drop one watcher's claim, and any claim whose watcher is already gone.
     pub fn remove(&mut self, watcher: &Arc<dyn Watcher>) {
         let weak = Arc::downgrade(watcher);
+        let before = self.inner.watchers.len();
         self.inner
             .watchers
             .retain(|(existing, _)| existing.strong_count() != 0 && !weak_eq(existing, &weak));
+        let removed = before - self.inner.watchers.len();
+        if removed != 0 {
+            self.active.fetch_sub(removed, Ordering::Release);
+        }
     }
 
     /// How many durable watchers are registered, live or not yet reclaimed.
@@ -679,5 +729,46 @@ mod tests {
         waiter.notify();
         waiter.drain();
         waiter.release();
+    }
+
+    #[test]
+    fn notify_serializes_with_in_flight_watchers_locked_before_commit() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingWatcher(AtomicUsize);
+        impl Watcher for CountingWatcher {
+            fn notify(&self, _key: u64, _events: u32) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn detach(&self, _key: u64) {}
+        }
+
+        let list = Arc::new(Watchers::default());
+        let watcher = Arc::new(CountingWatcher(AtomicUsize::new(0)));
+        let dyn_watcher: Arc<dyn Watcher> = watcher.clone();
+
+        // Hold `watchers_locked()` BEFORE committing the first watcher.
+        let mut locked = list.watchers_locked();
+        assert!(locked.reserve(&dyn_watcher));
+
+        // A concurrent `notify()` must observe `active > 0`, wait on the
+        // mutex, and deliver its event once `commit()` + drop completes.
+        let list_t = Arc::clone(&list);
+        let notifier = std::thread::spawn(move || {
+            list_t.notify(1);
+        });
+        // Give the notifier thread a moment to reach `notify()` while locked.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        locked.commit(&dyn_watcher, 42);
+        drop(locked);
+        notifier.join().unwrap();
+
+        assert_eq!(
+            watcher.0.load(Ordering::Relaxed),
+            1,
+            "notify() must not skip a watcher committed under watchers_locked()"
+        );
+        list.watchers_locked().remove(&dyn_watcher);
+        assert_eq!(list.active.load(Ordering::Acquire), 0);
     }
 }

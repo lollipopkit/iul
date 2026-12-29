@@ -30,6 +30,14 @@ fn an_absurd_timeval_saturates() {
 }
 
 #[test]
+fn timespec_wire_round_trip() {
+    let raw = encode_timespec(1_700_000_000, 999_999_999);
+    assert_eq!(decode_timespec(&raw), (1_700_000_000, 999_999_999));
+    let neg = encode_timespec(-1, -42);
+    assert_eq!(decode_timespec(&neg), (-1, -42));
+}
+
+#[test]
 fn a_host_timespec_cannot_wrap() {
     assert_eq!(host_timespec_to_ns(1, 2), 1_000_000_002);
     assert_eq!(host_timespec_to_ns(i64::MAX, i64::MAX), u64::MAX);

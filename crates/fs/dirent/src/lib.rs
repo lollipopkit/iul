@@ -179,4 +179,26 @@ mod tests {
         let buf = DirentBuf::new(usize::MAX / 2);
         assert_eq!(buf.as_slice().len(), 0);
     }
+
+    #[test]
+    fn max_name_and_exact_fit_boundaries() {
+        // 255-byte NAME_MAX entry: 19 + 255 + 1 = 275 -> rounded to 280.
+        let name = [b'a'; 255];
+        assert_eq!(reclen(name.len()), 280);
+        let mut short = DirentBuf::new(279);
+        assert!(!short.push(1, 2, 8, &name));
+        assert!(short.as_slice().is_empty());
+
+        let mut exact = DirentBuf::new(280);
+        assert!(exact.push(1, 2, 8, &name));
+        assert_eq!(exact.as_slice().len(), 280);
+        assert_eq!(u16::from_le_bytes(exact.as_slice()[16..18].try_into().unwrap()), 280);
+        assert_eq!(exact.as_slice()[19 + 255], 0);
+        assert!(exact.as_slice()[19 + 256..].iter().all(|&b| b == 0));
+
+        // Empty name fits in 24 bytes (19 + 0 + 1 = 20 -> 24).
+        let mut empty = DirentBuf::new(24);
+        assert!(empty.push(9, 10, 4, b""));
+        assert_eq!(empty.as_slice().len(), 24);
+    }
 }

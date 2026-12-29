@@ -178,15 +178,16 @@ fn exit_tgroup(task: kernel_pids::Task<'_>, deferred: &Deferred) -> bool {
 /// part of Linux's `signal->live` count, decremented at the top of `do_exit`,
 /// that this needs. After [`release_guest_memory`], as in Linux, where
 /// `exit_mm` and `exit_files` come first.
-fn claim_session_terminal() -> Option<fs_tty::tty::User> {
+fn claim_session_terminal() -> Option<(fs_tty::tty::User, c_int)> {
     let pids = Pids::take();
     let me = kernel_pids::Task::current(pids.held())?;
     me.task().exiting.set(true);
     let group = me.group()?;
-    if group.sid() != group.leader_pid() || group.threads().any(|t| !t.is_exiting()) {
+    let sid = group.sid();
+    if sid != group.leader_pid() || group.threads().any(|t| !t.is_exiting()) {
         return None;
     }
-    group.tgroup().ctty.take()
+    group.tgroup().ctty.take().map(|tty| (tty, sid))
 }
 
 /// Teardown that **waits**, collected under `pids_lock` and done without it.
@@ -428,8 +429,8 @@ unsafe fn leave(status: c_int, ran: bool) {
 
     // Without `pids_lock`: telling the session takes it, and hanging a
     // console up takes it again.
-    if let Some(held) = claim_session_terminal() {
-        fs_tty::tty::session_leader_exited(held);
+    if let Some((held, sid)) = claim_session_terminal() {
+        fs_tty::tty::session_leader_exited(held, sid);
     }
 
     // **Declared before the guard, so it is dropped after it.** Rust drops

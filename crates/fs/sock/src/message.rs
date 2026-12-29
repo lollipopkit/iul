@@ -89,6 +89,14 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
             Errno::EOPNOTSUPP
         });
     }
+    // Linux `unix_seqpacket_sendmsg`: unconnected returns ENOTCONN; connected
+    // ignores any destination `msg_name`.
+    if sock.is_unix() && sock.ty() == guest::SOCK_SEQPACKET {
+        let connected = sock.real().is_ok_and(|h| crate::host::peername(h).is_ok());
+        if !connected {
+            return Err(Errno::ENOTCONN);
+        }
+    }
 
     // msg_name. A length of zero is "no address" rather than an error, which is
     // what `move_addr_to_kernel` does and what this refused: a connected socket
@@ -100,7 +108,7 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
     // to rtnetlink: Invalid argument" — while `ip route`, whose request carries
     // no name, worked. Nothing in a netlink destination is actionable anyway:
     // the kernel is the only place a request can go, and it is this.
-    let name = if sock.is_netlink() {
+    let name = if sock.is_netlink() || (sock.is_unix() && sock.ty() == guest::SOCK_SEQPACKET) {
         None
     } else if hdr.name != 0 && hdr.namelen != 0 {
         Some(read_addr(hdr.name, hdr.namelen)?)
@@ -109,6 +117,32 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
     };
 
     let entries = read_iovecs(&hdr)?;
+
+    // Netlink, answered here before allocating per-iovec buffers so a large
+    // message fails immediately with EMSGSIZE instead of allocating + concating.
+    if sock.is_netlink() {
+        let total = entries
+            .iter()
+            .try_fold(0usize, |acc, &(_, len)| acc.checked_add(len))
+            .ok_or(Errno::EMSGSIZE)?;
+        if total > crate::netlink_ops::SEND_MAX {
+            return Err(Errno::EMSGSIZE);
+        }
+        let mut flat = Vec::new();
+        if flat.try_reserve_exact(total).is_err() {
+            return Err(Errno::ENOMEM);
+        }
+        flat.resize(total, 0u8);
+        let mut at = 0usize;
+        for &(base, len) in &entries {
+            if len > 0 && GuestMem.read(base, &mut flat[at..at + len]) != 0 {
+                return Err(Errno::EFAULT);
+            }
+            at += len;
+        }
+        return Errno::split(netlink_send(sock, &flat) as i64).map(|n| (n, true));
+    }
+
     let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
     for (base, len) in &entries {
         let mut b = Vec::new();
@@ -120,14 +154,6 @@ pub(crate) fn sendmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<
             return Err(Errno::EFAULT);
         }
         bufs.push(b);
-    }
-
-    // Netlink, answered here for the same reason `sendto` answers it: `ip`
-    // sends its request with `sendmsg` and Go with `sendto`, so a route through
-    // only one of them works for one of the two callers this exists for.
-    if sock.is_netlink() {
-        let flat: Vec<u8> = bufs.concat();
-        return Errno::split(netlink_send(sock, &flat) as i64).map(|n| (n, true));
     }
 
     // msg_control. The crate has refused anything above INT_MAX with ENOBUFS,
@@ -376,13 +402,16 @@ pub fn sys_recvmsg(sock_fd: c_int, msghdr_addr: u64, flags: c_int) -> Result<i64
     // The three fields this call owns, each at its offset, rather than reading
     // the header again and putting it back whole.
     if hdr.name != 0 {
-        put_u32(msghdr_addr + msghdr::NAMELEN_OFFSET, wrote_namelen)?;
+        let off = msghdr_addr.checked_add(msghdr::NAMELEN_OFFSET).ok_or(Errno::EFAULT)?;
+        put_u32(off, wrote_namelen)?;
     }
     // `msg_controllen` is a 64-bit `size_t` on aarch64 Linux; writing only 32
     // bits leaves stale high bytes intact when the caller passed a >4GiB or
     // uninitialized upper half.
-    put_u64(msghdr_addr + msghdr::CONTROLLEN_OFFSET, u64::from(wrote_controllen))?;
-    put_u32(msghdr_addr + msghdr::FLAGS_OFFSET, out_flags as u32)?;
+    let ctrl_off = msghdr_addr.checked_add(msghdr::CONTROLLEN_OFFSET).ok_or(Errno::EFAULT)?;
+    let flags_off = msghdr_addr.checked_add(msghdr::FLAGS_OFFSET).ok_or(Errno::EFAULT)?;
+    put_u64(ctrl_off, u64::from(wrote_controllen))?;
+    put_u32(flags_off, out_flags as u32)?;
     // Guest has been given the descriptors; keep them open.
     installed_guard.0.clear();
     // The received count, or the whole datagram's length under `MSG_TRUNC`.

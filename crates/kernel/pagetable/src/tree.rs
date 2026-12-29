@@ -188,6 +188,93 @@ pub(crate) fn put_range(
     }
 }
 
+/// Copy mapped entries in `[start, start + pages)` from `src` into an empty
+/// range of `dst` leaf by leaf, marking private entries copy-on-write and
+/// returning `(anon_copied, wipe_pages)`.
+pub(crate) fn copy_cow_empty_dst(
+    src: &L0,
+    dst: &mut L0,
+    dst_pgdir_used: &mut c_int,
+    start: u64,
+    pages: u64,
+    charged: fn(u32) -> bool,
+) -> (u64, Vec<(u64, u32)>) {
+    let end = start.saturating_add(pages).min(ffi::MEM_PAGES);
+    let mut page = start;
+    let mut anon_copied = 0u64;
+    let mut wipe_pages = Vec::new();
+    while page < end {
+        let src_leaf = match leaf_of(src, page) {
+            Ok(leaf) => leaf,
+            Err(past) => {
+                page = past;
+                continue;
+            }
+        };
+        let from = index(page, LEAF);
+        let len = (LEAF_PAGES - from).min((end - page) as usize);
+        let slice = &src_leaf[from..from + len];
+        let mut first_copy = None;
+        for (i, entry) in slice.iter().enumerate() {
+            if entry.data().is_none() {
+                continue;
+            }
+            let flags = entry.flags();
+            if flags & ffi::P_DONTFORK != 0 {
+                continue;
+            }
+            if flags & ffi::P_WIPEONFORK != 0 {
+                wipe_pages.push((page + i as u64, flags & !(ffi::P_CODE | ffi::P_COW | ffi::P_LOCKED)));
+                continue;
+            }
+            first_copy = Some(i);
+            break;
+        }
+        if let Some(first_i) = first_copy {
+            let l1 = dst.children[index(page, 0)].get_or_insert_with(|| {
+                *dst_pgdir_used += 1;
+                Interior::new()
+            });
+            let l2 = l1.children[index(page, 1)].get_or_insert_with(Interior::new);
+            let l3 = l2.children[index(page, 2)]
+                .get_or_insert_with(|| Box::new(L3 { leaves: [const { None }; _], mapped: [0; _] }));
+            let at3 = index(page, 3);
+            let leaf = l3.leaves[at3]
+                .get_or_insert_with(|| Box::new(std::array::from_fn(|_| PtEntry::default())));
+            let mut added = 0u8;
+            for (rel, entry) in slice[first_i..].iter().enumerate() {
+                if entry.data().is_none() {
+                    continue;
+                }
+                let i = first_i + rel;
+                let flags = entry.flags();
+                if flags & ffi::P_DONTFORK != 0 {
+                    continue;
+                }
+                if flags & ffi::P_WIPEONFORK != 0 {
+                    wipe_pages.push((page + i as u64, flags & !(ffi::P_CODE | ffi::P_COW | ffi::P_LOCKED)));
+                    continue;
+                }
+                let mut dst_flags = flags;
+                if flags & ffi::P_SHARED == 0 {
+                    entry.add_flags(ffi::P_COW);
+                    dst_flags |= ffi::P_COW;
+                }
+                let data = entry.duplicate();
+                let was = leaf[from + i].put(data, entry.offset(), dst_flags & !(ffi::P_CODE | ffi::P_LOCKED));
+                debug_assert!(was.is_none(), "destination range must be empty");
+                added += 1;
+                if charged(dst_flags) {
+                    anon_copied += 1;
+                }
+            }
+            l3.mapped[at3] += added;
+        }
+        page += len as u64;
+    }
+    (anon_copied, wipe_pages)
+}
+
 /// Clear every mapped entry in `[start, start + pages)`, walking leaf by leaf
 /// and skipping absent or empty subtrees. Calls `on_entry(page, flags)` before
 /// dropping each removed mapping (for code-cache invalidation and accounting).

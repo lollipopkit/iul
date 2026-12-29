@@ -69,10 +69,12 @@ pub const CLOCK_BOOTTIME: c_int = 7;
 pub const CLOCK_REALTIME_ALARM: c_int = 8;
 pub const CLOCK_BOOTTIME_ALARM: c_int = 9;
 
-/// Everything a timerfd is: how many times it has fired since the last read.
+/// Everything a timerfd is: how many times it has fired since the last read,
+/// plus the arming generation that owns those expirations.
 #[derive(Debug, Default)]
 pub struct TimerFd {
     pub expirations: u64,
+    generation: u64,
 }
 
 /// A timerfd, its lock, and the description's reverse edge.
@@ -117,7 +119,7 @@ impl Drop for Descriptor {
 
 impl TimerFd {
     pub fn new() -> TimerFd {
-        TimerFd { expirations: 0 }
+        TimerFd { expirations: 0, generation: 0 }
     }
 
     /// The timer fired. Saturating rather than wrapping: a count that wrapped
@@ -133,18 +135,38 @@ impl TimerFd {
         self.expirations = self.expirations.saturating_add(n);
     }
 
-    /// Arming again throws away expiries that have already happened.
-    ///
-    /// This is `timerfd_settime`'s, and it is what makes rescheduling a timer
-    /// safe: an event loop that arms a timer, misses the fire, and arms it
-    /// again for a later deadline must not then be handed the old expiry the
-    /// moment it reads. Nothing reset the count, so it was — measured by
-    /// `tests/guest/src/bin/evfd_probe.rs`, where a read after re-arming is
-    /// `EAGAIN` on a real kernel and answered a stale count of 1 here.
-    ///
-    /// It applies to disarming too, which is the same call with a zero value.
-    pub fn rearm(&mut self) {
-        self.expirations = 0;
+    /// Record `n` expirations belonging to arming generation `armed`.
+    /// Returns `true` when the expiration belongs to the current (or newer)
+    /// arming and should notify waiters/pollers, or `false` when it came from
+    /// an earlier arming that has already been superseded.
+    pub fn fire_gen(&mut self, n: u64, armed: u64) -> bool {
+        if armed < self.generation {
+            return false;
+        }
+        if armed > self.generation {
+            // The service thread fired the newly armed deadline before
+            // `commit_rearm` acquired this lock: adopt the new generation and
+            // discard any stale expirations from earlier generations.
+            self.generation = armed;
+            self.expirations = n;
+        } else {
+            self.expirations = self.expirations.saturating_add(n);
+        }
+        true
+    }
+
+    /// Commit a re-arm to generation `armed` with `due_now` immediate overdue
+    /// expirations. Returns `true` when `due_now > 0` should notify waiters.
+    pub fn commit_rearm(&mut self, armed: u64, due_now: u64) -> bool {
+        if armed > self.generation {
+            self.generation = armed;
+            self.expirations = due_now;
+        } else if armed == self.generation && due_now > 0 {
+            // A fast timer callback already adopted `armed`; keep its count
+            // and fold in any immediately overdue expirations.
+            self.expirations = self.expirations.saturating_add(due_now);
+        }
+        due_now > 0
     }
 
     /// `TFD_IOC_SET_TICKS`: the count becomes `n`, whatever it was.
@@ -218,12 +240,43 @@ impl util_timer::Expire for Descriptor {
     fn expired(&self, count: u64) {
         self.fire_n(count);
     }
+
+    fn expired_gen(&self, count: u64, armed: u64) {
+        let notify = {
+            let mut state = self.count.lock();
+            if state.fire_gen(count, armed) {
+                state.owner().notify(FIRED);
+                true
+            } else {
+                false
+            }
+        };
+        if notify {
+            self.wake_pollers(POLL_READ as u32);
+        }
+    }
 }
 
 impl Descriptor {
-    /// Discard expirations from the timer that was armed before this call.
-    pub fn rearm(&self) {
-        self.count.lock().rearm();
+    /// Discard expirations from earlier generations and commit `armed` (with
+    /// optional `due_now` overdue expirations), preserving any fast expiry
+    /// already delivered for `armed`.
+    ///
+    /// Returns `true` when the timer has unread expirations and the caller
+    /// should call [`Descriptor::wake_read_pollers`] after dropping any outer
+    /// descriptor lock (`fd->lock`).
+    pub fn commit_rearm(&self, armed: u64, due_now: u64) -> bool {
+        let mut state = self.count.lock();
+        let wake = state.commit_rearm(armed, due_now);
+        if wake {
+            state.owner().notify(FIRED);
+        }
+        wake
+    }
+
+    /// Wake pollers waiting for readable expirations (call without `fd->lock`).
+    pub fn wake_read_pollers(&self) {
+        self.wake_pollers(POLL_READ as u32);
     }
 
     /// Record one expiration and notify readers and pollers.
@@ -346,12 +399,33 @@ mod tests {
         let mut t = TimerFd::new();
         t.fire();
         t.fire();
-        t.rearm();
+        t.commit_rearm(1, 0);
         assert_eq!(t.try_read(), None, "the two expiries went with the re-arm");
         assert_eq!(t.poll_types(), 0, "and it is not readable any more");
         // A fire after the re-arm is the new timer's and is kept.
-        t.fire();
+        assert!(t.fire_gen(1, 1));
         assert_eq!(t.try_read(), Some(1));
+    }
+
+    #[test]
+    fn stale_and_early_generation_callbacks_interleave_safely() {
+        let mut t = TimerFd::new();
+        assert!(t.fire_gen(2, 1));
+        // Re-arm to generation 2 clears generation 1's expirations.
+        t.commit_rearm(2, 0);
+        assert_eq!(t.try_read(), None);
+        // A delayed callback from generation 1 is dropped rather than polluting gen 2.
+        assert!(!t.fire_gen(1, 1));
+        assert_eq!(t.try_read(), None);
+        // A fast callback for generation 3 arriving before `commit_rearm(3, 0)`
+        // is preserved when `commit_rearm` runs afterwards.
+        assert!(t.fire_gen(1, 3));
+        t.commit_rearm(3, 0);
+        assert_eq!(t.try_read(), Some(1));
+        // If `commit_rearm(4, 2)` also has `due_now` and gen 4 fired early, both sum.
+        assert!(t.fire_gen(1, 4));
+        assert!(t.commit_rearm(4, 2));
+        assert_eq!(t.try_read(), Some(3));
     }
 
     /// The timer service says how many expirations went by, and a read reports
@@ -385,6 +459,7 @@ mod tests {
     fn the_count_saturates_rather_than_wrapping() {
         let mut t = TimerFd {
             expirations: u64::MAX,
+            generation: 0,
         };
         t.fire();
         assert_eq!(t.expirations, u64::MAX);

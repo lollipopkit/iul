@@ -31,8 +31,9 @@
 //! lint sees one target. The table below carries the long version.
 #![allow(clippy::unnecessary_cast)]
 
-use std::ffi::{c_int, c_void};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::ffi::c_int;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use fs_tty::tty::Tty;
@@ -190,22 +191,12 @@ fn saved() -> std::sync::MutexGuard<'static, Option<rustix::termios::Termios>> {
     SAVED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The reader thread's handle, so `real_tty_cleanup` can cancel it, and the
-/// terminal it feeds.
-///
-/// `pthread_cancel` rather than a flag: the thread is blocked in `read` on
-/// stdin, and nothing it could poll would be looked at until a byte arrives.
-///
-/// The terminal is a `Weak` here and not on the thread's stack, since
-/// 2026-09-30. It was the thread's `pthread_create` argument, a raw pointer
-/// with no count behind it, so a byte arriving as the last user went was
-/// delivered into a terminal that might already be freed -- `cleanup` runs
-/// after the release and the cancel lands at the next `read`. And not a
-/// `Weak` owned by the thread either: a cancelled thread runs no destructors
-/// on this host, so the weak count would never come back.
+/// The reader thread's handle, stop flag, and wakeup pipe so
+/// `real_tty_cleanup` can terminate it cleanly without `pthread_cancel`.
 struct Reader {
-    thread: libc::pthread_t,
-    tty: Weak<Tty>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    wake_write: OwnedFd,
 }
 
 static READER: Mutex<Option<Reader>> = Mutex::new(None);
@@ -214,23 +205,49 @@ fn reader() -> std::sync::MutexGuard<'static, Option<Reader>> {
     READER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The next byte of `input`, or `None` when there are no more: a pipe or a file
-/// that has been read to its end, or a terminal that has gone.
-///
-/// Either was read again, for ever, until 2026-12-26: a thread that used a whole
-/// processor and put a line in the log each time round.
-fn next_byte(input: BorrowedFd<'_>) -> Option<u8> {
+/// The next byte of `input`, or `None` when there are no more (EOF/error) or
+/// `stop` is signalled via `wake_read`.
+fn next_byte_until(
+    input: BorrowedFd<'_>,
+    wake_read: Option<BorrowedFd<'_>>,
+    stop: Option<&AtomicBool>,
+) -> Option<u8> {
     let mut ch = 0u8;
     loop {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
+        if let Some(wake) = wake_read {
+            let mut pfds = [
+                libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: two live `pollfd` entries on the stack.
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                return None;
+            }
+            if pfds[1].revents != 0 || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+                return None;
+            }
+            if pfds[0].revents == 0 {
+                continue;
+            }
+        }
         match rustix::io::read(input, std::slice::from_mut(&mut ch)) {
             Ok(1) => return Some(ch),
             Err(rustix::io::Errno::INTR) => {}
             // Whoever started the emulator has it non-blocking.
             Err(rustix::io::Errno::AGAIN) => {
-                let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                // SAFETY: one `pollfd`, which is live for the call. What it
-                // answers does not matter: the read is what says.
-                unsafe { libc::poll(&mut ready, 1, -1) };
+                if wake_read.is_none() {
+                    let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    // SAFETY: one `pollfd`, which is live for the call.
+                    unsafe { libc::poll(&mut ready, 1, -1) };
+                }
             }
             end => {
                 printk(&format!("the console's input has ended ({end:?})"));
@@ -240,11 +257,16 @@ fn next_byte(input: BorrowedFd<'_>) -> Option<u8> {
     }
 }
 
+#[cfg(test)]
+fn next_byte(input: BorrowedFd<'_>) -> Option<u8> {
+    next_byte_until(input, None, None)
+}
+
 /// One byte at a time from the host's stdin into the terminal, until there are
-/// no more or the terminal is gone.
-extern "C" fn read_thread(_: *mut c_void) -> *mut c_void {
+/// no more, `stop` is signalled, or the terminal is gone.
+fn read_thread(tty: Weak<Tty>, wake_read: OwnedFd, stop: Arc<AtomicBool>) {
     let stdin = std::io::stdin();
-    while let Some(ch) = next_byte(stdin.as_fd()) {
+    while let Some(ch) = next_byte_until(stdin.as_fd(), Some(wake_read.as_fd()), Some(&stop)) {
         if ch == 0x1c {
             // ^\ -- so that ^C still works as an emulated SIGINT. This is the
             // way out of a wedged emulator, so it puts the host terminal back
@@ -253,20 +275,11 @@ extern "C" fn read_thread(_: *mut c_void) -> *mut c_void {
             // SAFETY: raising a signal at this process has no memory contract.
             unsafe { libc::raise(libc::SIGINT) };
         }
-        let Some(tty) = reader().as_ref().and_then(|r| r.tty.upgrade()) else {
+        let Some(tty) = tty.upgrade() else {
             break;
         };
         fs_tty::tty::input(&tty, std::slice::from_ref(&ch), false);
     }
-    // Nobody is to cancel this thread from here on, its handle being another's
-    // once it has ended. `real_tty_cleanup` cancels with the slot locked.
-    // SAFETY: `pthread_self` has no contract.
-    let me = unsafe { libc::pthread_self() };
-    let mut slot = reader();
-    if slot.as_ref().is_some_and(|r| r.thread == me) {
-        *slot = None;
-    }
-    std::ptr::null_mut()
 }
 
 /// Connect the console to the host terminal.
@@ -299,35 +312,59 @@ pub fn real_tty_init(tty: &Arc<Tty>, num: c_int) -> c_int {
             termios = Some(from_host(&host));
 
             let mut raw = host.clone();
-            *saved() = Some(host);
             raw.make_raw();
-            if rustix::termios::tcsetattr(stdin.as_fd(), OptionalActions::Now, &raw).is_err() {
-                // The guest would be typing into a terminal in a mode neither
-                // side agrees about, so there is nothing to carry on with.
-                panic!("failed to set terminal to raw mode");
+            if let Err(e) = rustix::termios::tcsetattr(stdin.as_fd(), OptionalActions::Now, &raw) {
+                printk(&format!("failed to set terminal to raw mode: {e}"));
+                return kernel_errno::raised(e.raw_os_error());
             }
+            *saved() = Some(host);
         }
     }
 
     fs_tty::tty::set_console_state(tty, winsize, termios);
 
-    let mut thread: libc::pthread_t = 0;
-    // Before the thread exists, so its first byte finds the terminal.
-    let mut slot = reader();
-    // SAFETY: `read_thread` takes no argument and returns nothing it was
-    // handed; the handle is written before `pthread_create` returns.
-    if unsafe { libc::pthread_create(&mut thread, std::ptr::null(), read_thread, std::ptr::null_mut()) }
-        != 0
-    {
-        return -5; // EIO
+    // Serialize console reader replacement and stop any prior reader *before*
+    // spawning its replacement so two readers never race on blocking stdin.
+    static READER_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _init_guard = READER_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = reader().take();
+    if let Some(prev) = prev {
+        stop_reader(prev);
     }
-    // SAFETY: a thread just created and not yet detached or joined.
-    unsafe { libc::pthread_detach(thread) };
-    *slot = Some(Reader {
-        thread,
-        tty: Arc::downgrade(tty),
+
+    let Ok((wake_read, wake_write)) = rustix::pipe::pipe() else {
+        real_tty_reset_term();
+        return -5; // EIO
+    };
+    let _ = rustix::io::ioctl_fioclex(&wake_read);
+    let _ = rustix::io::ioctl_fioclex(&wake_write);
+    let _ = rustix::io::ioctl_fionbio(&wake_write, true);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_tty = Arc::downgrade(tty);
+    let Ok(handle) = std::thread::Builder::new()
+        .name("iul-console".into())
+        .spawn(move || read_thread(thread_tty, wake_read, thread_stop))
+    else {
+        real_tty_reset_term();
+        return -5; // EIO
+    };
+    *reader() = Some(Reader {
+        thread: Some(handle),
+        stop,
+        wake_write,
     });
     0
+}
+
+fn stop_reader(mut r: Reader) {
+    r.stop.store(true, Ordering::Release);
+    let _ = rustix::io::write(&r.wake_write, &[1]);
+    drop(r.wake_write);
+    if let Some(handle) = r.thread.take() {
+        let _ = handle.join();
+    }
 }
 
 /// The end of the chain. Everything above this — `fs/tty`'s `Console` trait
@@ -362,9 +399,7 @@ pub extern "C" fn real_tty_reset_term() {
     if let Err(e) = rustix::termios::tcsetattr(std::io::stdin().as_fd(), OptionalActions::Now, old)
         && e != rustix::io::Errno::NOTTY
     {
-        // Leaving a terminal in raw mode makes the shell that started the
-        // emulator unusable, and there is no second chance to fix it.
-        panic!("failed to reset terminal: {e}");
+        printk(&format!("failed to reset terminal: {e}"));
     }
     *saved = None;
 }
@@ -374,11 +409,9 @@ pub fn real_tty_cleanup(num: c_int) {
         return;
     }
     real_tty_reset_term();
-    let mut slot = reader();
-    if let Some(r) = slot.take() {
-        // SAFETY: a live detached thread: one that ends by itself takes itself
-        // out of the slot first, which is locked.
-        unsafe { libc::pthread_cancel(r.thread) };
+    let prev = reader().take();
+    if let Some(r) = prev {
+        stop_reader(r);
     }
 }
 

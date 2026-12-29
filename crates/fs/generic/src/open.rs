@@ -107,7 +107,7 @@ fn open_inner(
                 || (fd.ops.is_some_and(|ops| ops.reopens_nameless())
                     && !path_leads_to(fd, &buf));
             if nameless {
-                return reopen(fd, flags);
+                return reopen(fd, flags, how);
             }
         }
         return open_inner(at, c".", flags, mode, how, true);
@@ -152,7 +152,7 @@ fn open_inner(
         return Err(Errno::EEXIST);
     }
     if let Some(file) = &resolved.magic {
-        return reopen(file, flags);
+        return reopen(file, flags, how);
     }
     let mut path = PathBuf::new();
     path.set(&resolved.path).map_err(Errno::from_negative_or_eio)?;
@@ -165,6 +165,7 @@ fn open_inner(
     // behind* -- an error and a file, where Linux hands back a writable
     // descriptor.
     let creating = create && resolved.last_existed == Some(false);
+    let walk_stat = resolved.last_stat.and_then(Result::ok).map(|(st, _)| st);
 
     // `OPENAT2_REGULAR`, asked of what is there before the mount opens it, so
     // that a FIFO is refused rather than waited on and a device's driver
@@ -172,9 +173,11 @@ fn open_inner(
     // below, which is Linux's order: the walk refuses it before `do_open`
     // looks at the type. Measured: a directory and `/dev/null` are `EFTYPE`.
     if how.regular_only && !creating {
-        let mut probe = path.clone_buf();
-        let mount = Mount::of(&mut probe);
-        if let Ok(st) = mount.stat(&probe)
+        let probed = walk_stat.or_else(|| {
+            let mut probe = path.clone_buf();
+            Mount::of(&mut probe).stat(&probe).ok()
+        });
+        if let Some(st) = probed
             && !is(st.mode, S_IFREG)
             && !is(st.mode, S_IFLNK)
         {
@@ -224,7 +227,7 @@ fn open_inner(
         && !path_only
         && wants_write
         && mount.get().read_only()
-        && let Ok(st) = mount.stat(&path)
+        && let Some(st) = walk_stat.or_else(|| mount.stat(&path).ok())
         && is(st.mode, S_IFREG)
     {
         return Err(Errno::EROFS);
@@ -241,16 +244,19 @@ fn open_inner(
     //   on the common path); on `ENOENT` (raced unlink), create with `O_EXCL`.
     // This eliminates the TOCTOU window where another thread creates a mode-0000
     // file or unlinks an existing one between `resolve_scoped` and `fs.open`.
-    let open_existing = |creating_hint: bool| -> Result<Box<ffi::fd>, Errno> {
+    let open_existing = |creating_hint: bool, cached_stat: Option<ffi::statbuf>| -> Result<Box<ffi::fd>, Errno> {
         let for_the_truncation = truncating
             && !creating_hint
             && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
-            && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+            && cached_stat
+                .or_else(|| mount.stat(&path).ok())
+                .map_or(create, |st| is(st.mode, S_IFREG));
         let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
         mount.fs().open(mount.get(), path.as_cstr(), (open_flags & !(ffi::O_CREAT_ as c_int)) | access, mode)
     };
     let (fd, creating) = if create && flags & ffi::O_EXCL_ as c_int == 0 {
         let mut expect_create = creating;
+        let mut cached_stat = walk_stat;
         let mut attempts = 0u8;
         loop {
             if expect_create {
@@ -258,16 +264,18 @@ fn open_inner(
                     Ok(fd) => break (fd, true),
                     Err(Errno::EEXIST) if attempts < 2 => {
                         expect_create = false;
+                        // Entry was replaced concurrently; drop stale walk stat.
+                        cached_stat = None;
                         attempts += 1;
                     }
                     Err(Errno::EEXIST) => {
-                        let fd = open_existing(false)?;
+                        let fd = open_existing(false, None)?;
                         break (fd, false);
                     }
                     Err(e) => return Err(e),
                 }
             } else {
-                match open_existing(false) {
+                match open_existing(false, cached_stat) {
                     Ok(fd) => break (fd, false),
                     Err(Errno::ENOENT) if attempts < 2 => {
                         // If `resolve_scoped` saw an existing file, `ParentWrite::IfMissing`
@@ -279,6 +287,7 @@ fn open_inner(
                                 .map_err(Errno::from_negative_or_eio)?;
                         }
                         expect_create = true;
+                        cached_stat = None;
                         attempts += 1;
                     }
                     Err(e) => return Err(e),
@@ -289,7 +298,9 @@ fn open_inner(
         let for_the_truncation = truncating
             && !creating
             && flags & (ffi::O_WRONLY_ | ffi::O_RDWR_) as c_int == 0
-            && mount.stat(&path).map_or(create, |st| is(st.mode, S_IFREG));
+            && walk_stat
+                .or_else(|| mount.stat(&path).ok())
+                .map_or(create, |st| is(st.mode, S_IFREG));
         let access = if for_the_truncation { ffi::O_RDWR_ as c_int } else { 0 };
         let fd = mount.fs().open(mount.get(), path.as_cstr(), open_flags | access, mode)?;
         (fd, creating)
@@ -583,9 +594,12 @@ fn path_leads_to(fd: &ffi::fd, buf: &[u8]) -> bool {
 /// default. So can a file that has lost its name, where the driver keeps it in
 /// a way that gives it a second position (`FdOps::reopens_nameless`). Checked
 /// against the file's own mode, as any open is.
-fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
+fn reopen(file: &ffi::fd, flags: c_int, how: OpenHow) -> Result<fs_fdobj::Owned, Errno> {
     let path_only = flags & ffi::O_PATH_ as c_int != 0;
     let st = fs_fdobj::fd_fstat(file).map_err(Errno::from_negative_or_eio)?;
+    if how.regular_only && !is(st.mode, S_IFREG) {
+        return Err(Errno::EFTYPE);
+    }
     let is_dir = is(st.mode, S_IFDIR);
     if flags & ffi::O_DIRECTORY_ as c_int != 0 && !is_dir {
         return Err(Errno::ENOTDIR);
@@ -599,10 +613,17 @@ fn reopen(file: &ffi::fd, flags: c_int) -> Result<fs_fdobj::Owned, Errno> {
         return Err(Errno::EROFS);
     }
     if !path_only {
-        let accmode = match flags as u32 & ffi::O_ACCMODE_ {
-            a if a == ffi::O_WRONLY_ => 2,
-            a if a == ffi::O_RDWR_ => 6,
-            _ => 4,
+        if how.exec && (!is(st.mode, S_IFREG) || file.mount().is_some_and(ffi::mount::noexec)) {
+            return Err(Errno::EACCES);
+        }
+        let accmode = if how.exec {
+            1
+        } else {
+            match flags as u32 & ffi::O_ACCMODE_ {
+                a if a == ffi::O_WRONLY_ => 2,
+                a if a == ffi::O_RDWR_ => 6,
+                _ => 4,
+            }
         };
         // Emptying it is writing to it, whatever it is then opened for.
         let accmode = if truncating { accmode | 2 } else { accmode };

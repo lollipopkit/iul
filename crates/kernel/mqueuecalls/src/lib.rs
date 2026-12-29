@@ -380,8 +380,7 @@ fn read_deadline(addr: u64) -> Result<Option<Deadline>, Errno> {
         return Ok(None);
     }
     let b = read_bytes::<16>(addr)?;
-    let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
+    let (sec, nsec) = util_timeabi::decode_timespec(&b);
     if !util_timeabi::timespec_valid(sec, nsec) {
         return Err(Errno::EINVAL);
     }

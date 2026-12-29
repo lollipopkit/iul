@@ -83,6 +83,7 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
 
     let place = slot::vector(rm) + ((index as u64) << size);
     g.start(REPLICATE[(2 * size + 1).min(6) as usize], slot::ops(place, 0, slot::VECTOR_TEMP / 2, 0));
+    g.left_in_vvalue(Some(slot::VECTOR_TEMP));
     let (d, n) = (slot::vector(insn & 0x1f), slot::vector((insn >> 5) & 0x1f));
     VECTORS.run(g, gadget, n, slot::VECTOR_TEMP, d, 0);
     Some(DECODED)

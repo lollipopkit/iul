@@ -60,7 +60,66 @@ fn arg_word(addr: u64) -> Result<i32, Errno> {
     Ok(i32::from_ne_bytes(word))
 }
 
-/// The driver's own ioctl, with its argument copied in and out.
+/// Legacy ioctls whose command number carries no `_IOC_DIR` bits and whose
+/// pointer argument is strictly input-only (read by the kernel, never written
+/// back to user memory).
+const LEGACY_TIOCGPGRP: u32 = 0x540f;
+const LEGACY_TIOCSPGRP: u32 = 0x5410;
+const LEGACY_TIOCOUTQ: u32 = 0x5411;
+const LEGACY_TIOCSWINSZ: u32 = 0x5414;
+const LEGACY_TIOCPKT: u32 = 0x5420;
+const LEGACY_TIOCGSID: u32 = 0x5429;
+const LEGACY_SIOCATMARK: u32 = 0x8905;
+
+fn ioctl_is_legacy_write_only(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        c if c == ffi::TCSETS_
+            || c == ffi::TCSETSW_
+            || c == ffi::TCSETSF_
+            || c == LEGACY_TIOCSPGRP
+            || c == LEGACY_TIOCSWINSZ
+            || c == LEGACY_TIOCPKT
+    )
+}
+
+fn ioctl_is_legacy_read_only(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        c if c == ffi::TCGETS_
+            || c == LEGACY_TIOCGPGRP
+            || c == ffi::TIOCGWINSZ_
+            || c == ffi::FIONREAD_
+            || c == LEGACY_TIOCOUTQ
+            || c == LEGACY_TIOCGSID
+            || c == LEGACY_SIOCATMARK
+    )
+}
+
+/// Whether `fd_ioctl` should copy the argument in from guest memory before
+/// calling the driver (`_IOC_WRITE` or legacy non-pure-output commands).
+fn ioctl_reads_in(cmd: u32) -> bool {
+    let dir = (cmd >> 30) & 3;
+    if dir != 0 {
+        dir & 1 != 0
+    } else {
+        !ioctl_is_legacy_read_only(cmd)
+    }
+}
+
+/// Whether `fd_ioctl` should copy the argument back out to guest memory after
+/// the driver succeeds (`_IOC_READ` or legacy non-pure-input commands).
+fn ioctl_writes_out(cmd: u32) -> bool {
+    let dir = (cmd >> 30) & 3;
+    if dir != 0 {
+        dir & 2 != 0
+    } else {
+        !ioctl_is_legacy_write_only(cmd)
+    }
+}
+
+/// The driver's own ioctl, with its argument copied in and/or out according to
+/// the command's direction.
 ///
 /// `ENOTTY` rather than a truncation for a command whose argument does not fit:
 /// one this kernel cannot hold is one it does not implement correctly, and
@@ -90,12 +149,13 @@ fn fd_ioctl(fd: &ffi::fd, cmd: c_int, arg: u64) -> Ret {
     let Some(mut buf) = ArgBuf::new(size) else {
         return Err(Errno::ENOMEM);
     };
+    let cmd_u32 = cmd as u32;
     let mem = GuestMem::current();
-    if mem.read(arg, buf.as_mut()) != 0 {
+    if ioctl_reads_in(cmd_u32) && mem.read(arg, buf.as_mut()) != 0 {
         return Err(Errno::EFAULT);
     }
     let res = Errno::split(ops.ioctl(fd, cmd, ffi::IoctlArg::Buf(buf.as_mut())) as i64)?;
-    if mem.write(arg, buf.as_mut()) != 0 {
+    if ioctl_writes_out(cmd_u32) && mem.write(arg, buf.as_mut()) != 0 {
         return Err(Errno::EFAULT);
     }
     Ok(res)
@@ -268,6 +328,41 @@ fn siocgif(cmd: u32, arg: u64) -> Option<Ret> {
             } else {
                 Some(Ok(0))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ioctl_dir_tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_direction_distinguishes_input_output_and_rw() {
+        // _IOW (dir == 1): read in, never write back (e.g. TFD_IOC_SET_TICKS, TCSETS2).
+        assert!(ioctl_reads_in(0x4008_5400));
+        assert!(!ioctl_writes_out(0x4008_5400));
+        assert!(ioctl_reads_in(0x402c_542b));
+        assert!(!ioctl_writes_out(0x402c_542b));
+
+        // _IOR (dir == 2): write out, never read in (e.g. TCGETS2, RNDGETENTCNT).
+        assert!(!ioctl_reads_in(0x802c_542a));
+        assert!(ioctl_writes_out(0x802c_542a));
+        assert!(!ioctl_reads_in(0x8004_5200));
+        assert!(ioctl_writes_out(0x8004_5200));
+
+        // _IOWR (dir == 3): read in and write out (e.g. PIDFD_GET_INFO).
+        assert!(ioctl_reads_in(0xc040_700b));
+        assert!(ioctl_writes_out(0xc040_700b));
+
+        // Legacy write-only (to kernel): TCSETS / TIOCSWINSZ / TIOCSPGRP.
+        for cmd in [ffi::TCSETS_, ffi::TCSETSW_, ffi::TCSETSF_, LEGACY_TIOCSWINSZ, LEGACY_TIOCSPGRP] {
+            assert!(ioctl_reads_in(cmd), "{cmd:#x} reads in");
+            assert!(!ioctl_writes_out(cmd), "{cmd:#x} does not write back");
+        }
+        // Legacy read-only (from kernel): TCGETS / TIOCGWINSZ / FIONREAD.
+        for cmd in [ffi::TCGETS_, ffi::TIOCGWINSZ_, ffi::FIONREAD_, LEGACY_TIOCGPGRP] {
+            assert!(!ioctl_reads_in(cmd), "{cmd:#x} does not read in");
+            assert!(ioctl_writes_out(cmd), "{cmd:#x} writes out");
         }
     }
 }

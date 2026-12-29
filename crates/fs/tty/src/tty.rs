@@ -455,7 +455,9 @@ impl Terminals {
     }
 
     fn remove(&mut self, tty: &Arc<Tty>) {
-        self.registry(tty.kind).clear(tty.num);
+        if self.registry(tty.kind).get(tty.num) == Some(TtyId::of(tty)) {
+            self.registry(tty.kind).clear(tty.num);
+        }
         self.live.retain(|live| !Arc::ptr_eq(live, tty));
     }
 }
@@ -476,6 +478,8 @@ fn with_terminals<T>(f: impl FnOnce(&mut Terminals) -> T) -> T {
 pub fn get(kind: Kind, num: c_int) -> Result<Arc<Tty>, c_int> {
     // Made outside the table lock when it turns out to be needed, because a
     // pty master's creation makes its slave too and that is more table work.
+    // `retain` runs under the table lock so `release` cannot remove an entry
+    // concurrently observed here.
     let tty = with_terminals(|terminals| {
         let registry = terminals.registry(kind);
         // A number the registry does not have at all -- a minor past the
@@ -484,11 +488,14 @@ pub fn get(kind: Kind, num: c_int) -> Result<Arc<Tty>, c_int> {
         if registry.get(num).is_none() && !registry.is_vacant(num) {
             return Err(ENXIO);
         }
-        Ok(terminals.find(kind, num))
+        if let Some(tty) = terminals.find(kind, num) {
+            tty.retain();
+            return Ok(Some(tty));
+        }
+        Ok(None)
     })?;
 
     if let Some(tty) = tty {
-        tty.retain();
         return Ok(tty);
     }
 
@@ -510,24 +517,25 @@ pub fn get(kind: Kind, num: c_int) -> Result<Arc<Tty>, c_int> {
         // Another thread may have made it while this one was not holding the
         // table lock. Its object wins and this one is thrown away.
         if let Some(existing) = terminals.find(kind, num) {
+            existing.retain();
             return Err(existing);
         }
-        Ok(terminals.insert(&tty))
+        if !terminals.insert(&tty) {
+            return Ok(false);
+        }
+        tty.retain();
+        Ok(true)
     });
     match inserted {
         Err(existing) => {
             crate::pty::unmake_pair(&tty);
-            existing.retain();
             Ok(existing)
         }
         Ok(false) => {
             crate::pty::unmake_pair(&tty);
             Err(ENOMEM)
         }
-        Ok(true) => {
-            tty.retain();
-            Ok(tty)
-        }
+        Ok(true) => Ok(tty),
     }
 }
 
@@ -730,13 +738,42 @@ impl Open {
     /// Attach a description to the terminal `user` is of. `watchers` is its
     /// reverse edge, `flags` its open flags.
     pub fn new(user: User, watchers: &Arc<Watchers>, flags: c_int) -> Result<Open, c_int> {
+        {
+            let mut state = user.tty().lock();
+            if user.tty().kind != Kind::PtyMaster
+                && state.exclusive
+                && !task().sys_admin()
+            {
+                return Err(EBUSY);
+            }
+            state.descriptions += 1;
+        }
         let err = attach(user.tty(), watchers, flags);
         if err < 0 {
+            let last = {
+                let mut state = user.tty().lock();
+                state.descriptions -= 1;
+                if state.descriptions == 0 {
+                    state.exclusive = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            // If the last previously open slave closed while this open was
+            // failing `attach`, its `Open::drop` saw `descriptions > 0` and
+            // deferred the master wakeup; emit it now that the count hit zero.
+            if last
+                && user.tty().kind == Kind::PtySlave
+                && let Some(master) = user.tty().other()
+            {
+                master.notify_produced();
+                master.wake_pollers(POLL_HUP | POLL_READ);
+            }
             return Err(err);
         }
         let generation = {
             let mut state = user.tty().lock();
-            state.descriptions += 1;
             state.ever_opened = true;
             state.hung_up = false;
             state.generation
@@ -812,7 +849,12 @@ impl Drop for Open {
         let last = {
             let mut state = tty.lock();
             state.descriptions -= 1;
-            state.descriptions == 0
+            if state.descriptions == 0 {
+                state.exclusive = false;
+                true
+            } else {
+                false
+            }
         };
         // The slave's last description makes its master half closed: a
         // reader blocked on it is woken to find `EIO`, and a poller `POLLHUP`.
@@ -840,8 +882,27 @@ impl Drop for Open {
 /// was a flag on the terminal until 2026-11-12 and is a count now: the flag
 /// was permanent, so a terminal hung up once could never be used again.
 pub fn hangup(tty: &Arc<Tty>) {
-    let session = {
+    hangup_for(tty, None);
+}
+
+/// Shared hangup implementation. When `leaving_sid` is `Some(sid)`, verifies
+/// the terminal still belongs to `sid` (or any session if `sid == 0`) inside
+/// the same lock that detaches it, and also delivers `SIGHUP` to its foreground
+/// process group.
+fn hangup_for(tty: &Arc<Tty>, leaving_sid: Option<Pid>) {
+    let Some((session, fg)) = ({
         let mut state = tty.lock();
+        if let Some(expected) = leaving_sid {
+            let current = state.jobctl.session();
+            if current == 0 || (expected != 0 && current != expected) {
+                return;
+            }
+        }
+        let fg = if leaving_sid.is_some() {
+            state.jobctl.fg_group()
+        } else {
+            0
+        };
         state.generation += 1;
         state.hung_up = true;
         state.ldisc.buffer.clear();
@@ -850,7 +911,9 @@ pub fn hangup(tty: &Arc<Tty>) {
         // both ends -- finds nobody to tell.
         let session = state.jobctl.hangup_target();
         state.jobctl.detach();
-        session
+        Some((session, fg))
+    }) else {
+        return;
     };
     tty.notify_produced();
     tty.made_room();
@@ -861,7 +924,7 @@ pub fn hangup(tty: &Arc<Tty>) {
     // descriptor lock there deadlocked -- so a hangup was dropped whenever that
     // lock was busy. There is no such lock any more.
     tty.wake_pollers(POLL_HUP | POLL_READ | POLL_WRITE | POLL_ERR);
-    if let Some(session) = session {
+    if session.is_some() || fg > 0 {
         // **This is the one place that reaches the process layer without an
         // ioctl above it**, and until 2026-09-16 it called `hangup` with
         // `pids_lock` held by nobody -- while the implementation walks the pid
@@ -884,8 +947,13 @@ pub fn hangup(tty: &Arc<Tty>) {
         // what checks that, since getting it wrong is recursive locking rather
         // than a wrong answer.
         crate::ops::with_pids_lock(|pids| {
-            task().steal_controlling(pids, session, TtyId::of(tty));
-            task().hangup(pids, session);
+            if let Some(session) = session {
+                task().steal_controlling(pids, session, TtyId::of(tty));
+                task().hangup(pids, session);
+            }
+            if fg > 0 {
+                task().signal_group_locked(pids, fg, crate::tty::SIGHUP);
+            }
         });
     }
 }
@@ -901,30 +969,38 @@ pub fn close_external(tty: &Arc<Tty>) {
 
 /// The session leader `held`'s terminal belongs to has exited: Linux's
 /// `disassociate_ctty(1)`. `held` is the leader's own reference, taken from
-/// its group by the exit.
+/// its group by the exit, and `leaving_sid` is the exiting session's id (or
+/// `0` when unspecified).
 ///
 /// The foreground group gets `SIGHUP` -- without the `SIGCONT` a hangup
 /// sends, because the leader is not there to resume -- and every process in
 /// the session loses the terminal. A pty is left working, since whoever holds
 /// its master is still there; any other terminal is hung up as well.
-pub fn session_leader_exited(held: User) {
+pub fn session_leader_exited(held: User, leaving_sid: Pid) {
     let tty = held.tty();
-    let (session, fg) = {
-        let state = tty.lock();
-        (state.jobctl.session(), state.jobctl.fg_group())
-    };
     if !tty.kind.is_pty() {
-        hangup(tty);
+        hangup_for(tty, Some(leaving_sid));
+    } else {
+        let detached = {
+            let mut state = tty.lock();
+            let session = state.jobctl.session();
+            if session == 0 || (leaving_sid != 0 && session != leaving_sid) {
+                None
+            } else {
+                let fg = state.jobctl.fg_group();
+                state.jobctl.detach();
+                Some((session, fg))
+            }
+        };
+        if let Some((session, fg)) = detached {
+            crate::ops::with_pids_lock(|pids| {
+                if fg > 0 {
+                    task().signal_group_locked(pids, fg, crate::tty::SIGHUP);
+                }
+                task().steal_controlling(pids, session, TtyId::of(tty));
+            });
+        }
     }
-    crate::ops::with_pids_lock(|pids| {
-        if fg > 0 {
-            task().signal_group_locked(pids, fg, crate::tty::SIGHUP);
-        }
-        if session != 0 {
-            task().steal_controlling(pids, session, TtyId::of(tty));
-        }
-    });
-    tty.lock().jobctl.detach();
     // Given back without `pids_lock`: it may be the last user.
     drop(held);
 }

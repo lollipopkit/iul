@@ -30,6 +30,7 @@
 //! caller has the check and never got to run it.
 
 use std::ffi::c_uint;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use iul_abi::FdOwned as Owned;
@@ -71,11 +72,21 @@ pub struct Bases {
 #[derive(Default)]
 pub struct FsInfo {
     inner: Mutex<Inner>,
+    /// Lock-free mirror of `inner.top`: true only while `root` is known to be
+    /// the machine's `/` so absolute-path and explicit-dirfd walks skip
+    /// acquiring `inner` and cloning `pwd`/`root`.
+    top_fast: AtomicBool,
 }
 
 impl FsInfo {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Lock-free check whether `root` is already known to be `/`.
+    #[inline]
+    pub fn is_root_top(&self) -> bool {
+        self.top_fast.load(Ordering::Acquire)
     }
 
     /// A copy for a `fork` that did not ask to share. Taken under one hold, so
@@ -84,6 +95,7 @@ impl FsInfo {
     pub fn duplicate(&self) -> FsInfo {
         let g = self.lock();
         FsInfo {
+            top_fast: AtomicBool::new(g.top),
             inner: Mutex::new(Inner {
                 umask: g.umask,
                 pwd: g.pwd.clone(),
@@ -107,7 +119,10 @@ impl FsInfo {
     /// call of the host's (`F_GETPATH`) for each. Nothing if there is another by now.
     pub fn root_is_top(&self, root: &Owned) {
         let mut g = self.lock();
-        g.top |= g.root.as_ref().is_some_and(|r| r.as_ptr() == root.as_ptr());
+        if g.root.as_ref().is_some_and(|r| r.as_ptr() == root.as_ptr()) {
+            g.top = true;
+            self.top_fast.store(true, Ordering::Release);
+        }
     }
 
     /// The working directory, a reference of the caller's own.
@@ -137,6 +152,7 @@ impl FsInfo {
     fn replace_root(&self, root: Held) {
         let mut g = self.lock();
         g.top = false;
+        self.top_fast.store(false, Ordering::Release);
         let old = std::mem::replace(&mut g.root, root);
         drop(g);
         // Outside the lock: see `chdir`.

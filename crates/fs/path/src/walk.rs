@@ -171,9 +171,9 @@ pub struct Resolved {
     pub last_stat: Option<std::result::Result<(ffi::statbuf, bool), c_int>>,
 }
 
-pub fn resolve(
-    at: Option<&[u8]>,
-    root: &[u8],
+pub fn resolve<'a>(
+    at: Option<&'a [u8]>,
+    root: &'a [u8],
     input: &[u8],
     last: AtLast,
     parent_dir_write: ParentWrite,
@@ -183,11 +183,18 @@ pub fn resolve(
         return Err(ENOENT);
     }
 
+    let strip_trailing = |mut b: &'a [u8]| -> &'a [u8] {
+        while b.last() == Some(&b'/') {
+            b = &b[..b.len() - 1];
+        }
+        b
+    };
+
     // `..` may climb out of a working directory but not out of the task's own
     // root — otherwise `/../etc` from a task rooted at `/jail` normalizes to
     // `/etc` and the root is not a root. "/" means the machine's own, so the
-    // floor is 0 and nothing is pinned.
-    let root_floor = if root == b"/" { 0 } else { root.len() };
+    // floor is empty and nothing is pinned.
+    let root_floor = strip_trailing(root);
 
     // The base with any trailing slash removed, and `None` when that leaves
     // nothing.
@@ -203,23 +210,13 @@ pub fn resolve(
     //
     // `"/"` becoming `None` is what the old `filter(|b| *b != b"/")` did, and
     // falls out of the same rule.
-    let mut base: Option<Cow<'_, [u8]>> = at
-        .map(|mut b| {
-            while b.last() == Some(&b'/') {
-                b = &b[..b.len() - 1];
-            }
-            Cow::Borrowed(b)
-        })
-        .filter(|v| !v.is_empty());
+    let initial_base = at.map(strip_trailing).unwrap_or(b"");
+    let mut base: Option<Cow<'_, [u8]>> = (!initial_base.is_empty()).then_some(Cow::Borrowed(initial_base));
     let mut remaining: Cow<'_, [u8]> = Cow::Borrowed(input);
 
     // `RESOLVE_BENEATH`'s floor is the starting directory itself, and `..`
     // there is refused rather than absorbed.
-    let floor = if scope.beneath {
-        base.as_ref().map_or(0, |v| v.len())
-    } else {
-        root_floor
-    };
+    let floor = if scope.beneath { initial_base } else { root_floor };
     let mut walk = Walk {
         root,
         floor,
@@ -277,9 +274,9 @@ enum Pass {
 /// The state one resolution carries across its passes.
 struct Walk<'a> {
     root: &'a [u8],
-    /// How far `..` may climb: the task's root, or under `RESOLVE_BENEATH`
-    /// the starting directory.
-    floor: usize,
+    /// Exact floor prefix `..` may not climb past: the task's root (empty for
+    /// `/`), or under `RESOLVE_BENEATH` the starting directory.
+    floor: &'a [u8],
     scope: Scope,
     /// Whether Linux's walk would have set its root by now. See `jump_root`.
     root_set: bool,
@@ -361,7 +358,7 @@ impl Walk<'_> {
 
     fn pass(&mut self, base: Option<&[u8]>, input: &[u8], last: AtLast) -> Result<Pass> {
         let root = self.root;
-        let root_floor = self.floor;
+        let floor = self.floor;
         let base_len = base.map_or(0, |b| b.len());
         if base_len + 2 > MAX_PATH {
             return Err(ENAMETOOLONG);
@@ -399,15 +396,13 @@ impl Walk<'_> {
                 b".." => {
                     last_stat = None;
                     self.root_set = true;
-                    // Delete the last component, but never climb past the root.
-                    if out.len() > root_floor {
-                        match out.iter().rposition(|&b| b == b'/') {
-                            Some(slash) if slash >= root_floor => out.truncate(slash),
-                            _ => {}
-                        }
-                    } else if self.scope.beneath {
-                        // At the starting directory: `RESOLVE_BENEATH` is
-                        // refused here rather than absorbed, even when a later
+                    // Delete the last component, stopping at the exact floor
+                    // directory rather than comparing byte lengths (so a
+                    // sibling like `/jailed` or an ancestor like `/etc` outside
+                    // `/jail` still climbs cleanly, while `/jail` itself stops).
+                    if !step_dotdot(&mut out, floor, self.scope.beneath) {
+                        // At or outside the starting directory: `RESOLVE_BENEATH`
+                        // is refused here rather than absorbed, even when a later
                         // component would come back in.
                         return Err(self.refuse(EXDEV));
                     }
@@ -459,21 +454,9 @@ impl Walk<'_> {
             // A mount that cannot answer — no `stat` operation, or a name that
             // is not there — falls through to what this did before, so nothing
             // that depended on the old order changes.
-            let comp = lstat_component(&out);
-            let mut answer = comp.answer;
-            let is_link = answer.as_ref().and_then(|a| a.as_ref().ok()).map(|st| st.mode & S_IFMT == ffi::S_IFLNK);
-            let link = match is_link {
-                Some(false) => None,
-                _ => match readlink(&out, is_link.is_some()) {
-                    // Known to the mount, and gone when it is read: removed in between, or
-                    // a row of `meta.db` whose host file is missing. It is not there.
-                    Err(ENOENT) if is_link.is_some() => {
-                        answer = Some(Err(ENOENT));
-                        None
-                    }
-                    read => read?,
-                },
-            };
+            let comp = inspect_component(&out)?;
+            let answer = comp.answer;
+            let link = comp.link;
             let component_stat = answer.as_ref().and_then(|a| a.as_ref().ok()).copied();
             if link.is_some() && self.scope.no_symlinks {
                 // Before anything else is asked of the link, as Linux's
@@ -637,27 +620,26 @@ fn split_component(path: &[u8]) -> (&[u8], &[u8]) {
 /// What [`ffi::FsOps::stat`] answers.
 type Answer = Option<std::result::Result<ffi::statbuf, c_int>>;
 
-/// Result of [`lstat_component`], including whether the `statbuf` is complete
-/// (already stamped with mount id/dev) and whether the component is its mount's
-/// root.
-struct ComponentStat {
+/// Result of [`inspect_component`]: lstat result (with mount id/dev stamped
+/// when `full`), optional symlink target read under the same mount lookup, and
+/// whether the component is its mount's root.
+struct ComponentInfo {
     answer: Answer,
+    link: Option<Link>,
     full: bool,
     is_mount_root: bool,
 }
 
-/// What the mount says `path` is, without following it.
-///
-/// `answer = None` when the mount has no `stat` operation, which is not an
-/// error at this point: the caller falls back to asking the old way.
-fn lstat_component(path: &[u8]) -> ComponentStat {
+/// Stat `path` (without following symlinks) and, if it is a symlink or `stat`
+/// could not decide, read the link target — all within a single mount lookup.
+fn inspect_component(path: &[u8]) -> Result<ComponentInfo> {
     with_mount(path, |mount, trimmed| {
         let Some(fs) = mount.fs else {
-            return Ok(ComponentStat { answer: None, full: false, is_mount_root: false });
+            return Ok(ComponentInfo { answer: None, link: None, full: false, is_mount_root: false });
         };
         let full = fs.stat_on_the_way_is_full();
         let is_mount_root = trimmed.to_bytes().is_empty();
-        let answer = fs.stat_on_the_way(mount, trimmed).map(|res| {
+        let mut answer = fs.stat_on_the_way(mount, trimmed).map(|res| {
             res.map(|mut st| {
                 if full {
                     mount.stamp(&mut st);
@@ -665,9 +647,22 @@ fn lstat_component(path: &[u8]) -> ComponentStat {
                 st
             })
         });
-        Ok(ComponentStat { answer, full, is_mount_root })
+        let is_link = answer
+            .as_ref()
+            .and_then(|a| a.as_ref().ok())
+            .map(|st| st.mode & S_IFMT == ffi::S_IFLNK);
+        let link = match is_link {
+            Some(false) => None,
+            _ => match readlink_on(mount, fs, trimmed, is_link.is_some()) {
+                Err(ENOENT) if is_link.is_some() => {
+                    answer = Some(Err(ENOENT));
+                    None
+                }
+                read => read?,
+            },
+        };
+        Ok(ComponentInfo { answer, link, full, is_mount_root })
     })
-    .unwrap_or(ComponentStat { answer: None, full: false, is_mount_root: false })
 }
 
 /// What following a symlink reaches.
@@ -684,54 +679,37 @@ enum Link {
     Open(ffi::FdOwned),
 }
 
-/// Read `path` as a symlink. `Ok(None)` when it is not one. Asked in one
-/// mount lookup with the magic-link question, since every link followed asks
-/// both.
-///
-/// `known_link` is that the mount's `lstat` said this is a symlink. A refusal
-/// to read one then ends the walk, as Linux's `get_link` does: procfs answers
-/// `EACCES` for another user's `/proc/<pid>/cwd`, and treating that as "not a
-/// link" made `stat` of it answer for the link itself. Without the `lstat`
-/// the name may not exist at all, and only the operation can say what that
-/// means -- `O_CREAT` makes it.
-fn readlink(path: &[u8], known_link: bool) -> Result<Option<Link>> {
-    with_mount(path, |mount, trimmed| {
-        let Some(fs) = mount.fs else {
-            return Ok(None);
-        };
-        if let Some(file) = fs.magic_link(mount, trimmed)? {
-            return Ok(Some(Link::Open(file)));
-        }
-        let mut buf = READLINK_SCRATCH
-            .with(|c| c.take())
-            .unwrap_or_else(|| Box::new([0u8; MAX_PATH]));
-        // One less than the buffer: readlink does not write a terminator, and
-        // the length it returns is used to size the result below.
-        //
-        // A filesystem with no `readlink` reaches the trait's default, which
-        // answers `_EINVAL` -- the same answer a path that is not a symlink
-        // gets, and the `res < 0` below already treats both the same way.
-        let last = buf.len() - 1;
-        let res = fs.readlink(mount, trimmed, &mut buf[..last]);
-        let target = (res >= 0).then(|| buf[..res as usize].to_vec());
-        READLINK_SCRATCH.with(|c| {
-            let prev = c.take();
-            c.set(prev.or(Some(buf)));
-        });
-        if res < 0 && known_link && res != EINVAL as isize {
-            return Err(res as c_int);
-        }
-        let Some(target) = target else {
-            // Not a symlink, or a filesystem with no readlink at all: both
-            // mean "carry on treating it as a name".
-            return Ok(None);
-        };
-        Ok(Some(Link::Text {
-            target,
-            magic: fs.is_magic_link(mount, trimmed),
-            in_memory: fs.links_in_memory(),
-        }))
-    })
+/// Read `trimmed` as a symlink on the already-resolved `mount` / `fs`.
+fn readlink_on(
+    mount: &ffi::mount,
+    fs: &dyn ffi::FsOps,
+    trimmed: &CStr,
+    known_link: bool,
+) -> Result<Option<Link>> {
+    if let Some(file) = fs.magic_link(mount, trimmed)? {
+        return Ok(Some(Link::Open(file)));
+    }
+    let mut buf = READLINK_SCRATCH
+        .with(|c| c.take())
+        .unwrap_or_else(|| Box::new([0u8; MAX_PATH]));
+    let last = buf.len() - 1;
+    let res = fs.readlink(mount, trimmed, &mut buf[..last]);
+    let target = (res >= 0).then(|| buf[..res as usize].to_vec());
+    READLINK_SCRATCH.with(|c| {
+        let prev = c.take();
+        c.set(prev.or(Some(buf)));
+    });
+    if res < 0 && known_link && res != EINVAL as isize {
+        return Err(res as c_int);
+    }
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    Ok(Some(Link::Text {
+        target,
+        magic: fs.is_magic_link(mount, trimmed),
+        in_memory: fs.links_in_memory(),
+    }))
 }
 
 /// The directory that holds `path`, which the caller is about to change.
@@ -877,6 +855,28 @@ fn with_mount<T>(path: &[u8], f: impl FnOnce(&ffi::mount, &CStr) -> Result<T>) -
     f(&mount, trimmed)
 }
 
+/// Apply one `..` component to `out` with floor prefix `floor`. Returns `false`
+/// when `beneath` refuses climbing past `floor`.
+fn step_dotdot(out: &mut Vec<u8>, floor: &[u8], beneath: bool) -> bool {
+    if out.as_slice() == floor {
+        return !beneath;
+    }
+    if beneath && !is_under_floor(out, floor) {
+        return false;
+    }
+    if let Some(slash) = out.iter().rposition(|&b| b == b'/') {
+        out.truncate(slash);
+    }
+    true
+}
+
+fn is_under_floor(path: &[u8], floor: &[u8]) -> bool {
+    if floor.is_empty() {
+        return true;
+    }
+    path.starts_with(floor) && path.get(floor.len()) == Some(&b'/')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,19 +926,24 @@ mod tests {
     fn dotdot_cannot_climb_past_the_root_floor() {
         // A task rooted at /jail asking for /../etc must stay inside it.
         let mut out = b"/jail".to_vec();
-        let floor = out.len();
-        // Simulate the `..` branch directly: nothing above the floor to drop.
-        if out.len() > floor {
-            unreachable!();
-        }
+        assert!(step_dotdot(&mut out, b"/jail", false));
         assert_eq!(out, b"/jail");
+        // Under RESOLVE_BENEATH, hitting the floor is refused.
+        assert!(!step_dotdot(&mut out, b"/jail", true));
 
         // One below the floor does come off.
         out.extend_from_slice(b"/sub");
-        assert!(out.len() > floor);
-        let slash = out.iter().rposition(|&b| b == b'/').unwrap();
-        assert!(slash >= floor);
-        out.truncate(slash);
+        assert!(step_dotdot(&mut out, b"/jail", false));
         assert_eq!(out, b"/jail");
+
+        // A pre-chroot sibling (`/jailed`) or shorter directory (`/etc`) is not
+        // pinned by byte-length comparison against `/jail`.
+        let mut sibling = b"/jailed".to_vec();
+        assert!(step_dotdot(&mut sibling, b"/jail", false));
+        assert_eq!(sibling, b"");
+
+        let mut shorter = b"/etc".to_vec();
+        assert!(step_dotdot(&mut shorter, b"/jail", false));
+        assert_eq!(shorter, b"");
     }
 }

@@ -33,6 +33,7 @@
 //! **other** end's poll list as well as its own condition.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use pollset::Watchers;
@@ -179,9 +180,38 @@ impl Inner {
     }
 }
 
+const READY_READ: u8 = 1 << 0;
+const READY_WRITE: u8 = 1 << 1;
+const READY_NO_WRITERS: u8 = 1 << 2;
+const READY_NO_READERS: u8 = 1 << 3;
+
+impl Inner {
+    #[inline]
+    fn ready_bits(&self) -> u8 {
+        let mut bits = 0u8;
+        if !self.buf.is_empty() {
+            bits |= READY_READ;
+        }
+        if self.room() >= PIPE_BUF {
+            bits |= READY_WRITE;
+        }
+        if self.writers == 0 {
+            bits |= READY_NO_WRITERS;
+        }
+        if self.readers == 0 {
+            bits |= READY_NO_READERS;
+        }
+        bits
+    }
+}
+
 /// The object both descriptors share.
 pub struct Pipe {
     inner: GuestLock<Inner>,
+    /// Lock-free snapshot of the four readiness predicates (`!buf.is_empty()`,
+    /// `room() >= PIPE_BUF`, `writers == 0`, `readers == 0`), updated before
+    /// releasing `inner` so `End::poll()` needs no mutex acquisition.
+    ready_bits: AtomicU8,
     /// The poll lists of the descriptions open for reading and for writing. A
     /// write notifies the readers'; a close notifies the other side's.
     ///
@@ -196,6 +226,11 @@ pub struct Pipe {
 }
 
 impl Pipe {
+    #[inline]
+    fn publish_ready(&self, g: &Inner) {
+        self.ready_bits.store(g.ready_bits(), Ordering::Release);
+    }
+
     /// Tell the pollers of one side. **Never with `inner` held**: an epoll set
     /// asks the pipe whether it is ready while holding its own lock, so
     /// notifying one under the pipe's lock is the two locks in both orders.
@@ -247,8 +282,10 @@ pub fn new(packet_mode: bool) -> (Box<End>, Box<End>) {
         writers: 1,
         packet_mode,
     };
+    let initial_bits = inner.ready_bits();
     let pipe = Arc::new(Pipe {
         inner: GuestLock::new(inner, 2),
+        ready_bits: AtomicU8::new(initial_bits),
         read_watchers: RwLock::new(Vec::new()),
         write_watchers: RwLock::new(Vec::new()),
     });

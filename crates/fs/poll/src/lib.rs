@@ -338,10 +338,8 @@ pub fn poll_wait(
         let err = set.block(slice_ms, &mut saved_errno);
         taskview::set_blocking(false);
 
-        // Only on real events. A timeout return is the loop cycling, not
-        // progress, and counting it would let an idle poll_wait during exit
-        // cleanup fool the deadlock detector.
-        if err > 0 {
+        // Only on real events, and only when the idle-exit valve is enabled.
+        if err > 0 && util_iulenv::env().idle_exit_secs > 0 {
             taskview::with_current_group(|g| {
                 g.last_progress_ns.store(now_ns(), std::sync::atomic::Ordering::Relaxed)
             });

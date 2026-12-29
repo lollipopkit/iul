@@ -138,7 +138,8 @@ pub fn sys_open_by_handle_at(mount_fd: c_int, handle_addr: u64, flags: c_int) ->
         return Err(Errno::EINVAL);
     }
     let mut body = vec![0u8; bytes as usize];
-    if GuestMem.read(handle_addr + HEADER as u64, &mut body) != 0 {
+    let body_addr = handle_addr.checked_add(HEADER as u64).ok_or(Errno::EFAULT)?;
+    if GuestMem.read(body_addr, &mut body) != 0 {
         return Err(Errno::EFAULT);
     }
     // Nothing here can find an inode from a handle.

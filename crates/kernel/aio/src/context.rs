@@ -189,9 +189,16 @@ impl Context {
         };
         let mut got = 0i64;
         loop {
+            let dst = (got as u64)
+                .checked_mul(abi::EVENT_SIZE as u64)
+                .and_then(|off| out.checked_add(off));
             // `aio_read_events`: a fault is the answer only if nothing came
             // before it, and a dead context is `EINVAL` on the same terms.
-            match self.reap(out + got as u64 * abi::EVENT_SIZE as u64, nr - got) {
+            let step = match dst {
+                Some(addr) => self.reap(addr, nr - got),
+                None => Err(Errno::EFAULT),
+            };
+            match step {
                 Ok(n) => got += n,
                 Err(e) if got == 0 => return Err(e),
                 Err(_) => return Ok(got),
@@ -203,7 +210,7 @@ impl Context {
                 return Ok(got);
             }
             let mut st = self.state.lock();
-            if st.dead || self.ring.head() != self.ring.tail() {
+            if st.dead || self.ring.has_pending() {
                 continue;
             }
             let remaining = match deadline {
@@ -214,7 +221,14 @@ impl Context {
                         drop(st);
                         // One last read, as Linux's wait evaluates the
                         // condition again after the timer fires.
-                        return match self.reap(out + got as u64 * abi::EVENT_SIZE as u64, nr - got) {
+                        let dst = (got as u64)
+                            .checked_mul(abi::EVENT_SIZE as u64)
+                            .and_then(|off| out.checked_add(off));
+                        let step = match dst {
+                            Some(addr) => self.reap(addr, nr - got),
+                            None => Err(Errno::EFAULT),
+                        };
+                        return match step {
                             Ok(n) => Ok(got + n),
                             Err(e) if got == 0 => Err(e),
                             Err(_) => Ok(got),
@@ -391,6 +405,8 @@ fn ring_unmapped(fd: &ffi::fd) {
     if let Some(ctx) = found
         && unlink(&ctx)
     {
-        crate::teardown(&ctx, None);
+        // Defer cancelling and dropping poll requests to the poll service
+        // thread so arbitrary descriptor finalizers never run under `mm.write()`.
+        crate::teardown_deferred(&ctx);
     }
 }

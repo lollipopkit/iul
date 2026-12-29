@@ -66,11 +66,27 @@ import sys
 ALLOWED: dict[tuple[str, str], str] = {}
 
 PRUNE = {"build", "target", ".git", ".claude", "node_modules"}
-SCALES = ("1_000_000_000", "1000000000", "1_000_000", "1000000", "1_000", "1000")
+SCALE_VALUES = {
+    "1_000_000_000": 1_000_000_000,
+    "1000000000": 1_000_000_000,
+    "1_000_000": 1_000_000,
+    "1000000": 1_000_000,
+    "1_000": 1_000,
+    "1000": 1_000,
+    "NSEC_PER_SEC": 1_000_000_000,
+    "USEC_PER_SEC": 1_000_000,
+    "NSEC_PER_MSEC": 1_000_000,
+    "NSEC_PER_USEC": 1_000,
+}
+SCALE_PAT = r"(?:[\w]+::)*(" + "|".join(SCALE_VALUES) + r")"
 
-# `<something> * <scale>`, capturing what is on the left of the star.
+# `<something> * <scale>` and `<scale> * <something>`.
 MUL = re.compile(
-    r"([\w\.\(\)\[\]]+(?:\s+as\s+\w+)?)\s*\*\s*(" + "|".join(SCALES) + r")\b"
+    r"([\w\.\(\)\[\]]+(?:\s+as\s+\w+)?)\s*\*\s*" + SCALE_PAT + r"\b"
+)
+MUL_REV = re.compile(
+    r"\b" + SCALE_PAT + r"(?:\s+as\s+\w+)?\s*\*\s*"
+    r"((?:i128::from\([^)]*\)|\([^)]*\)|[\w:\.\(\)\[\]]+)(?:\s+as\s+\w+)?)"
 )
 SAFE_CALL = re.compile(r"(saturating|checked|wrapping)_mul")
 FN = re.compile(
@@ -115,9 +131,8 @@ def bounded_by_modulus(before, scale):
 
 
 def widened_to_i128(before, left):
-    """Whether the left operand is `i128::from(..)`. The pattern captures
-    `from(sec)` -- it stops at `::` -- so the type is what precedes it."""
-    return left.startswith("from(") and before.endswith("i128::")
+    """Whether the operand is `i128::from(..)`, in either LHS or RHS order."""
+    return left.startswith("i128::from(") or (left.startswith("from(") and before.endswith("i128::"))
 
 
 def stale_allowlist(root, fired):
@@ -152,22 +167,35 @@ def main():
             m = FN.match(line)
             if m:
                 fn = m.group(1)
-            if test_depth is None and pending and "{" in line:
-                test_depth, pending = depth, False
+            if test_depth is None and pending:
+                if "{" in line:
+                    test_depth, pending = depth, False
+                elif ";" in line:
+                    pending = False
 
             if test_depth is None:
-                for m in MUL.finditer(line):
-                    left, scale = m.group(1), m.group(2)
+                matches = [
+                    (m.group(1), m.group(2), m.start(1), m.end(1), f"{m.group(1)} * {m.group(2)}")
+                    for m in MUL.finditer(line)
+                ]
+                seen_spans = {(m.start(), m.end()) for m in MUL.finditer(line)}
+                for m in MUL_REV.finditer(line):
+                    if (m.start(), m.end()) in seen_spans:
+                        continue
+                    matches.append((
+                        m.group(2),
+                        m.group(1),
+                        m.start(2),
+                        m.end(2),
+                        f"{m.group(1)} * {m.group(2)}",
+                    ))
+                for operand, scale, op_start, op_end, expr in matches:
                     examined += 1
-                    # Bounded by construction: a literal, or a remainder by any
-                    # literal small enough that the product fits. That is what a
-                    # millisecond-to-`timespec` conversion is made of --
-                    # `(ms % 1000) * 1_000_000` is a nanosecond field and cannot
-                    # reach a billion however large `ms` was.
-                    if LITERAL.match(left) or widened_to_i128(
-                        line[:m.start(1)], left
+                    scale_val = SCALE_VALUES[scale]
+                    if LITERAL.match(operand) or widened_to_i128(
+                        line[:op_start], operand
                     ) or bounded_by_modulus(
-                        line[:m.end(1)], int(scale.replace("_", ""))
+                        line[:op_end], scale_val
                     ):
                         exempt += 1
                         continue
@@ -178,19 +206,22 @@ def main():
                     if key in ALLOWED:
                         fired.add(key)
                         if not quiet:
-                            print(f"known    {rel}:{i} {fn}(): `{left} * {scale}`\n"
+                            print(f"known    {rel}:{i} {fn}(): `{expr}`\n"
                                   f"         {ALLOWED[key]}\n")
                         exempt += 1
                         continue
-                    findings.append((rel, i, fn, left, scale))
+                    findings.append((rel, i, fn, expr))
 
-            opened = line.count("{") - line.count("}")
-            depth += opened
-            if opened < 0 and test_depth is not None and depth <= test_depth:
-                test_depth = None
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if test_depth is not None and depth <= test_depth:
+                        test_depth = None
 
-    for rel, i, fn, left, scale in findings:
-        print(f"OVERFLOW {rel}:{i} {fn}(): `{left} * {scale}` is not saturating")
+    for rel, i, fn, expr in findings:
+        print(f"OVERFLOW {rel}:{i} {fn}(): `{expr}` is not saturating")
 
     stale = stale_allowlist(root, fired)
     for s in stale:

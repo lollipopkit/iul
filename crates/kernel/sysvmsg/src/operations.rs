@@ -16,9 +16,14 @@ pub fn sys_msgsnd(id: i32, msgp: u64, msgsz: u64, flags: c_int) -> Result<(), Er
     }
     let mtype = i64::from_le_bytes(head);
     plan::check_send(mtype, size)?;
-    let mut text = vec![0u8; size];
-    if size > 0 && GuestMem.read(msgp + 8, &mut text) != 0 {
-        return Err(Errno::EFAULT);
+    let mut text = Vec::new();
+    text.try_reserve_exact(size).map_err(|_| Errno::ENOMEM)?;
+    text.resize(size, 0u8);
+    if size > 0 {
+        let text_addr = msgp.checked_add(8).ok_or(Errno::EFAULT)?;
+        if GuestMem.read(text_addr, &mut text) != 0 {
+            return Err(Errno::EFAULT);
+        }
     }
 
     let q = find(id, sysvipc::WRITE)?;

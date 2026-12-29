@@ -92,7 +92,9 @@ pub fn sys_getdents64(f: c_int, dirents: u64, count: u32) -> Result<c_int, Errno
         return Err(Errno::ENOTDIR);
     };
 
-    let mut buf = DirentBuf::new(count as usize);
+    // Clamp `count` to `c_int::MAX` so `bytes.len() as c_int` never wraps to
+    // negative for a guest passing `count > i32::MAX`.
+    let mut buf = DirentBuf::new((count as usize).min(c_int::MAX as usize));
     let mut too_small = false;
 
     {

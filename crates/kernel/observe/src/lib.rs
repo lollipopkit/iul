@@ -146,19 +146,43 @@ const OUTSIDE: u64 = 0;
 const STOPPED: u64 = 1;
 const FIRST_NR: u64 = 2;
 
+#[inline(always)]
+fn store_store_fence() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // On AArch64, `dmb ishst` orders all prior stores before subsequent
+        // stores without stalling for earlier loads (unlike `dmb ish` / `stlr`).
+        // Paired with the reader's `Acquire` loads and `Acquire` fence in `get()`.
+        // SAFETY: barrier instruction with no memory operands or clobbers.
+        unsafe { std::arch::asm!("dmb ishst", options(nostack, preserves_flags)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        fence(Ordering::Release);
+    }
+}
+
 impl SyscallState {
+    #[inline(always)]
     fn publish(&self, state: u64, args: &[u64; 6], sp: u64, pc: u64) {
         let s = self.seq.load(Ordering::Relaxed);
         self.seq.store(s.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
+        store_store_fence();
         self.state.store(state, Ordering::Relaxed);
-        for (w, v) in self.words.iter().zip(args.iter().chain([sp, pc].iter())) {
-            w.store(*v, Ordering::Relaxed);
-        }
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
+        self.words[0].store(args[0], Ordering::Relaxed);
+        self.words[1].store(args[1], Ordering::Relaxed);
+        self.words[2].store(args[2], Ordering::Relaxed);
+        self.words[3].store(args[3], Ordering::Relaxed);
+        self.words[4].store(args[4], Ordering::Relaxed);
+        self.words[5].store(args[5], Ordering::Relaxed);
+        self.words[6].store(sp, Ordering::Relaxed);
+        self.words[7].store(pc, Ordering::Relaxed);
+        store_store_fence();
+        self.seq.store(s.wrapping_add(2), Ordering::Relaxed);
     }
 
     /// The owning thread, on its way into call `nr`.
+    #[inline(always)]
     pub fn enter(&self, nr: u64, args: &[u64; 6], sp: u64, pc: u64) {
         self.publish(nr + FIRST_NR, args, sp, pc);
     }
@@ -169,6 +193,7 @@ impl SyscallState {
     }
 
     /// The owning thread, on its way out of either.
+    #[inline(always)]
     pub fn leave(&self) {
         self.state.store(OUTSIDE, Ordering::Relaxed);
     }

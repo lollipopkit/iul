@@ -52,6 +52,7 @@ impl End {
         }
         let consume = consume.min(g.buf.len());
         g.buf.drain(..consume);
+        self.pipe.publish_ready(&g);
 
         // Room appeared, so a blocked writer can go and a poller on the write
         // end can be told. Both, not either: the waiter is on this object's
@@ -111,6 +112,7 @@ impl End {
                     if n > 0 {
                         g.push(&buf[done..done + n], packet);
                         done += n;
+                        self.pipe.publish_ready(&g);
                         g.owner().notify(READABLE);
                         break None;
                     }
@@ -172,21 +174,21 @@ impl End {
     /// hangup, and its broken write end was full, so `POLLOUT` was absent for a
     /// reason that had nothing to do with the reader.
     pub fn poll(&self) -> i32 {
-        let g = self.pipe.inner.lock();
+        let bits = self.pipe.ready_bits.load(Ordering::Acquire);
         let mut events = 0;
         if self.writing {
-            if g.room() >= PIPE_BUF {
+            if bits & READY_WRITE != 0 {
                 events |= POLL_WRITE;
             }
-            if g.readers == 0 {
+            if bits & READY_NO_READERS != 0 {
                 events |= POLL_ERR;
             }
         }
         if self.reading {
-            if !g.buf.is_empty() {
+            if bits & READY_READ != 0 {
                 events |= POLL_READ;
             }
-            if g.writers == 0 {
+            if bits & READY_NO_WRITERS != 0 {
                 events |= POLL_HUP;
             }
         }
@@ -232,6 +234,7 @@ impl End {
         }
         let grew = size > g.capacity;
         g.capacity = size;
+        self.pipe.publish_ready(&g);
         if grew {
             g.owner().notify(WRITABLE);
         }
@@ -368,6 +371,8 @@ impl End {
                 }
                 rem -= take;
             }
+            self.pipe.publish_ready(src);
+            other.pipe.publish_ready(dst);
             if self_is_first {
                 g1.owner().notify(WRITABLE);
                 g2.owner().notify(READABLE);
@@ -485,6 +490,7 @@ impl End {
                 }
                 rem -= take;
             }
+            other.pipe.publish_ready(dst);
             if self_is_first {
                 g2.owner().notify(READABLE);
             } else {
@@ -507,6 +513,7 @@ impl End {
         let mut g = self.pipe.inner.lock();
         g.readers += u32::from(reading);
         g.writers += u32::from(writing);
+        self.pipe.publish_ready(&g);
         drop(g);
         End { pipe: self.pipe.clone(), reading, writing }
     }
@@ -550,6 +557,7 @@ impl End {
                 g.readers = g.readers.saturating_sub(1);
                 no_readers = g.readers == 0;
             }
+            self.pipe.publish_ready(&g);
             if no_writers {
                 g.owner().notify(READABLE);
             }

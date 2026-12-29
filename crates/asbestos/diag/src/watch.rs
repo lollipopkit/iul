@@ -125,20 +125,6 @@ pub fn dump_gadget_profile_if_built() {
     }
 }
 
-/// Stage tracing was an in-progress instrumentation whose definitions lived in
-/// a scratch file. These are the no-op stubs that keep the tree linking, and
-/// they stay because whether the instrumentation exists at all is a build
-/// flag.
-/// As [`dump_gadget_profile_if_built`]: `crates/asbestos/dispatch` was the
-/// declaring caller.
-pub fn stage_trace_on() -> std::ffi::c_int {
-    0
-}
-
-/// See [`stage_trace_on`]. Plain Rust: its only caller is in this crate, and
-/// an export no C reaches is an optimisation barrier rather than an interface.
-pub(super) fn dump_stage_trace() {}
-
 /// Arm the store watchpoint from `IUL_WATCH_*`.
 ///
 /// **Not `#[no_mangle]`**: its one caller is `crates/tools/iul`, which is Rust

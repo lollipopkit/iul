@@ -213,4 +213,134 @@ mod tests {
             t.join().unwrap();
         }
     }
+
+    #[test]
+    fn adaptive_sharding_preserves_mutual_exclusion_and_promotes_under_overlap() {
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct Protected {
+            lock: wrlock::wrlock_t,
+            pair: UnsafeCell<(u64, u64)>,
+        }
+        unsafe impl Sync for Protected {}
+
+        let p = Arc::new(Protected {
+            lock: wrlock::wrlock_t::new(),
+            pair: UnsafeCell::new((0, 0)),
+        });
+
+        // Single-threaded nested reads must NOT promote to sharded mode.
+        wrlock::read_lock(&p.lock);
+        wrlock::read_lock(&p.lock);
+        unsafe { wrlock::read_unlock(&p.lock) };
+        unsafe { wrlock::read_unlock(&p.lock) };
+        assert!(
+            p.lock.mode().load(Ordering::Acquire) < wrlock::WRLOCK_MODE_PROMOTING,
+            "single-threaded nested reads stay unsharded"
+        );
+
+        // Fresh lock: deterministic A-first, B-second overlap promotes on the
+        // very first overlap without any preliminary nested reads.
+        let fresh = Arc::new(wrlock::wrlock_t::new());
+        let b_in = Arc::new(std::sync::Barrier::new(2));
+        let b_out = Arc::new(std::sync::Barrier::new(2));
+        wrlock::read_lock(&fresh);
+        let t_b = {
+            let (fresh, b_in, b_out) = (fresh.clone(), b_in.clone(), b_out.clone());
+            std::thread::spawn(move || {
+                b_in.wait();
+                wrlock::read_lock(&fresh);
+                b_out.wait();
+                unsafe { wrlock::read_unlock(&fresh) };
+            })
+        };
+        b_in.wait();
+        b_out.wait();
+        unsafe { wrlock::read_unlock(&fresh) };
+        t_b.join().unwrap();
+        assert_eq!(
+            fresh.mode().load(Ordering::Acquire),
+            wrlock::WRLOCK_MODE_SHARDED,
+            "fresh lock must promote on the first A-first/B-second overlap"
+        );
+
+        // Stress mutual exclusion across >16 threads (guaranteeing stripe
+        // index collisions during first stripe registration) under concurrent
+        // writers, synchronized on concrete progress rather than sleep.
+        let stop = Arc::new(AtomicBool::new(false));
+        let broken = Arc::new(AtomicBool::new(false));
+        let writes_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader_ready = Arc::new(std::sync::Barrier::new(21));
+
+        let readers: Vec<_> = (0..20)
+            .map(|_| {
+                let (p, stop, broken, ready) =
+                    (p.clone(), stop.clone(), broken.clone(), reader_ready.clone());
+                std::thread::spawn(move || {
+                    wrlock::read_lock(&p.lock);
+                    ready.wait();
+                    let (a, b) = unsafe { *p.pair.get() };
+                    if a != b {
+                        broken.store(true, Ordering::Relaxed);
+                    }
+                    unsafe { wrlock::read_unlock(&p.lock) };
+                    while !stop.load(Ordering::Relaxed) {
+                        wrlock::read_lock(&p.lock);
+                        let (a, b) = unsafe { *p.pair.get() };
+                        if a != b {
+                            broken.store(true, Ordering::Relaxed);
+                        }
+                        unsafe { wrlock::read_unlock(&p.lock) };
+                    }
+                })
+            })
+            .collect();
+
+        reader_ready.wait();
+
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (p, stop, broken, done) =
+                    (p.clone(), stop.clone(), broken.clone(), writes_done.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        crate::write_wrlock!(&p.lock);
+                        unsafe {
+                            let cur = (*p.pair.get()).0;
+                            (*p.pair.get()).0 = cur + 1;
+                            std::hint::spin_loop();
+                            (*p.pair.get()).1 = cur + 1;
+                            if (*p.pair.get()).0 != (*p.pair.get()).1 {
+                                broken.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        unsafe { wrlock::write_unlock(&p.lock) };
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        while writes_done.load(Ordering::Relaxed) < 500 {
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for t in readers {
+            t.join().unwrap();
+        }
+        for t in writers {
+            t.join().unwrap();
+        }
+        assert!(!broken.load(Ordering::Relaxed), "mutual exclusion violated");
+        assert_eq!(
+            p.lock.mode().load(Ordering::Acquire),
+            wrlock::WRLOCK_MODE_SHARDED,
+            "overlapping multi-thread readers must promote to sharded mode"
+        );
+        let final_val = unsafe { *p.pair.get() };
+        assert_eq!(final_val.0, final_val.1);
+        assert!(final_val.0 >= 500);
+    }
 }

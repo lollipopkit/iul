@@ -223,8 +223,11 @@ impl<D: Descriptor> Drop for Table<D> {
         for entry in entries {
             // Each entry releases what it holds when it goes; what is left here
             // is the record locks, which are not a lifetime operation.
-            if let (Some(fd), Some(remove)) = (&entry.fd, ops.remove_locks) {
-                remove(fd, self);
+            if let Some(fd) = entry.fd {
+                if let Some(remove) = ops.remove_locks {
+                    remove(&fd, self);
+                }
+                let _ = fd.close();
             }
         }
     }

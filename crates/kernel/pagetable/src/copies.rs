@@ -19,7 +19,8 @@
 //! one would change its neighbours; the page table keeps a copy's protection
 //! in its flags alone (`SpaceMut::change_protection`).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use crate::ffi;
 use crate::memlock::host_page_size;
@@ -49,40 +50,41 @@ pub(crate) struct Slot {
     pub(crate) host: *mut u8,
 }
 
-/// The host page slots are being handed out from, and how many it has given.
-struct Current(Option<(Arc<Chunk>, usize)>);
-
-// SAFETY: as `Chunk`.
-unsafe impl Send for Current {}
-
-static CURRENT: Mutex<Current> = Mutex::new(Current(None));
+thread_local! {
+    /// Per-thread active host page for lock-free copy-on-write slot allocation.
+    /// Dropped automatically when the thread exits, releasing any unused tail slots
+    /// once active [`Slot`] references drop.
+    static LOCAL: RefCell<Option<(Arc<Chunk>, usize)>> = const { RefCell::new(None) };
+}
 
 /// A fresh slot, or `None` when the host will not map another page.
 pub(crate) fn alloc() -> Option<Slot> {
     let slots = host_page_size() / PAGE;
-    let mut current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
-    if !matches!(&current.0, Some((_, used)) if *used < slots) {
-        // SAFETY: a fresh anonymous mapping, which aliases nothing.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                host_page_size(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            crate::note_host_map_failure(host_page_size());
-            return None;
+    LOCAL.with(|cell| {
+        let mut current = cell.borrow_mut();
+        if !matches!(&*current, Some((_, used)) if *used < slots) {
+            // SAFETY: a fresh anonymous mapping, which aliases nothing.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    host_page_size(),
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if base == libc::MAP_FAILED {
+                crate::note_host_map_failure(host_page_size());
+                return None;
+            }
+            *current = Some((Arc::new(Chunk(base.cast())), 0));
         }
-        current.0 = Some((Arc::new(Chunk(base.cast())), 0));
-    }
-    let (chunk, used) = current.0.as_mut().expect("a host page with a free slot is current");
-    let host = chunk.0.wrapping_add(*used * PAGE);
-    *used += 1;
-    Some(Slot { chunk: Arc::clone(chunk), host })
+        let (chunk, used) = current.as_mut().expect("a host page with a free slot is current");
+        let host = chunk.0.wrapping_add(*used * PAGE);
+        *used += 1;
+        Some(Slot { chunk: Arc::clone(chunk), host })
+    })
 }
 
 #[cfg(test)]

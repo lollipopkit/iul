@@ -185,8 +185,7 @@ fn read_timespec(addr: u64) -> Result<libc::timespec, Errno> {
     if GuestMem.read(addr, &mut b) != 0 {
         return Err(Errno::EFAULT);
     }
-    let sec = i64::from_le_bytes(b[..8].try_into().unwrap());
-    let nsec = i64::from_le_bytes(b[8..].try_into().unwrap());
+    let (sec, nsec) = timeabi::decode_timespec(&b);
     if !timeabi::timespec_valid(sec, nsec) {
         return Err(Errno::EINVAL);
     }

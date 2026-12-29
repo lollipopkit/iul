@@ -188,20 +188,32 @@ pub fn sys_ptrace(request: u32, pid: c_int, addr: u64, data: u64) -> Result<(), 
         }
 
         PTRACE_GETEVENTMSG => {
-            let pids = PidsGuard::take();
-            let Some(found) = find_stopped_child(&pids, pid) else {
-                return Err(Errno::ESRCH);
+            let msg = {
+                let pids = PidsGuard::take();
+                let Some(found) = find_stopped_child(&pids, pid) else {
+                    return Err(Errno::ESRCH);
+                };
+                found.guard.event_msg
             };
-            if GuestMem.write(data, &found.guard.event_msg.to_le_bytes()) != 0 {
+            if GuestMem.write(data, &msg.to_le_bytes()) != 0 {
                 return Err(Errno::EFAULT);
             }
             Ok(())
         }
 
         ffi::PTRACE_PEEKTEXT_ | ffi::PTRACE_PEEKDATA_ => {
-            let pids = PidsGuard::take();
-            let Some(found) = find_stopped_child(&pids, pid) else {
-                return Err(Errno::ESRCH);
+            // Retain the tracee's `mm` and release `pids_lock` / `ptrace` lock
+            // before taking `mm.read()` or touching caller guest memory so
+            // lock ordering never nests `mem->lock` inside `pids_lock`.
+            let mm = {
+                let pids = PidsGuard::take();
+                let Some(found) = find_stopped_child(&pids, pid) else {
+                    return Err(Errno::ESRCH);
+                };
+                mmapcalls::mm::GeneralGuard::of(found.child.task()).mm()
+            };
+            let Some(mm) = mm else {
+                return Err(Errno::EIO);
             };
             // Two different errors for two different address spaces. Reading
             // the *tracee* is EIO, which is what `generic_ptrace_peekdata`
@@ -217,11 +229,6 @@ pub fn sys_ptrace(request: u32, pid: c_int, addr: u64, data: u64) -> Result<(), 
             // `/bin/echo` as `execve("/bin", ["/bin", "hi"], ...)`, which is
             // four bytes followed by whatever the caller's buffer already had.
             let mut word = [0u8; 8];
-            // Retained, as every cross-task copy is: a stopped tracee cannot
-            // exec, but another thread of its process can.
-            let Some(mm) = mmapcalls::mm::GeneralGuard::of(found.child.task()).mm() else {
-                return Err(Errno::EIO);
-            };
             if mmapcalls::usermem::read_held(&mut mm.read(), addr, &mut word) != 0 {
                 return Err(Errno::EIO);
             }
@@ -232,17 +239,20 @@ pub fn sys_ptrace(request: u32, pid: c_int, addr: u64, data: u64) -> Result<(), 
         }
 
         ffi::PTRACE_POKETEXT_ | ffi::PTRACE_POKEDATA_ => {
-            let pids = PidsGuard::take();
-            let Some(found) = find_stopped_child(&pids, pid) else {
-                return Err(Errno::ESRCH);
+            let mm = {
+                let pids = PidsGuard::take();
+                let Some(found) = find_stopped_child(&pids, pid) else {
+                    return Err(Errno::ESRCH);
+                };
+                mmapcalls::mm::GeneralGuard::of(found.child.task()).mm()
+            };
+            let Some(mm) = mm else {
+                return Err(Errno::EIO);
             };
             // Eight bytes, for the reason the peek above gives: a four-byte
             // poke left the top half of the tracee's word untouched, so a
             // debugger writing a breakpoint wrote half of one.
             let word = data.to_le_bytes();
-            let Some(mm) = mmapcalls::mm::GeneralGuard::of(found.child.task()).mm() else {
-                return Err(Errno::EIO);
-            };
             let r = mmapcalls::usermem::write_held_ptrace(&mut mm.read(), addr, &word);
             if r != 0 { Err(Errno::EIO) } else { Ok(()) }
         }
@@ -300,18 +310,21 @@ pub fn sys_ptrace(request: u32, pid: c_int, addr: u64, data: u64) -> Result<(), 
         }
 
         ffi::PTRACE_GETSIGINFO_ => {
-            let pids = PidsGuard::take();
-            let Some(found) = find_stopped_child(&pids, pid) else {
-                return Err(Errno::ESRCH);
+            let info = {
+                let pids = PidsGuard::take();
+                let Some(found) = find_stopped_child(&pids, pid) else {
+                    return Err(Errno::ESRCH);
+                };
+                // An attached tracee's group stop has nothing to read.
+                if !found.guard.has_info {
+                    return Err(Errno::EINVAL);
+                }
+                found.guard.info
             };
-            // An attached tracee's group stop has nothing to read.
-            if !found.guard.has_info {
-                return Err(Errno::EINVAL);
-            }
             if data == 0 {
                 return Ok(());
             }
-            if GuestMem.write(data, kernel_sigqueue::as_bytes(&found.guard.info)) != 0 {
+            if GuestMem.write(data, kernel_sigqueue::as_bytes(&info)) != 0 {
                 return Err(Errno::EFAULT);
             }
             Ok(())
@@ -319,11 +332,7 @@ pub fn sys_ptrace(request: u32, pid: c_int, addr: u64, data: u64) -> Result<(), 
 
         ffi::PTRACE_GETREGSET_ | ffi::PTRACE_SETREGSET_ => {
             let writing = request == ffi::PTRACE_SETREGSET_;
-            let pids = PidsGuard::take();
-            let Some(found) = find_stopped_child(&pids, pid) else {
-                return Err(Errno::ESRCH);
-            };
-            regset(found.child.raw(), writing, addr as c_int, data)
+            regset(pid, writing, addr as c_int, data)
         }
 
         _ => Err(Errno::EIO),
@@ -380,10 +389,20 @@ fn attach(seize: bool, pid: c_int, addr: u64, data: u64) -> Result<(), Errno> {
 // the crate stopped declaring its own `struct Task` placeholder and names
 // `ffi::task` like its two neighbours above, and this family answers a `Result`
 // rather than a negative `c_int`.
-fn regset(child: *mut ffi::task, writing: bool, note: c_int, data: u64) -> Result<(), Errno> {
-    // SAFETY: a stopped tracee found under the lock the caller holds.
-    let Some(mut set) = (unsafe { regset::get(child, note) }) else {
-        return Err(Errno::EINVAL);
+fn regset(pid: c_int, writing: bool, note: c_int, data: u64) -> Result<(), Errno> {
+    // Snapshot the current register set under `pids_lock` + `ptrace` lock, then
+    // release both before accessing caller guest memory (`GuestMem` takes
+    // `mem->lock`).
+    let mut set = {
+        let pids = PidsGuard::take();
+        let Some(found) = find_stopped_child(&pids, pid) else {
+            return Err(Errno::ESRCH);
+        };
+        // SAFETY: a stopped tracee found under `pids` and its `ptrace` lock.
+        let Some(set) = (unsafe { regset::get(found.child.raw(), note) }) else {
+            return Err(Errno::EINVAL);
+        };
+        set
     };
 
     let mut iov = [0u8; 16];
@@ -402,8 +421,12 @@ fn regset(child: *mut ffi::task, writing: bool, note: c_int, data: u64) -> Resul
         if GuestMem.read(base, &mut buf[..n]) != 0 {
             return Err(Errno::EFAULT);
         }
-        // SAFETY: as above.
-        unsafe { regset::set(child, &set) };
+        let pids = PidsGuard::take();
+        let Some(found) = find_stopped_child(&pids, pid) else {
+            return Err(Errno::ESRCH);
+        };
+        // SAFETY: verified stopped tracee held under `pids` and `ptrace` lock.
+        unsafe { regset::set(found.child.raw(), &set) };
     } else if GuestMem.write(base, &buf[..n]) != 0 {
         return Err(Errno::EFAULT);
     }

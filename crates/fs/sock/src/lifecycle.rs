@@ -64,7 +64,7 @@ impl ffi::FdOps for SocketFd {
     }
     /// See `SocketState::refused`.
     fn holds_back_writable(&self, fd: &ffi::fd) -> bool {
-        Sock::of(fd).is_some_and(|s| s.is_unix() && s.ty() != guest::SOCK_STREAM)
+        Sock::of(fd).is_some_and(|s| s.is_unix() && !s.uses_host_stream())
     }
     fn carries_urgent(&self, fd: &ffi::fd) -> bool {
         Sock::of(fd).is_some_and(|s| s.is_tcp())

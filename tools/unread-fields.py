@@ -131,6 +131,50 @@ ATOMIC_WRITE = re.compile(
     r"atomic_compare_exchange\w*|atomic_init)\s*\(\s*&$"
 )
 
+# Rust atomic store / read-modify-write methods invoked directly on a field:
+# `x.field.store(...)` is always a write; `x.field.fetch_add(...)` / `swap(...)` /
+# `compare_exchange*(...)` is a pure write when its return value is discarded,
+# and a read + write when its return value is used.
+RUST_ATOMIC_STORE = re.compile(r"^\s*\.\s*store\s*\(")
+RUST_ATOMIC_RMW = re.compile(
+    r"^\s*\.\s*(?:swap|fetch_\w+|compare_exchange(?:_weak)?)\s*\("
+)
+# Statement boundaries immediately preceding a discarded-result expression.
+STMT_START = re.compile(r"(?:^|[;{}]\s*|\blet\s+_\s*=\s*)$")
+
+
+def rust_rmw_discards_result(text, at, end):
+    """Whether the RMW call spanning `at..end` is a statement whose return value is discarded."""
+    line_start = text.rfind("\n", 0, at) + 1
+    before = text[line_start:at]
+    # Check previous non-blank line does not end with `=` / `(` / `,` / `return`
+    # (which would mean this line is a continuation of a value-using expression).
+    prev_end = line_start - 1
+    while prev_end > 0 and text[prev_end - 1] in " \t\r\n":
+        prev_end -= 1
+    if prev_end > 0 and text[prev_end - 1] in "=(,?:+-*/|&!":
+        return False
+    # Strip the dotted/deref receiver chain from the right (e.g. `(*task)` or `self.group`).
+    trimmed = re.sub(r"(?:\(\s*\*\s*[\w\.\->]+\s*\)|[\w\[\]\.\->\*]+)+$", "", before).rstrip()
+    if STMT_START.search(trimmed) is None:
+        return False
+    # Require a terminating `;` right after the balanced call `(...)` so a
+    # tail return expression (`task.counter.fetch_add(1, Relaxed)`) counts as read.
+    paren = text.find("(", end)
+    if paren < 0:
+        return False
+    depth, j, n = 0, paren, len(text)
+    while j < n:
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                rest = text[j + 1 : j + 32].lstrip()
+                return rest.startswith(";")
+        j += 1
+    return False
+
 
 def atomic_write(text, at):
     """Whether the use starting at `at` is `&x->field` inside an atomic store.
@@ -187,14 +231,20 @@ def main():
             # `docs/changelog/2026-09-15-a-gate-that-cannot-see-a-struct-literal.md`,
             # which names `tgroup.personality` as the positive to test against.
             use = re.compile(rf"(?:->|\.)\s*{re.escape(field)}\b")
+            assign = re.compile(r"\s*=[^=]")
             for rel, text in texts.items():
                 for m in use.finditer(text):
-                    tail = text[m.end():m.end() + 3]
                     # `= ` but not `==`: an assignment to it is a write.
-                    if re.match(r"\s*=[^=]", tail):
+                    if assign.match(text, m.end()):
                         writes += 1
                     elif atomic_write(text, m.start()):
                         writes += 1
+                    elif RUST_ATOMIC_STORE.match(text, m.end()):
+                        writes += 1
+                    elif RUST_ATOMIC_RMW.match(text, m.end()):
+                        writes += 1
+                        if not rust_rmw_discards_result(text, m.start(), m.end()):
+                            reads += 1
                     else:
                         reads += 1
             if reads > 0 or writes == 0:

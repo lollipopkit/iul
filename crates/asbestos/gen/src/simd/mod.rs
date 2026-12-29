@@ -80,6 +80,29 @@ pub(crate) static VECTORS: LazyLock<Vectors> = LazyLock::new(|| {
     Vectors { index, at }
 });
 
+/// Whether a `Shape::Two` Advanced SIMD encoding is bit-exactly commutative
+/// between `Vn` and `Vm` (integer/bitwise ops only; floating-point ops are
+/// excluded so NaN payload selection never changes).
+fn is_commutative_int_vec(insn: u32) -> bool {
+    // Bitwise `0 Q U 01110 size 1 Rm 000111 Rn Rd`: AND (U=0,size=0), ORR (U=0,size=2), EOR (U=1,size=0).
+    if insn & 0x9f20_fc00 == 0x0e20_1c00 {
+        let u = (insn >> 29) & 1;
+        let size = (insn >> 22) & 3;
+        return matches!((u, size), (0, 0) | (0, 2) | (1, 0));
+    }
+    // Same-width integer `0 Q U 01110 size 1 Rm opcode 1 Rn Rd`.
+    if insn & 0x9f20_0400 == 0x0e20_0400 {
+        let u = (insn >> 29) & 1;
+        let opcode = (insn >> 11) & 0x1f;
+        return match opcode {
+            0x00 | 0x01 | 0x02 | 0x0c | 0x0d | 0x0e | 0x11 | 0x13 => true,
+            0x10 => u == 0, // ADD only (U=1 is SUB)
+            _ => false,
+        };
+    }
+    false
+}
+
 impl Vectors {
     /// Run a gadget of the list on these places. A general register's is one of
     /// [`slot`]'s, and the third source goes where an immediate does.
@@ -91,15 +114,32 @@ impl Vectors {
         // SAFETY: `found.index` is one of the gadgets there are of this shape.
         unsafe { g.start_at(start + each * found.index as u64, ops) };
         g.left_in_value(general.then_some(dest));
+        let writes_vec = matches!(
+            found.shape,
+            Shape::One
+                | Shape::OneKept
+                | Shape::Two
+                | Shape::TwoKept
+                | Shape::Three
+                | Shape::FromGeneral
+                | Shape::ByAmount
+        );
+        g.left_in_vvalue(writes_vec.then_some(dest));
     }
 
     /// Run the instruction that `insn` is, on its own registers.
     fn run_as_it_is(&self, g: &mut Gen, found: Found, insn: u32) {
         let register = |at: u32| (insn >> at) & 0x1f;
         let first = if found.shape == Shape::FromGeneral { slot::source(register(5)) } else { slot::vector(register(5)) };
+        let second = slot::vector(register(16));
+        let (first, second) = if found.shape == Shape::Two && is_commutative_int_vec(insn) {
+            g.either_vfirst(first, second)
+        } else {
+            (first, second)
+        };
         let dest = if found.shape == Shape::ToGeneral { slot::dest(register(0)) } else { slot::vector(register(0)) };
         let third = if found.shape == Shape::Three { slot::vector(register(10)) / 16 } else { 0 };
-        self.run(g, found, first, slot::vector(register(16)), dest, third as u16);
+        self.run(g, found, first, second, dest, third as u16);
     }
 }
 

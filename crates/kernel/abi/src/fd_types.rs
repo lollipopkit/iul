@@ -589,6 +589,15 @@ unsafe impl Send for fd {}
 // SAFETY: as `Send`.
 unsafe impl Sync for fd {}
 
+/// Optional callback run after a socket `FdOwned` drops its reference,
+/// used by `fs-unixpeer` to collect unreachable `SCM_RIGHTS` reference cycles.
+static SOCKET_CLOSE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Install the post-drop callback for socket descriptors.
+pub fn set_socket_close_hook(hook: fn()) {
+    let _ = SOCKET_CLOSE_HOOK.set(hook);
+}
+
 /// An owned reference to an open file description: an `Arc<fd>`.
 ///
 /// **An `Arc` since 2026-10-17.** It was `crates/fs/fd`'s hand-rolled count --
@@ -601,13 +610,13 @@ unsafe impl Sync for fd {}
               thrown away is a leak"]
 #[derive(Clone)]
 #[repr(transparent)]
-pub struct FdOwned(std::sync::Arc<fd>);
+pub struct FdOwned(std::mem::ManuallyDrop<std::sync::Arc<fd>>);
 
 impl FdOwned {
     /// A published description with its first reference -- `NewFd`'s, which
     /// installed the finalizer while it held the only one.
     pub fn new(fd: std::sync::Arc<fd>) -> Self {
-        FdOwned(fd)
+        FdOwned(std::mem::ManuallyDrop::new(fd))
     }
 
     /// Another reference to a descriptor the caller already holds one for.
@@ -620,7 +629,7 @@ impl FdOwned {
         // SAFETY: the caller's contract: an `Arc`'s data pointer, count > 0.
         unsafe {
             std::sync::Arc::increment_strong_count(fd.cast_const());
-            FdOwned(std::sync::Arc::from_raw(fd.cast_const()))
+            FdOwned(std::mem::ManuallyDrop::new(std::sync::Arc::from_raw(fd.cast_const())))
         }
     }
 
@@ -632,13 +641,17 @@ impl FdOwned {
     /// `fd` came from `into_raw`, and that reference is not used again.
     pub unsafe fn from_raw(fd: *mut fd) -> Self {
         // SAFETY: the caller's contract.
-        FdOwned(unsafe { std::sync::Arc::from_raw(fd.cast_const()) })
+        FdOwned(std::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(fd.cast_const()) }))
     }
 
     /// Hands the reference to a `#[repr(C)]` field or across the C ABI, where
     /// something else gives it back with [`FdOwned::from_raw`] or `fd_close`.
     pub fn into_raw(self) -> *mut fd {
-        std::sync::Arc::into_raw(self.0).cast_mut()
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `FdOwned::drop` will
+        // not run and `this.0` is taken once here.
+        let arc = unsafe { std::mem::ManuallyDrop::take(&mut this.0) };
+        std::sync::Arc::into_raw(arc).cast_mut()
     }
 
     /// The description's address, which is its identity.
@@ -654,7 +667,12 @@ impl FdOwned {
     }
 
     pub fn upgrade(weak: &std::sync::Weak<fd>) -> Option<Self> {
-        weak.upgrade().map(FdOwned)
+        weak.upgrade().map(Self::new)
+    }
+
+    /// Number of strong references currently keeping this description alive.
+    pub fn strong_count(&self) -> usize {
+        std::sync::Arc::strong_count(&self.0)
     }
 
     /// Gives the reference back and answers the finalizer's errno — 0 unless
@@ -664,6 +682,19 @@ impl FdOwned {
     pub fn close(self) -> std::ffi::c_int {
         let key = self.as_ptr().cast_const();
         closing::around(key, || drop(self))
+    }
+}
+
+impl Drop for FdOwned {
+    fn drop(&mut self) {
+        let is_sock = self.0.type_ == crate::S_IFSOCK as crate::mode_t_;
+        // SAFETY: `self` is being dropped and `self.0` is never accessed again;
+        // dropping the `Arc` before calling `SOCKET_CLOSE_HOOK` ensures
+        // `strong_count` reflects the released reference.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.0) };
+        if is_sock && let Some(hook) = SOCKET_CLOSE_HOOK.get() {
+            hook();
+        }
     }
 }
 

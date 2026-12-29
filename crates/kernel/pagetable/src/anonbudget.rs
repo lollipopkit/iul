@@ -84,6 +84,15 @@ impl Budget {
         fits
     }
 
+    /// How many more pages would fit before hitting the budget cap.
+    #[inline]
+    pub fn headroom(&self) -> u64 {
+        if self.limit <= 0 {
+            return u64::MAX;
+        }
+        self.limit.saturating_sub(self.used.load(Ordering::Relaxed)).max(0) as u64
+    }
+
     /// How many requests this budget has refused. Zero on every healthy run.
     pub fn refused(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
@@ -115,6 +124,11 @@ static ANON: Budget = Budget::new(LIMIT);
 
 pub fn anon_pages_would_fit(pages: u64) -> bool {
     ANON.would_fit(pages)
+}
+
+#[inline]
+pub(crate) fn anon_pages_headroom() -> u64 {
+    ANON.headroom()
 }
 
 pub(crate) fn anon_pages_add(pages: u64) {

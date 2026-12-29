@@ -196,6 +196,13 @@ impl SocketState {
         self.unix_peer.load(Ordering::Relaxed)
     }
 
+    /// Whether the underlying host socket is `SOCK_STREAM`: TCP/Unix stream,
+    /// plus `AF_UNIX` `SOCK_SEQPACKET` (which Darwin emulates over a stream).
+    pub(super) fn uses_host_stream(&self) -> bool {
+        self.type_ == crate::guest::SOCK_STREAM
+            || (self.domain == crate::guest::PF_LOCAL && self.type_ == crate::guest::SOCK_SEQPACKET)
+    }
+
     /// The kernel's end of a netlink socket's pair.
     pub(super) fn netlink(&self) -> Option<BorrowedFd<'_>> {
         self.netlink_end.get().map(|fd| fd.as_fd())
@@ -265,7 +272,7 @@ pub(super) fn host_revents(fd: &ffi::fd, revents: c_int) -> c_int {
 
 /// Whether a stream's peer has sent its end: a peek finds end-of-file.
 fn peer_finished(fd: &ffi::fd, state: &SocketState) -> bool {
-    if state.type_ != crate::guest::SOCK_STREAM {
+    if !state.uses_host_stream() {
         return false;
     }
     let Some(host) = fd.host() else {

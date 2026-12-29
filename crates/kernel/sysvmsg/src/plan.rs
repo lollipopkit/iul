@@ -80,7 +80,7 @@ pub fn select(types: &[i64], msgtyp: i64, except: bool) -> Option<usize> {
 /// *or* when the count would exceed `qbytes` — the second is what stops an
 /// unbounded number of zero-length messages, which the first alone permits.
 pub fn fits(size: usize, cbytes: usize, qnum: usize, qbytes: usize) -> bool {
-    size + cbytes <= qbytes && qnum < qbytes
+    size.checked_add(cbytes).is_some_and(|total| total <= qbytes) && qnum < qbytes
 }
 
 #[cfg(test)]
@@ -150,6 +150,10 @@ mod tests {
         assert!(
             !fits(0, 0, MSGMNB, MSGMNB),
             "the count, with no bytes at all"
+        );
+        assert!(
+            !fits(usize::MAX, 1, 0, MSGMNB),
+            "overflowing size + cbytes must not wrap"
         );
     }
 

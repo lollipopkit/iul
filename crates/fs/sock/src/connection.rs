@@ -61,7 +61,8 @@ fn bind_service(sock: &Sock, addr: u64) -> Result<(), Errno> {
         return Ok(());
     }
     let mut port = [0u8; 2];
-    if GuestMem.read(addr + 2, &mut port) != 0 {
+    let port_addr = addr.checked_add(2).ok_or(Errno::EFAULT)?;
+    if GuestMem.read(port_addr, &mut port) != 0 {
         return Err(Errno::EFAULT);
     }
     let port = u16::from_be_bytes(port);

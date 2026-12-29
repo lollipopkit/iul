@@ -278,6 +278,7 @@ fn zero(lock: ZeroLock<'_, '_>, pages: impl Iterator<Item = u64> + Clone) -> Res
         let at = run.data.host().cast::<u8>().wrapping_add(run.offset);
         if run.closed
             && !run.data.in_shared_host_page()
+            && !run.data.host_rw_all()
             && protect_host_run(at as usize, run.len, libc::PROT_READ | libc::PROT_WRITE) < 0
         {
             return Err(Errno::EAGAIN);

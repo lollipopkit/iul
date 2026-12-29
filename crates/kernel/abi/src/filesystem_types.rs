@@ -20,10 +20,7 @@ impl dir_entry {
     /// buffer and not a string, so a mount that forgets the terminator gets a
     /// truncated name rather than a walk off the end.
     pub fn name(&self) -> &[u8] {
-        // SAFETY: `c_char` and `u8` have the same layout, and the length is
-        // the array's own.
-        let bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(self.name.as_ptr().cast::<u8>(), self.name.len()) };
+        let bytes = plain::slice_bytes(&self.name);
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         &bytes[..end]
     }

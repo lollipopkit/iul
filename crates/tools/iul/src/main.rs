@@ -28,6 +28,7 @@ use asbestos_diag::dump_gadget_profile_if_built;
 use asbestos_gadgets as _;
 
 fn main() -> std::process::ExitCode {
+    asbestos_diag::diag_arm_watchpoint();
     // SAFETY: nothing else is running yet, which is the requirement every one
     // of these has.
     // `crates/util/signpost` needs no init call: its log handles are a
@@ -35,8 +36,6 @@ fn main() -> std::process::ExitCode {
     // whether to run its `pthread_once`.
     unsafe {
         diag::install_exit_dumps();
-        asbestos_diag::diag_arm_watchpoint();
-        diag::start_poller();
         diag::install_sigterm_dump();
         crash::save_terminal();
         crash::install_handlers();
@@ -53,6 +52,7 @@ fn main() -> std::process::ExitCode {
             let _ = libc::fcntl(666, libc::F_SETFD, libc::FD_CLOEXEC);
         }
     }
+    diag::start_poller();
 
     let args: Vec<String> = std::env::args().collect();
     match boot::boot(&args) {

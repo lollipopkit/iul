@@ -224,13 +224,22 @@ thread_local! {
 ///
 /// `try_reserve`, because Rust aborts on an allocation failure and this length
 /// comes from the guest. See the `panic = "abort"` note in CLAUDE.md.
-pub(crate) struct Bounce {
-    buf: Vec<u8>,
-    want: usize,
+/// Small transfers (`<= 128 B`, e.g. pipe signaling, eventfd, small reads/writes)
+/// stay inline on the stack without touching thread-local storage.
+const STACK_BOUNCE: usize = 128;
+
+// Inline-first stack storage for small transfers; boxing would defeat the fast path.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Bounce {
+    Stack { buf: [u8; STACK_BOUNCE], want: usize },
+    Heap { buf: Vec<u8>, want: usize },
 }
 
 impl Bounce {
     fn new(want: usize) -> Result<Bounce, Errno> {
+        if want <= STACK_BOUNCE {
+            return Ok(Bounce::Stack { buf: [0u8; STACK_BOUNCE], want });
+        }
         let mut buf = SCRATCH.with(|s| s.take());
         if buf.len() < want {
             if buf.try_reserve(want - buf.len()).is_err() {
@@ -243,15 +252,17 @@ impl Bounce {
             // initialised by an earlier call.
             buf.resize(want, 0u8);
         }
-        Ok(Bounce { buf, want })
+        Ok(Bounce::Heap { buf, want })
     }
 }
 
 impl Drop for Bounce {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.buf);
-        if buf.capacity() <= SCRATCH_RETAIN {
-            SCRATCH.with(|s| s.set(buf));
+        if let Bounce::Heap { buf, .. } = self {
+            let buf = std::mem::take(buf);
+            if buf.capacity() <= SCRATCH_RETAIN {
+                SCRATCH.with(|s| s.set(buf));
+            }
         }
     }
 }
@@ -259,13 +270,19 @@ impl Drop for Bounce {
 impl std::ops::Deref for Bounce {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.buf[..self.want]
+        match self {
+            Bounce::Stack { buf, want } => &buf[..*want],
+            Bounce::Heap { buf, want } => &buf[..*want],
+        }
     }
 }
 
 impl std::ops::DerefMut for Bounce {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.buf[..self.want]
+        match self {
+            Bounce::Stack { buf, want } => &mut buf[..*want],
+            Bounce::Heap { buf, want } => &mut buf[..*want],
+        }
     }
 }
 

@@ -707,7 +707,7 @@ fn a_session_leader_leaving_a_pty_signals_the_foreground_and_hangs_nothing_up() 
     let s = tty::Open::of(&slave);
     slave.lock().jobctl.claim(100, 200);
     CONTROLLING.lock().unwrap().push(ops::TtyId::of(&slave));
-    tty::session_leader_exited(tty::User::take(&slave));
+    tty::session_leader_exited(tty::User::take(&slave), 100);
     assert_eq!(*SIGNALS.lock().unwrap(), vec![(200, tty::SIGHUP)]);
     assert!(HANGUPS.lock().unwrap().is_empty(), "nobody else is told");
     assert!(CONTROLLING.lock().unwrap().is_empty(), "the session kept the terminal");
@@ -723,11 +723,48 @@ fn a_session_leader_leaving_the_console_hangs_it_up() {
     let console = tty::get(Kind::Console, 2).expect("a console");
     let c = tty::Open::of(&console);
     console.lock().jobctl.claim(100, 200);
-    tty::session_leader_exited(tty::User::take(&console));
+    tty::session_leader_exited(tty::User::take(&console), 100);
     assert_eq!(*HANGUPS.lock().unwrap(), vec![100]);
     assert_eq!(*SIGNALS.lock().unwrap(), vec![(200, tty::SIGHUP)]);
     assert_eq!(tty::write(&c, b"x", false), tty::EIO as isize);
     drop(c);
+    tty::release(&console);
+}
+
+/// If another session stole the terminal before the old leader's exit ran
+/// `session_leader_exited`, the new owner must not be hung up or detached.
+#[test]
+fn a_stale_session_leader_exit_leaves_the_new_owner_alone() {
+    let _serial = setup();
+    let console = tty::get(Kind::Console, 3).expect("a console");
+    let c = tty::Open::of(&console);
+    console.lock().jobctl.claim(300, 300);
+    tty::session_leader_exited(tty::User::take(&console), 100);
+    assert!(HANGUPS.lock().unwrap().is_empty());
+    assert!(SIGNALS.lock().unwrap().is_empty());
+    assert_eq!(console.lock().jobctl.session(), 300);
+    assert_eq!(tty::write(&c, b"ok", false), 2);
+    drop(c);
+    tty::release(&console);
+}
+
+/// `TIOCEXCL` refuses subsequent opens on console and slave alike and clears
+/// automatically when the last open description closes.
+#[test]
+fn tiocexcl_blocks_reopen_and_clears_on_last_close() {
+    let _serial = setup();
+    let console = tty::get(Kind::Console, 4).expect("a console");
+    let c = tty::Open::of(&console);
+    assert_eq!(ioctl::ioctl(&c, ioctl::TIOCEXCL, Arg::Value(0)), 0);
+    assert_eq!(
+        tty::Open::new(tty::User::take(&console), &watchers(), jobctl::O_NOCTTY).err(),
+        Some(tty::EBUSY)
+    );
+    drop(c);
+    assert!(!console.lock().exclusive, "last close clears TIOCEXCL");
+    let c2 = tty::Open::new(tty::User::take(&console), &watchers(), jobctl::O_NOCTTY)
+        .expect("reopen after last close");
+    drop(c2);
     tty::release(&console);
 }
 

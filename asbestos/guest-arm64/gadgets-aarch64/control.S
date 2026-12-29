@@ -300,9 +300,8 @@ make_cbz cbz_32, w
     cmp x11, x10
     b.ne to_address
     cbz _invgen, to_address
-    ldur w11, [_tlb, #(TLB_block_cache_gen - TLB_entries)]
     ldr w12, [_invgen]
-    cmp w11, w12
+    cmp _bcgen, w12
     b.ne to_address
     add _pc, x9, #FIBER_BLOCK_code
     chain

@@ -95,6 +95,15 @@ impl CloneArgs {
         if self.flags & clone::CLEAR_SIGHAND != 0 && self.flags & clone::SIGHAND != 0 {
             return Err(EINVAL);
         }
+        // `stack` and `stack_size` must either both be zero or form a non-wrapping
+        // range: Linux's `copy_clone_args_from_user` rejects one without the other
+        // and rejects `stack + stack_size` overflow with `EINVAL`.
+        if (self.stack == 0) != (self.stack_size == 0) {
+            return Err(EINVAL);
+        }
+        if self.stack.checked_add(self.stack_size).is_none() {
+            return Err(EINVAL);
+        }
         Ok(())
     }
 
@@ -378,6 +387,26 @@ mod tests {
             clone::IMPLEMENTED & clone::CLEAR_SIGHAND,
             clone::CLEAR_SIGHAND,
             "reachable through clone3"
+        );
+    }
+
+    #[test]
+    fn stack_requires_both_halves_and_no_overflow() {
+        assert_eq!(
+            CloneArgs { stack: 0x1000, stack_size: 0x4000, ..Default::default() }.check(),
+            Ok(())
+        );
+        assert_eq!(
+            CloneArgs { stack: 0x1000, stack_size: 0, ..Default::default() }.check(),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            CloneArgs { stack: 0, stack_size: 0x4000, ..Default::default() }.check(),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            CloneArgs { stack: u64::MAX - 0x10, stack_size: 0x100, ..Default::default() }.check(),
+            Err(EINVAL)
         );
     }
 }

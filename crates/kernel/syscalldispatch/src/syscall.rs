@@ -2,6 +2,28 @@
 
 use super::*;
 
+/// Fast non-blocking leaf syscalls that never park, cannot return `EINTR`,
+/// and finish in tens of nanoseconds: skipping `/proc/<pid>/syscall` seqlock
+/// publication avoids two barriers and ten atomic stores per call while
+/// remaining indistinguishable from racing with the syscall return.
+#[inline(always)]
+fn is_fast_leaf_syscall(num: u32) -> bool {
+    use kernel_syscallrestart::nr::*;
+    matches!(
+        u64::from(num),
+        NR_GETPID
+            | NR_GETPPID
+            | NR_GETTID
+            | NR_GETUID32
+            | NR_GETEUID32
+            | NR_GETGID32
+            | NR_GETEGID32
+            | NR_CLOCK_GETTIME
+            | NR_GETTIMEOFDAY
+            | NR_UMASK
+    )
+}
+
 /// One guest system call.
 ///
 /// # Safety
@@ -44,41 +66,37 @@ pub(super) unsafe fn do_syscall(task: *mut ffi::task, cpu: *mut ffi::cpu_state) 
             unsafe { (*regs)[0] = ENOSYS as i64 as u64 };
             exit_stop(ptrace);
             p.set_syscallno(-1);
-            after_syscall(num);
+            after_syscall(task, num, false);
             return;
         }
-    }
-
-    // A snapshot for a restart: x0 is about to be clobbered by the return
-    // value, so save it, and classify the call from its number and arguments
-    // while the arguments are still there. Which class it is -- Linux's
-    // ERESTARTSYS, ERESTARTNOHAND or neither -- is
-    // crates/kernel/syscallrestart's, and it is argument-dependent because a
-    // deadline is an argument.
-    //
-    // The svc gadget has already advanced cpu.pc past the svc. Recorded so the
-    // rewind can check the pc is still exactly here -- that the signal really
-    // is for *this* interrupted syscall -- before stepping back over it. This
-    // also disarms: whatever was interrupted before, it is not this.
-    let mut args = unsafe { std::array::from_fn::<u64, 6, _>(|i| (*regs)[i]) };
-    unsafe {
-        (*task).restart.borrow_mut().entered((*cpu).pc, num as u64, &args);
-        // What `/proc/<pid>/syscall` reports while this runs; cleared in
-        // `after_syscall`, once the task is known to be still there.
-        (*task).syscall.enter(num as u64, &args, (*cpu).sp, (*cpu).pc);
     }
 
     // Seccomp, after the tracer's entry stop and before the call, which is
     // Linux's order. One acquire load and a not-taken branch for a task with
     // no filter -- the ptrace gate's shape above.
     let mode = unsafe { (*task).seccomp.mode() };
+    let mut args = unsafe { std::array::from_fn::<u64, 6, _>(|i| (*regs)[i]) };
+    let fast_leaf = mode == kernel_seccomp::MODE_DISABLED && !stopping && is_fast_leaf_syscall(num);
+
+    // A snapshot for a restart: x0 is about to be clobbered by the return
+    // value, so save it, and classify the call from its number and arguments
+    // while the arguments are still there. Skip `/proc/<pid>/syscall` seqlock
+    // publication for fast non-blocking leaf syscalls when untraced and
+    // unfiltered.
+    unsafe {
+        (*task).restart.borrow_mut().entered((*cpu).pc, num as u64, &args);
+        if !fast_leaf {
+            (*task).syscall.enter(num as u64, &args, (*cpu).sp, (*cpu).pc);
+        }
+    }
+
     if mode != kernel_seccomp::MODE_DISABLED {
         if !unsafe { seccomp_permits(task, cpu, regs, &mut num, mode, false) } {
             // The filter answered for the call: x0 holds what it said, or what
             // the guest passed in for a trap. The exit stop and the bookkeeping
             // still happen, as they do on Linux for a skipped call.
             exit_stop(ptrace);
-            after_syscall(num);
+            after_syscall(task, num, true);
             return;
         }
         // A tracer at a `SECCOMP_RET_TRACE` stop may have modified `x0..x5`
@@ -117,7 +135,7 @@ pub(super) unsafe fn do_syscall(task: *mut ffi::task, cpu: *mut ffi::cpu_state) 
     // the tracer reads on the exit half.
     exit_stop(ptrace);
 
-    after_syscall(num);
+    after_syscall(task, num, !fast_leaf);
     // `_interval` ends here, on the way out.
 }
 
@@ -328,7 +346,7 @@ unsafe fn run(f: Syscall, num: u32, regs: *mut [u64; 31], a: [u64; 6]) {
 
 /// The bookkeeping after a syscall returns, and the two ways it may not.
 #[inline(always)]
-pub(super) fn after_syscall(num: u32) {
+pub(super) fn after_syscall(task: *mut ffi::task, num: u32, published_state: bool) {
     // The syscall just run may have left this thread orphaned: a blocking one
     // -- futex, poll, wait -- can return exactly as another thread's
     // do_exit_group safety valve force-releases us, and once the group leader
@@ -348,7 +366,10 @@ pub(super) fn after_syscall(num: u32) {
         // above.
         unsafe { libc::pthread_exit(std::ptr::null_mut()) };
     }
-    taskview::with_current_task(|t| t.syscall.leave());
+    if published_state {
+        // SAFETY: `task` is this thread's live task (checked non-exiting above).
+        unsafe { (*task).syscall.leave() };
+    }
 
     // When the group last made real progress, for `IUL_IDLE_EXIT`'s valve in
     // `crates/fs/poll`, which is off by default and the only reader. Written

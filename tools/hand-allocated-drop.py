@@ -40,16 +40,26 @@ CRATES = ROOT / "crates"
 # `realloc` is deliberately not here: it resizes something a `malloc` above it
 # already allocated, so the type is asserted at that site and a second reading
 # would only be a second place to keep in step.
-ALLOC = re.compile(r"libc::(?:malloc|calloc)\s*\(")
+ALLOC = re.compile(
+    r"(?:libc::(?:malloc|calloc)|(?:std::)?alloc::alloc(?:_zeroed)?)\s*\("
+)
 
-# The three ways a site in this tree names what it is allocating. Every one of
+# The ways a site in this tree names what it is allocating. Every one of
 # them is checked by the compiler at the site, which is why reading any of them
 # is enough -- this script is looking for the *name*, not deciding it.
 NAMES = (
     re.compile(r"size_of::<\s*([\w:]+)\s*>"),
+    re.compile(r"Layout::new::<\s*([\w:]+)\s*>"),
     re.compile(r"\.cast::<\s*([\w:]+)\s*>"),
     re.compile(r":\s*\*mut\s+([\w:]+)\s*="),
 )
+
+# Match `impl ... Type` and `impl ... Trait<...> for Type` (taking the
+# implementing type after `for` when present, ignoring generic arguments).
+IMPL_TY = re.compile(
+    r"^\s*impl(?:\s*<[^>]*>)?\s+(?:.*\bfor\s+)?([\w:]+)"
+)
+CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
 
 ASSERTION = re.compile(r"needs_drop::<\s*([\w:]+)\s*>")
 
@@ -81,25 +91,60 @@ def main() -> int:
     unreadable: list[str] = []
 
     for path in sorted(CRATES.rglob("*.rs")):
+        rel_str = str(path.relative_to(ROOT))
+        if rel_str.endswith("tests.rs") or "/tests/" in rel_str:
+            continue
         lines = code(path.read_text(encoding="utf-8")).splitlines()
+        impl_ty: str | None = None
+        impl_depth: int | None = None
+        depth = 0
+        test_depth: int | None = None
+        pending_test = False
         for i, line in enumerate(lines):
-            if not ALLOC.search(line):
-                continue
-            # The statement, which in this tree is the line and at most the one
-            # after it -- a `let x: *mut T = unsafe { libc::calloc(...) };`
-            # wraps that way and nothing here wraps further.
-            window = " ".join(lines[max(0, i - 1) : i + 2])
-            found = None
-            for pattern in NAMES:
-                m = pattern.search(window)
-                if m:
-                    found = m.group(1)
-                    break
-            rel = path.relative_to(ROOT)
-            if found is None:
-                unreadable.append(f"{rel}:{i + 1}: {line.strip()}")
-                continue
-            sites.append((path, i + 1, found, line.strip()))
+            if CFG_TEST.search(line):
+                pending_test = True
+            im = IMPL_TY.match(line)
+            if im:
+                impl_ty = im.group(1)
+                impl_depth = depth
+            if test_depth is None and pending_test:
+                if "{" in line:
+                    test_depth, pending_test = depth, False
+                elif ";" in line:
+                    pending_test = False
+
+            if test_depth is None and ALLOC.search(line):
+                # Current statement only: include the previous line only if it
+                # did not end a prior statement (`;` / `}` / `{`).
+                prev = lines[i - 1] if i > 0 else ""
+                prev_part = "" if prev.rstrip().endswith((";", "{", "}")) else prev
+                nxt = lines[i + 1] if i + 1 < len(lines) else ""
+                nxt_part = "" if line.rstrip().endswith(";") else nxt
+                window = " ".join((prev_part, line, nxt_part))
+                found = None
+                for pattern in NAMES:
+                    m = pattern.search(window)
+                    if m:
+                        found = m.group(1)
+                        break
+                if found == "Self" and impl_ty is not None:
+                    found = impl_ty
+                rel = path.relative_to(ROOT)
+                if found is None or found == "Self":
+                    unreadable.append(f"{rel}:{i + 1}: {line.strip()}")
+                else:
+                    sites.append((path, i + 1, found, line.strip()))
+
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if test_depth is not None and depth <= test_depth:
+                        test_depth = None
+                    if impl_depth is not None and depth <= impl_depth:
+                        impl_ty = None
+                        impl_depth = None
 
     if not sites:
         print(

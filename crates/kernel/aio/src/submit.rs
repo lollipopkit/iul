@@ -67,7 +67,8 @@ pub(crate) fn submit_one(ctx: &Arc<Context>, user_iocb: u64) -> Result<(), Errno
         None
     };
     // `KIOCB_KEY`, which `io_cancel` checks for.
-    if GuestMem.write(user_iocb + abi::KEY_OFFSET, &0u32.to_le_bytes()) != 0 {
+    let key_addr = user_iocb.checked_add(abi::KEY_OFFSET).ok_or(Errno::EFAULT)?;
+    if GuestMem.write(key_addr, &0u32.to_le_bytes()) != 0 {
         return Err(Errno::EFAULT);
     }
     let op = Opcode::of(cb.opcode).ok_or(Errno::EINVAL)?;
@@ -100,7 +101,7 @@ pub(crate) fn submit_one(ctx: &Arc<Context>, user_iocb: u64) -> Result<(), Errno
             if cb.buf > u64::from(u16::MAX) || cb.offset != 0 || cb.nbytes != 0 || cb.rw_flags != 0 {
                 return Err(Errno::EINVAL);
             }
-            crate::poll::submit(ctx, slot, fd.retain(), resfd, user_iocb, cb.data, cb.buf as u16);
+            crate::poll::submit(ctx, slot, fd.retain(), resfd, user_iocb, cb.data, cb.buf as u16)?;
         }
     }
     Ok(())

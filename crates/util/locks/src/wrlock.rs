@@ -22,9 +22,48 @@
 //! `__LINE__` were — the macro that passed them is the only reason
 //! `write_wrlock` was a macro over `__write_wrlock`.
 
-use std::sync::atomic::Ordering;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 
-pub use crate::ffi::wrlock_t;
+pub use crate::ffi::{
+    WRLOCK_MODE_PROMOTING, WRLOCK_MODE_SHARDED, WRLOCK_MODE_UNSHARDED, WRLOCK_READY_SHIFT,
+    WRLOCK_SHARDED_BIT, WRLOCK_STRIPES, WRLOCK_USED_BITS, WRLOCK_WRITER_BIT, wrlock_t,
+};
+
+const _: () = assert!(WRLOCK_STRIPES.is_power_of_two() && WRLOCK_STRIPES <= 16);
+
+thread_local! {
+    /// Stable monotonic per-thread ID assigned once per thread, used both for
+    /// stripe selection (`id & (WRLOCK_STRIPES - 1)`) and as a 1..=128 owner
+    /// tag in `wrlock_t::mode` to distinguish single-thread nested reads from
+    /// multi-thread overlap.
+    static MY_ID: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+#[inline]
+fn thread_tag() -> usize {
+    MY_ID.with(|slot| {
+        let id = slot.get();
+        if id != usize::MAX {
+            id
+        } else {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let assigned = NEXT.fetch_add(1, Ordering::Relaxed);
+            slot.set(assigned);
+            assigned
+        }
+    })
+}
+
+#[inline]
+fn stripe_index() -> usize {
+    thread_tag() & (WRLOCK_STRIPES - 1)
+}
+
+#[inline]
+fn owner_tag() -> u32 {
+    ((thread_tag() & 127) as u32) + 1
+}
 
 /// How long a reader stands aside for a spinning writer, in total. 20 ms.
 ///
@@ -86,61 +125,272 @@ fn nap(ns: i64) {
 /// **Safe since 2026-10-01**, for [`crate::mutex::lock_at`]'s reason: the
 /// borrow says `l` is live. Taking it twice on one thread is not a deadlock:
 /// no writer can get in while this thread holds the first.
-pub fn read_lock(l: &wrlock_t) {
+#[cold]
+#[inline(never)]
+fn defer_for_writer(l: &wrlock_t) {
     let waiting = l.writers_waiting();
-    if waiting.load(Ordering::Acquire) != 0 {
-        let mut waited: i64 = 0;
-        let mut ns: i64 = 20_000; // 20us, doubling
-        while waited < READER_DEFER_NS && waiting.load(Ordering::Acquire) != 0 {
-            nap(ns);
-            waited += ns;
-            if ns < 1_000_000 {
-                ns *= 2;
+    let mut waited: i64 = 0;
+    let mut ns: i64 = 20_000; // 20us, doubling
+    while waited < READER_DEFER_NS && waiting.load(Ordering::Acquire) != 0 {
+        nap(ns);
+        waited += ns;
+        if ns < 1_000_000 {
+            ns *= 2;
+        }
+    }
+}
+
+/// Try to flip `l` from `PROMOTING` to `SHARDED` while zero readers and zero
+/// writers hold `val`. Holding `WRLOCK_WRITER_BIT` during the flip guarantees
+/// no reader can remain in `val` after `mode` becomes `WRLOCK_MODE_SHARDED`.
+#[cold]
+#[inline(never)]
+fn try_promote_to_sharded(l: &wrlock_t) -> bool {
+    if l.mode().load(Ordering::Acquire) == WRLOCK_MODE_SHARDED {
+        return true;
+    }
+    if l.val()
+        .compare_exchange(
+            0,
+            WRLOCK_WRITER_BIT | WRLOCK_SHARDED_BIT,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        )
+        .is_err()
+    {
+        return l.mode().load(Ordering::Acquire) == WRLOCK_MODE_SHARDED;
+    }
+    l.mode().store(WRLOCK_MODE_SHARDED, Ordering::SeqCst);
+    l.val().fetch_and(!WRLOCK_WRITER_BIT, Ordering::SeqCst);
+    wake_sleepers(l);
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn park_while_val_written(l: &wrlock_t) {
+    let (park, wake) = l.parking();
+    let mut held = park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    l.sleepers().fetch_add(1, Ordering::SeqCst);
+    while l.val().load(Ordering::SeqCst) & WRLOCK_WRITER_BIT != 0 {
+        held = wake.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    l.sleepers().fetch_sub(1, Ordering::SeqCst);
+}
+
+#[cold]
+#[inline(never)]
+fn register_stripe(l: &wrlock_t, idx: usize) {
+    let used_bit = 1u32 << idx;
+    let ready_bit = 1u32 << (idx + WRLOCK_READY_SHIFT as usize);
+    // Publish `used_bit` before checking `val & WRLOCK_WRITER_BIT` (both
+    // SeqCst), pairing with `try_take`'s `val(SHARDED -> SHARDED|WRITER, SeqCst)`
+    // followed by `used_mask.load(SeqCst)`. Only once `WRLOCK_WRITER_BIT` is
+    // observed clear AFTER `used_bit` is published can no active or future
+    // writer hold an older `used_mask` snapshot missing `idx`; only then do we
+    // publish `ready_bit` so other threads sharing `idx` may use the fast path.
+    l.used_mask().fetch_or(used_bit, Ordering::SeqCst);
+    while l.val().load(Ordering::SeqCst) & WRLOCK_WRITER_BIT != 0 {
+        park_while_val_written(l);
+    }
+    l.used_mask().fetch_or(ready_bit, Ordering::Release);
+}
+
+#[cold]
+#[inline(never)]
+fn read_lock_sharded_slow(l: &wrlock_t, idx: usize) {
+    let stripe = l.stripe(idx);
+    stripe.fetch_sub(1, Ordering::Relaxed);
+    loop {
+        park_while_stripe_written(l, idx);
+        let prev = stripe.fetch_add(1, Ordering::Acquire);
+        if prev & WRLOCK_WRITER_BIT == 0 {
+            return;
+        }
+        stripe.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn read_lock_sharded(l: &wrlock_t) {
+    let idx = stripe_index();
+    let ready_bit = 1u32 << (idx + WRLOCK_READY_SHIFT as usize);
+    if l.used_mask().load(Ordering::Acquire) & ready_bit == 0 {
+        register_stripe(l, idx);
+    }
+    let prev = l.stripe(idx).fetch_add(1, Ordering::Acquire);
+    if prev & WRLOCK_WRITER_BIT != 0 {
+        read_lock_sharded_slow(l, idx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_lock_unsharded_non_zero(l: &wrlock_t, prev: u32, observed_mode: u32) {
+    if prev & (WRLOCK_WRITER_BIT | WRLOCK_SHARDED_BIT) == 0 {
+        // Another reader is concurrently inside (or this thread nested
+        // `read_lock`). `observed_mode` holds the initial reader's tag
+        // (1..=128), so the very first overlapping read from a distinct thread
+        // requests promotion while single-threaded nested reads stay unsharded.
+        if observed_mode != owner_tag() {
+            let _ = l.mode().compare_exchange(
+                observed_mode,
+                WRLOCK_MODE_PROMOTING,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+        return;
+    }
+    // Hit a writer holding `val`, or a concurrent promotion set `WRLOCK_SHARDED_BIT`:
+    // undo our speculative +1 and either switch to sharded mode or park.
+    l.val().fetch_sub(1, Ordering::Relaxed);
+    if prev & WRLOCK_SHARDED_BIT != 0 {
+        if prev & WRLOCK_WRITER_BIT != 0 {
+            park_while_val_written(l);
+        }
+        read_lock_sharded(l);
+        return;
+    }
+    loop {
+        park_while_val_written(l);
+        if l.mode().load(Ordering::Acquire) == WRLOCK_MODE_SHARDED {
+            read_lock_sharded(l);
+            return;
+        }
+        let p = l.val().fetch_add(1, Ordering::Acquire);
+        if p & (WRLOCK_WRITER_BIT | WRLOCK_SHARDED_BIT) == 0 {
+            return;
+        }
+        l.val().fetch_sub(1, Ordering::Relaxed);
+        if p & WRLOCK_SHARDED_BIT != 0 {
+            if p & WRLOCK_WRITER_BIT != 0 {
+                park_while_val_written(l);
+            }
+            read_lock_sharded(l);
+            return;
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_lock_non_unsharded(l: &wrlock_t) {
+    if l.writers_waiting().load(Ordering::Relaxed) != 0 {
+        defer_for_writer(l);
+    }
+    let mut mode = l.mode().load(Ordering::Acquire);
+    if mode == WRLOCK_MODE_SHARDED {
+        read_lock_sharded(l);
+        return;
+    }
+    if mode == WRLOCK_MODE_UNSHARDED {
+        // Record the initial reader's owner tag once so the very first
+        // overlapping read from a distinct thread triggers promotion.
+        let tag = owner_tag();
+        match l.mode().compare_exchange(
+            WRLOCK_MODE_UNSHARDED,
+            tag,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => mode = tag,
+            Err(cur) => {
+                mode = cur;
+                if mode == WRLOCK_MODE_SHARDED {
+                    read_lock_sharded(l);
+                    return;
+                }
             }
         }
     }
-    let v = l.val();
-    loop {
-        let n = v.load(Ordering::Relaxed);
-        if n >= 0 {
-            if v.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                break;
+    if mode == WRLOCK_MODE_PROMOTING {
+        // Briefly give in-flight unsharded readers a chance to drain `val` to 0
+        // so promotion completes immediately under multi-thread read storms.
+        // Bounded so a thread performing a nested `read_lock` never deadlocks.
+        for _ in 0..32 {
+            if try_promote_to_sharded(l) {
+                read_lock_sharded(l);
+                return;
             }
-            continue;
+            std::hint::spin_loop();
         }
-        park_while_written(l);
+        mode = l.mode().load(Ordering::Acquire);
+        if mode == WRLOCK_MODE_SHARDED {
+            read_lock_sharded(l);
+            return;
+        }
+    }
+    let prev = l.val().fetch_add(1, Ordering::Acquire);
+    if prev != 0 {
+        read_lock_unsharded_non_zero(l, prev, mode);
+    }
+}
+
+#[inline]
+pub fn read_lock(l: &wrlock_t) {
+    let mode = l.mode().load(Ordering::Relaxed);
+    if mode == WRLOCK_MODE_SHARDED {
+        if l.writers_waiting().load(Ordering::Relaxed) != 0 {
+            defer_for_writer(l);
+        }
+        read_lock_sharded(l);
+    } else if mode != WRLOCK_MODE_UNSHARDED
+        && mode < WRLOCK_MODE_PROMOTING
+        && l.writers_waiting().load(Ordering::Relaxed) == 0
+    {
+        let prev = l.val().fetch_add(1, Ordering::Acquire);
+        if prev != 0 {
+            read_lock_unsharded_non_zero(l, prev, mode);
+        }
+    } else {
+        read_lock_non_unsharded(l);
     }
     #[cfg(iul_lock_debug)]
     read_held::push(l);
 }
 
-/// Sleep until no writer holds `l`.
-///
-/// `sleepers` is raised before `val` is read again, and the writer lowers
-/// `val` before it reads `sleepers` -- both `SeqCst`, so at least one of the
-/// two sees the other: either this thread sees the lock free, or the writer
-/// sees a sleeper and wakes it under `park`, which this thread holds from its
-/// check until `wait` releases it. A signal ending the wait early is a
-/// recheck.
-fn park_while_written(l: &wrlock_t) {
+/// Sleep until no writer holds stripe `idx` of `l`.
+fn park_while_stripe_written(l: &wrlock_t, idx: usize) {
     let (park, wake) = l.parking();
     let mut held = park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     l.sleepers().fetch_add(1, Ordering::SeqCst);
-    while l.val().load(Ordering::SeqCst) < 0 {
+    while l.stripe(idx).load(Ordering::SeqCst) & WRLOCK_WRITER_BIT != 0 {
         held = wake.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     l.sleepers().fetch_sub(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn read_unlock_sharded(l: &wrlock_t) {
+    let was = l.stripe(stripe_index()).fetch_sub(1, Ordering::Release);
+    debug_assert!(
+        was & WRLOCK_WRITER_BIT == 0 && was > 0,
+        "a read unlock of a lock nobody reads"
+    );
 }
 
 /// Give the read side back.
 ///
 /// # Safety
 /// This thread holds `l` for reading.
+#[inline]
 pub unsafe fn read_unlock(l: &wrlock_t) {
     #[cfg(iul_lock_debug)]
     read_held::pop(l);
+    let mode = l.mode().load(Ordering::Relaxed);
+    if mode == WRLOCK_MODE_SHARDED {
+        read_unlock_sharded(l);
+        return;
+    }
     let was = l.val().fetch_sub(1, Ordering::Release);
-    debug_assert!(was > 0, "a read unlock of a lock nobody reads");
+    debug_assert!(
+        was & WRLOCK_WRITER_BIT == 0 && was > 0,
+        "a read unlock of a lock nobody reads"
+    );
+    if was == 1 && l.mode().load(Ordering::Relaxed) == WRLOCK_MODE_PROMOTING {
+        try_promote_to_sharded(l);
+    }
 }
 
 /// `-DLOCK_DEBUG=1`: the read sides this thread holds, and a report when the
@@ -281,8 +531,30 @@ pub fn holder(l: &wrlock_t) -> String {
 ///
 /// Safe for [`read_lock`]'s reason.
 pub fn write_lock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
+    // Fast uncontended path: avoid touching `writers_waiting`, keeping that
+    // cache line read-shared across reader cores.
+    if try_take(l) {
+        note_holder(l, file, line);
+        return;
+    }
+    write_lock_contended(l, file, line);
+}
+
+#[cold]
+#[inline(never)]
+fn write_lock_contended(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
     let waiting = l.writers_waiting();
     waiting.fetch_add(1, Ordering::Release);
+    // Brief spin before sleeping so a short reader section does not pay a
+    // host nanosleep, while keeping multi-writer contention low.
+    for _ in 0..8 {
+        if try_take(l) {
+            waiting.fetch_sub(1, Ordering::Release);
+            note_holder(l, file, line);
+            return;
+        }
+        std::hint::spin_loop();
+    }
     let mut ns: i64 = 1_000; // 1us, growing to a 100us steady sleep
     #[cfg(iul_lock_slow_trace)]
     let start = std::time::Instant::now();
@@ -307,7 +579,7 @@ pub fn write_lock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
                 file.to_string_lossy(),
                 std::ptr::from_ref(l),
                 holder(l),
-                l.val().load(Ordering::Relaxed),
+                l.reader_count(),
             );
         }
     }
@@ -315,9 +587,92 @@ pub fn write_lock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32) {
     note_holder(l, file, line);
 }
 
-/// Free to held-by-a-writer, or nothing.
+#[inline]
+fn notify_sleepers(l: &wrlock_t) {
+    if l.sleepers().load(Ordering::SeqCst) != 0 {
+        let (park, wake) = l.parking();
+        let _held = park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        wake.notify_all();
+    }
+}
+
+fn wake_sleepers(l: &wrlock_t) {
+    // Full fence ensures cleared writer bits are visible before checking
+    // `sleepers`, pairing with `park_while_*`.
+    fence(Ordering::SeqCst);
+    notify_sleepers(l);
+}
+
+/// Slow sharded stripe acquisition after `val` already holds `WRLOCK_WRITER_BIT`.
+#[cold]
+#[inline(never)]
+fn try_take_sharded_stripes(l: &wrlock_t) -> bool {
+    let stripes = l.stripes();
+    let mask = l.used_mask().load(Ordering::SeqCst) & WRLOCK_USED_BITS;
+    let mut rem = mask;
+    let mut claimed = 0u32;
+    while rem != 0 {
+        let i = rem.trailing_zeros() as usize;
+        let bit = 1u32 << i;
+        rem &= rem - 1;
+        if stripes[i]
+            .count
+            .compare_exchange(0, WRLOCK_WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            let mut undo = claimed;
+            while undo != 0 {
+                let j = undo.trailing_zeros() as usize;
+                undo &= undo - 1;
+                stripes[j].count.fetch_and(!WRLOCK_WRITER_BIT, Ordering::Release);
+            }
+            l.val().fetch_and(!WRLOCK_WRITER_BIT, Ordering::SeqCst);
+            wake_sleepers(l);
+            return false;
+        }
+        claimed |= bit;
+    }
+    l.locked_mask().store(mask, Ordering::Relaxed);
+    true
+}
+
+/// Free to held-by-a-writer, or nothing. In unsharded mode this is a single
+/// CAS on `val` (zero extra atomics vs the original lock); in sharded mode it
+/// locks only stripes registered in `used_mask` and rolls back immediately on
+/// failure so a retrying writer never blocks readers.
+#[inline]
 fn try_take(l: &wrlock_t) -> bool {
-    l.val().compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    let sharded = l.mode().load(Ordering::Relaxed) == WRLOCK_MODE_SHARDED;
+    if sharded {
+        // Read-only pre-check so a contended writer doesn't dirty `val`.
+        if l.val().load(Ordering::Relaxed) != WRLOCK_SHARDED_BIT {
+            return false;
+        }
+        let stripes = l.stripes();
+        let mut pre = l.used_mask().load(Ordering::Relaxed) & WRLOCK_USED_BITS;
+        while pre != 0 {
+            let i = pre.trailing_zeros() as usize;
+            pre &= pre - 1;
+            if stripes[i].count.load(Ordering::Relaxed) != 0 {
+                return false;
+            }
+        }
+        if l.val()
+            .compare_exchange(
+                WRLOCK_SHARDED_BIT,
+                WRLOCK_SHARDED_BIT | WRLOCK_WRITER_BIT,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        return try_take_sharded_stripes(l);
+    }
+    l.val()
+        .compare_exchange(0, WRLOCK_WRITER_BIT, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
 }
 
 /// Take it for writing if it is free. False if it is not.
@@ -331,20 +686,40 @@ pub fn write_trylock_at(l: &wrlock_t, file: &'static core::ffi::CStr, line: u32)
     true
 }
 
+#[cold]
+#[inline(never)]
+fn unlock_sharded_stripes(l: &wrlock_t, mut mask: u32) {
+    let stripes = l.stripes();
+    while mask != 0 {
+        let i = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        stripes[i].count.fetch_and(!WRLOCK_WRITER_BIT, Ordering::Release);
+    }
+    l.locked_mask().store(0, Ordering::Relaxed);
+    // Order all cleared stripe writer bits before `write_unlock`'s SeqCst load
+    // of `sleepers`, pairing with `park_while_stripe_written`.
+    fence(Ordering::SeqCst);
+}
+
 /// Give the write side back.
 ///
 /// # Safety
 /// This thread holds `l` for writing.
+#[inline]
 pub unsafe fn write_unlock(l: &wrlock_t) {
     l.set_writer(None);
-    let was = l.val().swap(0, Ordering::SeqCst);
-    debug_assert_eq!(was, -1, "a write unlock of a lock no writer holds");
-    // See `park_while_written` for why this read cannot miss a sleeper.
-    if l.sleepers().load(Ordering::SeqCst) != 0 {
-        let (park, wake) = l.parking();
-        let _held = park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        wake.notify_all();
+    let mask = l.locked_mask().load(Ordering::Relaxed);
+    if mask != 0 {
+        unlock_sharded_stripes(l, mask);
+    } else if l.mode().load(Ordering::Relaxed) == WRLOCK_MODE_PROMOTING {
+        // Complete pending promotion while zero readers hold `val`, setting
+        // `WRLOCK_SHARDED_BIT` in `val` before releasing `WRLOCK_WRITER_BIT`.
+        l.val().fetch_or(WRLOCK_SHARDED_BIT, Ordering::Relaxed);
+        l.mode().store(WRLOCK_MODE_SHARDED, Ordering::SeqCst);
     }
+    let was = l.val().fetch_and(!WRLOCK_WRITER_BIT, Ordering::SeqCst);
+    debug_assert!(was & WRLOCK_WRITER_BIT != 0, "a write unlock of a lock no writer holds");
+    notify_sleepers(l);
 }
 
 /// `write_wrlock!(l)` — take `l` for writing, recording this call site.

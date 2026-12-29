@@ -48,10 +48,33 @@ POINTER_NEWTYPES = ("Mount", "Task", "Fd", "Sock", "Handle")
 
 FN = re.compile(
     r"(?P<doc>(?:^[ \t]*(?:///[^\n]*|//![^\n]*|#\[[^\n]*)\n)*)"
-    r"^(?P<vis>[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?)unsafe[ \t]+(?:extern \"C\"[ \t]+)?fn[ \t]+"
-    r"(?P<name>\w+)[ \t]*(?:<[^>]*>)?[ \t]*\((?P<params>[^)]*)\)",
+    r"^(?P<vis>[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?)(?:const[ \t]+)?unsafe[ \t]+"
+    r'(?:extern[ \t]+"[^"]+"[ \t]+)?fn[ \t]+'
+    r"(?P<name>\w+)[ \t]*(?:<[^>]*>)?[ \t]*\(",
     re.M,
 )
+
+
+def params_after(src, open_paren):
+    """Extract parameter list inside balanced `(...)`, skipping comments."""
+    depth, j, n = 0, open_paren, len(src)
+    while j < n:
+        if src.startswith("//", j):
+            nl = src.find("\n", j + 2)
+            j = n if nl < 0 else nl + 1
+            continue
+        if src.startswith("/*", j):
+            end = src.find("*/", j + 2)
+            j = n if end < 0 else end + 2
+            continue
+        if src[j] == "(":
+            depth += 1
+        elif src[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return src[open_paren + 1 : j], j + 1
+        j += 1
+    return src[open_paren + 1 :], n
 
 
 def body_after(src, at):
@@ -77,7 +100,7 @@ def main():
         src = path.read_text(errors="ignore")
         for m in FN.finditer(src):
             total += 1
-            params = m.group("params")
+            params, params_end = params_after(src, m.end() - 1)
             if "*const" in params or "*mut" in params:
                 continue
             if any(re.search(rf":\s*&?{t}\b", params) for t in POINTER_NEWTYPES):
@@ -85,7 +108,7 @@ def main():
             doc = m.group("doc")
             if "# Safety" in doc:
                 continue
-            body = body_after(src, m.end())
+            body = body_after(src, params_end)
             # `unsafe {`, `unsafe impl`, `unsafe fn` nested, or a `.cast()`
             # onto a call that is one -- the first is what the lint guarantees.
             if re.search(r"\bunsafe\b", body):

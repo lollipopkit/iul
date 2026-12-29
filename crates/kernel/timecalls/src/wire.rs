@@ -7,9 +7,7 @@ use usercopy::GuestMem;
 
 /// `struct timespec_`: `{ i64 sec; i64 nsec; }`.
 pub(super) fn put_timespec(addr: u64, sec: i64, nsec: i64) -> Result<(), Errno> {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&sec.to_le_bytes());
-    b[8..].copy_from_slice(&nsec.to_le_bytes());
+    let b = util_timeabi::encode_timespec(sec, nsec);
     if GuestMem.write(addr, &b) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -21,10 +19,7 @@ pub(super) fn get_timespec(addr: u64) -> Result<(i64, i64), Errno> {
     if GuestMem.read(addr, &mut b) != 0 {
         return Err(Errno::EFAULT);
     }
-    Ok((
-        i64::from_le_bytes(b[..8].try_into().unwrap()),
-        i64::from_le_bytes(b[8..].try_into().unwrap()),
-    ))
+    Ok(util_timeabi::decode_timespec(&b))
 }
 
 /// `struct timeval_`: the same shape, microseconds.

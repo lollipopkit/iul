@@ -1654,7 +1654,6 @@ dependencies = [
  "kernel-pids",
  "kernel-signalcalls",
  "kernel-taskview",
- "kernel-usercopy",
  "util-errno",
  "util-strace",
 ]

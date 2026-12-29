@@ -128,9 +128,80 @@ pub unsafe fn cas128(
     }
 }
 
+/// Load a 16-byte aligned pair with Acquire ordering without writing to memory.
+///
+/// Use this for read-only or CoW pages where no concurrent guest store can
+/// mutate the underlying host bytes. On writable pages where concurrent
+/// 128-bit stores may race, use [`load128_rw`] so ARMv8.0-A hosts without
+/// `FEAT_LSE2` validate pair atomicity with an exclusive store.
+///
+/// # Safety
+/// `ptr` must be readable, 16-byte aligned, and not straddle a page.
+#[inline]
+pub unsafe fn load128(ptr: *const u8) -> (u64, u64) {
+    let lo: u64;
+    let hi: u64;
+    // SAFETY: caller guarantees 16-byte aligned readable memory; `in(reg)` and
+    // two `out(reg)` operands ensure `lo` and `hi` are distinct registers.
+    unsafe {
+        core::arch::asm!(
+            "ldaxp {lo}, {hi}, [{ptr}]",
+            "clrex",
+            ptr = in(reg) ptr,
+            lo = out(reg) lo,
+            hi = out(reg) hi,
+            options(nostack),
+        );
+    }
+    (lo, hi)
+}
+
+/// Load a 16-byte aligned writable pair with guaranteed 128-bit single-copy
+/// atomicity and Acquire ordering on both ARMv8.4-A (`FEAT_LSE2`) and earlier
+/// ARMv8 CPUs.
+///
+/// Rust does not expose a `target_feature = "lse2"` cfg; `rcpc2` is part of
+/// ARMv8.4-A alongside `FEAT_LSE2` (present on Apple M1+ macOS/iOS-sim, absent
+/// on Apple A9–A12 and ARMv8.1–8.3 `+lse` CPUs), and requiring `lse` as well
+/// keeps `tools/cas128-no-lse.sh` (`-C target-feature=-lse`) exercising the
+/// `ldaxp`/`stlxp` fallback arm.
+///
+/// # Safety
+/// `ptr` must be readable and writable, 16-byte aligned, and not straddle a page.
+#[inline]
+pub unsafe fn load128_rw(ptr: *mut u8) -> (u64, u64) {
+    #[cfg(all(target_feature = "lse", target_feature = "rcpc2"))]
+    {
+        // SAFETY: caller guarantees 16-byte aligned readable/writable memory.
+        unsafe { load128(ptr) }
+    }
+    #[cfg(not(all(target_feature = "lse", target_feature = "rcpc2")))]
+    {
+        let mut lo: u64;
+        let mut hi: u64;
+        // SAFETY: caller guarantees 16-byte aligned writable memory; writing
+        // back the loaded pair validates that both halves came from a single
+        // coherent state on ARMv8.0-A.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "ldaxp {lo}, {hi}, [{ptr}]",
+                "stlxp {st:w}, {lo}, {hi}, [{ptr}]",
+                "cbnz {st:w}, 2b",
+                ptr = in(reg) ptr,
+                lo = out(reg) lo,
+                hi = out(reg) hi,
+                st = out(reg) _,
+                options(nostack),
+            );
+        }
+        (lo, hi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cas128;
+    use super::{cas128, load128, load128_rw};
 
     /// 16-byte aligned storage, which is the precondition `cas128` is given.
     #[repr(align(16))]
@@ -242,5 +313,67 @@ mod tests {
             final_pair.0[1] > 0,
             "no writer made progress; the test proved nothing"
         );
+    }
+
+    #[test]
+    fn load128_reads_readonly_and_never_tears_under_contention() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Read-only static pair: `load128` must never write to memory.
+        static CONST_PAIR: Pair = Pair([0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00]);
+        let got = unsafe { load128(CONST_PAIR.0.as_ptr().cast::<u8>()) };
+        assert_eq!(got, (0x1122_3344_5566_7788, 0x99aa_bbcc_ddee_ff00));
+
+        #[repr(align(16))]
+        struct Shared([u64; 2]);
+        struct Cell(std::cell::UnsafeCell<Shared>);
+        unsafe impl Sync for Cell {}
+
+        let cell = Arc::new(Cell(std::cell::UnsafeCell::new(Shared([0, 0]))));
+        let stop = Arc::new(AtomicBool::new(false));
+        let torn = Arc::new(AtomicBool::new(false));
+
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let cell = Arc::clone(&cell);
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let ptr = cell.0.get().cast::<u8>();
+                    while !stop.load(Ordering::Relaxed) {
+                        let (lo, hi) = unsafe { load128_rw(ptr) };
+                        let next = hi.wrapping_add(1);
+                        unsafe { cas128(ptr, lo, hi, next.wrapping_mul(3), next) };
+                    }
+                })
+            })
+            .collect();
+
+        let reader = {
+            let cell = Arc::clone(&cell);
+            let stop = Arc::clone(&stop);
+            let torn = Arc::clone(&torn);
+            std::thread::spawn(move || {
+                let ptr = cell.0.get().cast::<u8>();
+                while !stop.load(Ordering::Relaxed) {
+                    let (lo, hi) = unsafe { load128_rw(ptr) };
+                    if lo != hi.wrapping_mul(3) {
+                        torn.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().unwrap();
+        }
+        reader.join().unwrap();
+
+        assert!(!torn.load(Ordering::Relaxed), "load128 observed a torn pair");
+        let final_pair = unsafe { &*cell.0.get() };
+        assert!(final_pair.0[1] > 0);
     }
 }

@@ -130,6 +130,14 @@ pub trait Expire: Send + Sync {
     /// `count` expirations, at least one. More than one is a periodic timer
     /// whose interval went by several times since it was last served.
     fn expired(&self, count: u64);
+
+    /// Generation-tagged variant of [`Expire::expired`]. `armed` is the
+    /// monotonic arming generation returned by [`timer_set_gen`] for the
+    /// deadline that just expired, allowing callers (like `timerfd`) to drop
+    /// stale callbacks that raced with a re-arm.
+    fn expired_gen(&self, count: u64, _armed: u64) {
+        self.expired(count);
+    }
 }
 
 /// A timer that has expired: its id, the arming that did, and how often.
@@ -335,7 +343,7 @@ fn service_thread() {
             drop(g);
             // The target runs with nothing of ours held, so it may take
             // whatever locks it likes and may call back in here.
-            target.expired(count);
+            target.expired_gen(count, armed);
             // **Dropped before the lock is retaken**, because this clone can be
             // the last reference: `free` removes the map's entry, and for
             // `crates/kernel/posixtimers` the retiring slot keeps none of its
@@ -424,9 +432,10 @@ pub fn timer_free(id: u64) {
     }
 }
 
-/// Arm, re-arm or disarm. `oldspec` gets what was there when requested.
-pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
-    let old = with(|svc| {
+/// Arm, re-arm or disarm, returning the new monotonic arming generation.
+/// `oldspec` gets what was there when requested.
+pub fn timer_set_gen(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> Result<u64, i32> {
+    let res = with(|svc| {
         let arming = !spec.value.is_zero();
         if !ensure_started(svc) && arming {
             return Err(-11);
@@ -441,21 +450,27 @@ pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
             interval: t.interval,
         };
         t.armed += 1;
+        let generation = t.armed;
         t.rested = Timespec { sec: i64::MIN, nsec: 0 };
         t.end = n.add(spec.value);
         t.interval = spec.interval;
         t.active = arming;
-        Ok(was)
+        Ok((was, generation))
     });
-    let was = match old {
-        Ok(was) => was,
-        Err(e) => return e,
-    };
+    let (was, generation) = res?;
     if let Some(oldspec) = oldspec {
         *oldspec = was;
     }
     WAKE.notify_all();
-    0
+    Ok(generation)
+}
+
+/// Arm, re-arm or disarm. `oldspec` gets what was there when requested.
+pub fn timer_set(id: u64, spec: Spec, oldspec: Option<&mut Spec>) -> i32 {
+    match timer_set_gen(id, spec, oldspec) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
 }
 
 /// What is left to run, without disturbing it.

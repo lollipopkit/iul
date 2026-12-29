@@ -43,8 +43,14 @@ pub(crate) fn fd_new(
         // Everything about the other end is crates/fs/unixpeer, keyed by this
         // handle. The credentials are the *effective* ids, as Linux's
         // init_peercred takes them.
+        ffi::set_socket_close_hook(unixpeer::collect_cycles_if_queued);
         let cred = caller_cred();
-        let handle = unixpeer::with_table(|t| t.open(cred)).unwrap_or(0);
+        let handle = unixpeer::with_table(|t| {
+            let h = t.open(cred)?;
+            t.bind_fd(h, &owned);
+            Some(h)
+        })
+        .unwrap_or(0);
         if handle == 0 {
             // `owned` goes, which runs `sock_close` and closes `host`.
             return None;
@@ -121,23 +127,24 @@ pub fn sys_socket(domain: c_uint, ty: c_uint, protocol: c_uint) -> Result<c_int,
         return netlink_socket(ty, protocol);
     }
     let (real_domain, real_type, mut real_protocol) = to_real(domain, ty, protocol)?;
+    let bare_ty = ty & SOCKET_TYPE_MASK;
     // `inet_create` and `inet6_create`: a raw socket is CAP_NET_RAW's, once
     // the family and type are known to exist. The host would make one for a
     // root host user and refuse it to anyone else, whoever the guest is.
-    if ty & 0xf == guest::SOCK_RAW
+    if bare_ty == guest::SOCK_RAW
         && matches!(domain, guest::PF_INET | guest::PF_INET6)
         && !taskview::capable(taskview::caps::CAP_NET_RAW)
     {
         return Err(Errno::EPERM);
     }
     // this hack makes mtr work
-    if ty == guest::SOCK_RAW && protocol == libc::IPPROTO_RAW {
+    if bare_ty == guest::SOCK_RAW && protocol == libc::IPPROTO_RAW {
         real_protocol = libc::IPPROTO_ICMP;
     }
 
     let host = host::socket(real_domain, real_type, real_protocol).map_err(rx_err)?;
 
-    if domain == guest::PF_INET && ty == guest::SOCK_DGRAM {
+    if domain == guest::PF_INET && bare_ty == guest::SOCK_DGRAM {
         // in some cases, such as ICMP, datagram sockets on mac can default to
         // including the IP header like raw sockets. Best effort: a socket
         // that refuses it is one that never had the header.
