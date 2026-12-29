@@ -27,21 +27,41 @@ struct SelectSets {
     except: Vec<u8>,
 }
 
+const ASKED_READ: u64 = 1 << 61;
+const ASKED_WRITE: u64 = 1 << 62;
+const ASKED_EX: u64 = 1 << 63;
+const FD_MASK: u64 = (1 << 61) - 1;
+
+fn pack_select_info(fd: usize, read: bool, write: bool, except: bool) -> u64 {
+    let mut info = (fd as u64) & FD_MASK;
+    if read {
+        info |= ASKED_READ;
+    }
+    if write {
+        info |= ASKED_WRITE;
+    }
+    if except {
+        info |= ASKED_EX;
+    }
+    info
+}
+
 fn select_callback(c: &mut SelectSets, types: c_int, info: u64) -> c_int {
-    let number = info as usize;
-    if types & SELECT_READ != 0 {
+    let number = (info & FD_MASK) as usize;
+    let mut hits = 0;
+    if info & ASKED_READ != 0 && types & SELECT_READ != 0 {
         bit_set(number, &mut c.read);
+        hits += 1;
     }
-    if types & SELECT_WRITE != 0 {
+    if info & ASKED_WRITE != 0 && types & SELECT_WRITE != 0 {
         bit_set(number, &mut c.write);
+        hits += 1;
     }
-    if types & SELECT_EX != 0 {
+    if info & ASKED_EX != 0 && types & SELECT_EX != 0 {
         bit_set(number, &mut c.except);
+        hits += 1;
     }
-    if types & (SELECT_READ | SELECT_WRITE | SELECT_EX) == 0 {
-        return 0;
-    }
-    1
+    hits
 }
 
 // The RAII wrapper that was here until 2026-09-09 -- a newtype over
@@ -88,14 +108,17 @@ fn select_common(
 
     let mut set = fs_poll::poll_create_transient();
     for i in 0..nfds {
+        let want_read = bit_test(i, &sets.read);
+        let want_write = bit_test(i, &sets.write);
+        let want_ex = bit_test(i, &sets.except);
         let mut events = 0;
-        if bit_test(i, &sets.read) {
+        if want_read {
             events |= SELECT_READ;
         }
-        if bit_test(i, &sets.write) {
+        if want_write {
             events |= SELECT_WRITE;
         }
-        if bit_test(i, &sets.except) {
+        if want_ex {
             events |= SELECT_EX;
         }
         if events == 0 {
@@ -104,7 +127,8 @@ fn select_common(
         let Some(fd) = fs_fdobj::f_get(i as c_int) else {
             return EBADF;
         };
-        fs_poll::poll_add_fd(&mut set, fd.retain(), events, i as u64);
+        let info = pack_select_info(i, want_read, want_write, want_ex);
+        fs_poll::poll_add_fd(&mut set, fd.retain(), events, info);
     }
 
     // Cleared before the wait: what comes back is what became ready, not what
@@ -231,4 +255,41 @@ pub fn sys_pselect(
         r.finish();
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_callback_counts_each_ready_requested_set_and_never_sets_unrequested_ones() {
+        let mut sets = SelectSets {
+            read: vec![0u8; 1],
+            write: vec![0u8; 1],
+            except: vec![0u8; 1],
+        };
+        // fd 3 asked in both read and write, and both are ready -> must count 2.
+        let info_rw = pack_select_info(3, true, true, false);
+        let n = select_callback(&mut sets, POLL_READ | POLL_WRITE, info_rw);
+        assert_eq!(n, 2, "fd ready in both read and write sets must count twice");
+        assert!(bit_test(3, &sets.read));
+        assert!(bit_test(3, &sets.write));
+        assert!(!bit_test(3, &sets.except));
+
+        // fd 4 asked ONLY in write, triggered POLL_ERR | POLL_HUP -> must NOT pollute read.
+        let info_w = pack_select_info(4, false, true, false);
+        let n = select_callback(&mut sets, POLL_ERR | POLL_HUP, info_w);
+        assert_eq!(n, 1, "only the requested write set may be marked and counted");
+        assert!(!bit_test(4, &sets.read), "unrequested read set must stay clear");
+        assert!(bit_test(4, &sets.write));
+        assert!(!bit_test(4, &sets.except));
+
+        // fd 5 asked ONLY in except, triggered POLL_ERR | POLL_HUP -> must mark nothing and count 0.
+        let info_x = pack_select_info(5, false, false, true);
+        let n = select_callback(&mut sets, POLL_ERR | POLL_HUP, info_x);
+        assert_eq!(n, 0, "POLLERR/POLLHUP must not trigger an except-only watch");
+        assert!(!bit_test(5, &sets.read));
+        assert!(!bit_test(5, &sets.write));
+        assert!(!bit_test(5, &sets.except));
+    }
 }
