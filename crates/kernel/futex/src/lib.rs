@@ -22,26 +22,21 @@
 //! wait in this kernel is built on: a signal, or the `SIGKILL` that group exit
 //! delivers, ends it — so the two flags the C polled for do not need polling.
 //!
-//! ## One lock, and a condition per thread
+//! ## 256 sharded buckets, and a condition per thread
 //!
 //! `FUTEX_WAKE` wakes **n** waiters, and which ones is the waker's to say: it
-//! gives those it picked an outcome, under the lock, and notifies the condition
-//! each of them is parked on. A thread that wakes and finds it has **no
-//! outcome** goes back to sleep. (Waiters were removed from the queue until
-//! 2026-11-11; an outcome is what lets `futex_waitv` learn which of its words
-//! woke it and a PI waiter learn it was handed the lock. See `model`.)
+//! gives those it picked an outcome, under the bucket lock, and notifies the
+//! condition each of them is parked on. A thread that wakes and finds it has
+//! **no outcome** goes back to sleep. (Waiters were removed from the queue
+//! until 2026-11-11; an outcome is what lets `futex_waitv` learn which of its
+//! words woke it and a PI waiter learn it was handed the lock. See `model`.)
 //!
-//! That is one lock for every futex in the process, which sounds worse than the
-//! C's 4096 hash buckets and is not: those were all under one global
-//! `futex_lock`, so they bought lookup and no concurrency whatsoever.
-//!
-//! There was one *condition* too until 2026-12-25, so each wake ran every
-//! parked thread in the process: with 256 of them parked on other words, two
-//! threads handing a value back and forth took eighty times as long. A
-//! condition per shard of the table is not the answer to that, because
-//! `FUTEX_REQUEUE` moves a waiter to another address while it is parked and
-//! would leave it on the condition of the shard it came from. The thread's own
-//! moves with it.
+//! Waiters are sharded across 256 independent bucket locks, so concurrent
+//! `FUTEX_WAIT`/`FUTEX_WAKE` calls on distinct words do not serialize on a
+//! single global mutex. Cross-bucket `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE_PI`,
+//! and multi-bucket `futex_waitv` acquire bucket locks in ascending index order
+//! to prevent deadlock, and each thread's own condition variable moves with it
+//! across requeues.
 //!
 //! ## What is not here
 //!

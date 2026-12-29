@@ -871,3 +871,100 @@ fn pi_locking_is_mutual_exclusion_under_contention() {
     assert_eq!(w.0.load(Ordering::SeqCst), 0);
     assert_eq!(t.waiters_on(key(0x1000)), 0);
 }
+
+/// Concurrent bidirectional `requeue(A -> B)` and `requeue(B -> A)` across
+/// distinct buckets must strictly order bucket locks and never deadlock.
+#[test]
+fn concurrent_bidirectional_cross_bucket_requeue_never_deadlocks() {
+    let t = table_();
+    let k1 = key(0x1000);
+    let k2 = key(0x2000);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = TestWord::at(0);
+
+    // Spawn waiters that sleep briefly and get shuffled between k1 and k2.
+    let mut handles = Vec::new();
+    for i in 0..4u64 {
+        let (t, w, stop) = (Arc::clone(&t), Arc::clone(&w), Arc::clone(&stop));
+        handles.push(std::thread::spawn(move || {
+            let k = if i % 2 == 0 { k1 } else { k2 };
+            while !stop.load(Ordering::Relaxed) {
+                let _ = t.wait(
+                    k,
+                    0,
+                    !0,
+                    Some(Instant::now() + Duration::from_millis(5)),
+                    &w.reader(),
+                );
+            }
+        }));
+    }
+
+    // Two opposing requeue threads hammering `k1 -> k2` and `k2 -> k1`.
+    let r1 = {
+        let t = Arc::clone(&t);
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                assert!(t.requeue(k1, k2, 0, 4, None).is_ok());
+                let _ = t.wake(k2, 1, !0);
+            }
+        })
+    };
+    let r2 = {
+        let t = Arc::clone(&t);
+        std::thread::spawn(move || {
+            for _ in 0..500 {
+                assert!(t.requeue(k2, k1, 0, 4, None).is_ok());
+                let _ = t.wake(k1, 1, !0);
+            }
+        })
+    };
+
+    r1.join().unwrap();
+    r2.join().unwrap();
+    stop.store(true, Ordering::Relaxed);
+    let _ = t.wake(k1, 99, !0);
+    let _ = t.wake(k2, 99, !0);
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(t.waiters_on(k1), 0);
+    assert_eq!(t.waiters_on(k2), 0);
+}
+
+/// Chained cross-bucket requeues (`A -> B -> C`) followed by a timeout or wake
+/// must track the waiter to its final bucket and leave zero stale entries.
+#[test]
+fn chained_cross_bucket_requeue_tracks_waiter_cleanly() {
+    let t = table_();
+    let w = TestWord::at(1);
+    let (a, b, c) = (key(0x1000), key(0x2000), key(0x3000));
+
+    // Timeout case after two cross-bucket moves.
+    let waiter = {
+        let (t, w) = (Arc::clone(&t), Arc::clone(&w));
+        std::thread::spawn(move || {
+            t.wait(a, 1, !0, Some(Instant::now() + Duration::from_millis(80)), &w.reader())
+        })
+    };
+    wait_until_parked(&t, a, 1);
+    assert_eq!(t.requeue(a, b, 0, 1, None), Ok(1));
+    assert_eq!(t.requeue(b, c, 0, 1, None), Ok(1));
+    assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c)), (0, 0, 1));
+    assert_eq!(waiter.join().unwrap(), ETIMEDOUT);
+    assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c)), (0, 0, 0));
+
+    // Requeue a multi-bucket `futex_waitv` entry to a new bucket, then wake it there.
+    let waitv = {
+        let t = Arc::clone(&t);
+        std::thread::spawn(move || {
+            t.wait_any(&[entry(0x1000), entry(0x2000)], &|| Ok(()), Some(Instant::now() + Duration::from_secs(10)))
+        })
+    };
+    wait_until_parked(&t, a, 1);
+    assert_eq!(t.requeue(a, c, 0, 1, None), Ok(1));
+    assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c)), (0, 1, 1));
+    assert_eq!(t.wake(c, 1, !0), Ok(1));
+    assert_eq!(waitv.join().unwrap(), Ok(0));
+    assert_eq!((t.waiters_on(a), t.waiters_on(b), t.waiters_on(c)), (0, 0, 0));
+}
