@@ -17,7 +17,6 @@ fs-tty = { path = "../tty" }
 kernel-signaldeliver = { path = "../../kernel/signaldeliver" }
 kernel-ctty = { path = "../../kernel/ctty" }
 kernel-taskview = { path = "../../kernel/taskview" }
-libc.workspace = true
 
 [dev-dependencies]
 # The real signal state, so a test runs the real `wait_for`. It ran

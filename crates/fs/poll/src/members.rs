@@ -139,18 +139,177 @@ impl pollset::Members for Fd {
 }
 
 /// A transient set for `poll()`, `ppoll()`, `select()` or `pselect()`: built,
-/// waited on once, destroyed.
-pub type Set = pollset::PollSet<Fd>;
+/// waited on once, and recycled per thread to avoid per-wait heap allocations.
+pub struct Set(Option<pollset::PollSet<Fd>>);
+
+impl std::ops::Deref for Set {
+    type Target = pollset::PollSet<Fd>;
+    fn deref(&self) -> &pollset::PollSet<Fd> {
+        self.0.as_ref().expect("Set is live until Drop")
+    }
+}
+
+impl std::ops::DerefMut for Set {
+    fn deref_mut(&mut self) -> &mut pollset::PollSet<Fd> {
+        self.0.as_mut().expect("Set is live until Drop")
+    }
+}
+
+thread_local! {
+    static SPARE_SET: std::cell::Cell<Option<pollset::PollSet<Fd>>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for Set {
+    fn drop(&mut self) {
+        if let Some(mut inner) = self.0.take()
+            && inner.reset_for_reuse(4096)
+        {
+            let _ = SPARE_SET.try_with(|slot| {
+                let prev = slot.replace(Some(inner));
+                drop(prev);
+            });
+        }
+    }
+}
 
 /// One, ready to have members added.
 pub fn poll_create_transient() -> Set {
-    Set::new(bits::ERR | bits::HUP)
+    let inner = SPARE_SET
+        .try_with(|slot| slot.take())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| pollset::PollSet::new(bits::ERR | bits::HUP));
+    Set(Some(inner))
 }
 
 /// Register a descriptor; the set keeps the reference `fd` carries.
 pub fn poll_add_fd(set: &mut Set, fd: fs_fdobj::Owned, types: c_int, info: u64) -> c_int {
     let watchers = std::sync::Arc::clone(&fd.poll_watchers);
     set.add(Member::new(fd), watchers, types, info)
+}
+
+/// Fast non-blocking readiness probe for `poll()`/`ppoll()` without building a
+/// `PollSet`, allocating a `Waiter`, or touching any description's `Watchers`
+/// mutex.
+///
+/// When `probe_host` is `false`, host-backed descriptors are not queried via
+/// `poll_now` (caller intends to enter a blocking `PollSet` if no virtual
+/// descriptor is ready, avoiding a redundant host `poll(2)` syscall on small
+/// blocking polls). Returns `true` if any host-backed descriptor was deferred
+/// because `probe_host` was `false`.
+pub fn poll_probe_fast<T: std::ops::Deref<Target = ffi::fd>, P>(
+    fds: &[Option<T>],
+    entries: &mut [P],
+    probe_host: bool,
+    wanted: impl Fn(&P) -> c_int,
+    mut on_ready: impl FnMut(&mut P, c_int),
+) -> bool {
+    const STACK_HOST: usize = 64;
+    const EMPTY_PFD: libc::pollfd = libc::pollfd { fd: -1, events: 0, revents: 0 };
+
+    thread_local! {
+        static HOST_FDS: std::cell::Cell<Vec<libc::pollfd>> = const { std::cell::Cell::new(Vec::new()) };
+        static HOST_IDX: std::cell::Cell<Vec<usize>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+
+    let always = bits::ERR | bits::HUP;
+    // Extra +1 slot gives `poll_now` room for its always-ready sentinel pipe.
+    let mut stack_pfds = [EMPTY_PFD; STACK_HOST + 1];
+    let mut stack_idx = [0usize; STACK_HOST];
+    let mut host_len = 0usize;
+    let mut heap_pfds: Vec<libc::pollfd> = Vec::new();
+    let mut heap_idx: Vec<usize> = Vec::new();
+    let mut using_heap = false;
+    let mut deferred_host = false;
+
+    for (i, (slot, item)) in fds.iter().zip(entries.iter_mut()).enumerate() {
+        let Some(fd) = slot.as_deref() else {
+            continue;
+        };
+        let hfd = member_host_fd(fd);
+        if hfd >= 0 {
+            if !probe_host {
+                deferred_host = true;
+                continue;
+            }
+            let entry = libc::pollfd {
+                fd: hfd,
+                events: member_host_events(fd),
+                revents: 0,
+            };
+            if !using_heap && host_len < STACK_HOST {
+                stack_pfds[host_len] = entry;
+                stack_idx[host_len] = i;
+                host_len += 1;
+            } else {
+                if !using_heap {
+                    heap_pfds = HOST_FDS.with(|c| c.take());
+                    heap_idx = HOST_IDX.with(|c| c.take());
+                    heap_pfds.clear();
+                    heap_idx.clear();
+                    heap_pfds.extend_from_slice(&stack_pfds[..host_len]);
+                    heap_idx.extend_from_slice(&stack_idx[..host_len]);
+                    using_heap = true;
+                }
+                heap_pfds.push(entry);
+                heap_idx.push(i);
+                host_len += 1;
+            }
+        } else {
+            let w = wanted(item);
+            let types = member_poll(fd, w) & (w | always);
+            if types != 0 {
+                on_ready(item, types);
+            }
+        }
+    }
+
+    if host_len == 0 {
+        return deferred_host;
+    }
+
+    let (pfds, idxs): (&mut [libc::pollfd], &[usize]) = if using_heap {
+        // One spare slot for `poll_now`'s sentinel.
+        heap_pfds.push(EMPTY_PFD);
+        (&mut heap_pfds, &heap_idx)
+    } else {
+        (&mut stack_pfds[..=host_len], &stack_idx[..host_len])
+    };
+
+    let host_ok = pollset::poll_now(pfds, host_len) >= 0;
+    for slot in 0..host_len {
+        let i = idxs[slot];
+        let Some(fd) = fds[i].as_deref() else {
+            continue;
+        };
+        let item = &mut entries[i];
+        let w = wanted(item);
+        let mut types = -1;
+        if host_ok {
+            let revents = pfds[slot].revents;
+            types = member_host_fixup(fd, revents, w);
+        }
+        if types < 0 {
+            types = member_poll(fd, w);
+        }
+        types &= w | always;
+        if types != 0 {
+            on_ready(item, types);
+        }
+    }
+
+    if using_heap {
+        const RETAIN_CAP: usize = 4096;
+        if heap_pfds.capacity() <= RETAIN_CAP {
+            heap_pfds.clear();
+            HOST_FDS.with(|c| c.set(heap_pfds));
+        }
+        if heap_idx.capacity() <= RETAIN_CAP {
+            heap_idx.clear();
+            HOST_IDX.with(|c| c.set(heap_idx));
+        }
+    }
+    false
 }
 
 // -------------------------------------------------------------------- epoll

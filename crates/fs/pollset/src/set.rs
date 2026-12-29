@@ -387,6 +387,26 @@ impl<M: Members> PollSet<M> {
         }
         result
     }
+
+    /// Remove every member and reset per-wait state so the backing allocations
+    /// (`members`, `host`, and an unshared `Waiter`) can be reused on this
+    /// thread's next wait. Returns `false` if buffers grew past `max_cap`.
+    pub fn reset_for_reuse(&mut self, max_cap: usize) -> bool {
+        for member in self.members.drain(..) {
+            member.watchers.remove_waiter(&self.waiter);
+        }
+        self.waiter.release();
+        self.active = 0;
+        self.sockets = 0;
+        self.urgent = None;
+        if self.members.capacity() > max_cap || self.host.capacity() > max_cap {
+            return false;
+        }
+        if Arc::strong_count(&self.waiter) > 1 {
+            self.waiter = Waiter::new();
+        }
+        true
+    }
 }
 
 impl<M: Members> Drop for PollSet<M> {

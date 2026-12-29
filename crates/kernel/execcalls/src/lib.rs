@@ -141,11 +141,7 @@ fn do_exec_inner(
             // own thread holding no lock, which is the one shape the plain
             // field read is a data race in.
             taskview::with_current_queue(|queue| queue.force_default(ffi::SIGSEGV_ as c_int));
-            let info = ffi::siginfo_ {
-                sig: ffi::SIGSEGV_ as c_int,
-                code: ffi::SI_KERNEL_ as _,
-                ..Default::default()
-            };
+            let info = ffi::siginfo_::new(ffi::SIGSEGV_ as c_int, ffi::SI_KERNEL_ as _);
             signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGSEGV_ as c_int, info);
             return Err(load::Failed::Fatal(e));
         }
@@ -284,14 +280,11 @@ fn after_exec(path: &CStr, stat: &ffi::statbuf, started: load::Started) {
     if taskview::with_current_ptrace(|p| p.is_traced()) == Some(true) {
         let stopped = signaldeliver::receive::ptrace_exec_event_stop();
         if !stopped {
-            // `mut`, because the two below are union members and a bindgen
-            // union field cannot be named in a struct literal.
-            let mut info = ffi::siginfo_ {
-                code: ffi::SI_USER_ as _,
-                ..Default::default()
-            };
-            info.__bindgen_anon_1.kill.pid = taskview::current_pid();
-            info.__bindgen_anon_1.kill.uid = taskview::with_current_creds(|c| c.uid()).unwrap_or(0);
+            let mut info = ffi::siginfo_::new(0, ffi::SI_USER_ as _);
+            info.set_kill(
+                taskview::current_pid(),
+                taskview::with_current_creds(|c| c.uid()).unwrap_or(0),
+            );
             signaldeliver::send_signal(signaldeliver::Target::Me, ffi::SIGTRAP_ as c_int, info);
         }
     }

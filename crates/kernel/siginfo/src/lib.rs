@@ -67,9 +67,25 @@ pub struct siginfo_ {
     /// reading them at all was undefined behaviour. A field is part of the
     /// value, so every construction and every move carries it.
     pub _pad0: int_t,
-    pub __bindgen_anon_1: siginfo___bindgen_ty_1,
+    /// Private so every `siginfo_` value is constructed via `Default` or
+    /// `from_le_bytes` (initializing all 128 bytes) and mutated only through
+    /// the padding-free setters below.
+    fields: SigInfoFields,
 }
 impl siginfo_ {
+    /// A zeroed `siginfo_` with `si_signo` and `si_code` set and all 112
+    /// payload bytes explicitly initialised to zero.
+    #[inline]
+    pub const fn new(sig: int_t, code: int_t) -> Self {
+        Self {
+            sig,
+            sig_errno: 0,
+            code,
+            _pad0: 0,
+            fields: SigInfoFields { _pad: [0; 112] },
+        }
+    }
+
     /// The guest's 128 bytes, as the struct -- the header's four words and
     /// the union as its padding member, which every other member overlays.
     ///
@@ -88,231 +104,206 @@ impl siginfo_ {
             sig_errno: word(4),
             code: word(8),
             _pad0: word(12),
-            __bindgen_anon_1: siginfo___bindgen_ty_1 { _pad: pad },
+            fields: SigInfoFields { _pad: pad },
         }
+    }
+
+    /// Populate the `_kill` payload (`si_pid`, `si_uid`).
+    #[inline]
+    pub fn set_kill(&mut self, pid: pid_t_, uid: uid_t_) {
+        self.fields.kill = SigInfoKill { pid, uid };
+    }
+
+    /// Populate the `_sigchld` payload (`si_pid`, `si_uid`, `si_status`, `si_utime`, `si_stime`).
+    #[inline]
+    pub fn set_child(
+        &mut self,
+        pid: pid_t_,
+        uid: uid_t_,
+        status: int_t,
+        utime: sqword_t,
+        stime: sqword_t,
+    ) {
+        self.fields.child = SigInfoChild {
+            pid,
+            uid,
+            status,
+            _pad: 0,
+            utime,
+            stime,
+        };
+    }
+
+    /// Populate the `_sigfault` payload (`si_addr`).
+    #[inline]
+    pub fn set_fault_addr(&mut self, addr: addr_t) {
+        self.fields.fault = SigInfoFault { addr };
+    }
+
+    /// Populate the `_timer` payload (`si_tid`, `si_overrun`, `si_value`).
+    #[inline]
+    pub fn set_timer(&mut self, timer: int_t, overrun: int_t, value: addr_t) {
+        self.fields.timer = SigInfoTimer {
+            timer,
+            overrun,
+            value: sigval_ { sv_ptr: value },
+            _private: 0,
+            _pad: 0,
+        };
+    }
+
+    /// Update `si_overrun` in the `_timer` payload.
+    #[inline]
+    pub fn set_timer_overrun(&mut self, overrun: int_t) {
+        self.fields.timer.overrun = overrun;
+    }
+
+    /// Read `si_tid` from the `_timer` payload.
+    #[inline]
+    pub fn timer_id(&self) -> int_t {
+        // SAFETY: `fields` is private and every constructor/setter keeps all
+        // 128 bytes initialised with no implicit padding.
+        unsafe { self.fields.timer.timer }
+    }
+
+    /// Read `si_value.sival_ptr` (offset 24, shared by `_timer` and `_rt`).
+    #[inline]
+    pub fn timer_value_ptr(&self) -> addr_t {
+        // SAFETY: as [`Self::timer_id`].
+        unsafe { self.fields.timer.value.sv_ptr }
     }
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub union siginfo___bindgen_ty_1 {
-    pub kill: siginfo___bindgen_ty_1__bindgen_ty_1,
-    pub child: siginfo___bindgen_ty_1__bindgen_ty_2,
-    pub fault: siginfo___bindgen_ty_1__bindgen_ty_3,
-    pub sigsys: siginfo___bindgen_ty_1__bindgen_ty_4,
-    pub timer: siginfo___bindgen_ty_1__bindgen_ty_5,
+pub union SigInfoFields {
+    pub kill: SigInfoKill,
+    pub child: SigInfoChild,
+    pub fault: SigInfoFault,
+    pub sigsys: SigInfoSys,
+    pub timer: SigInfoTimer,
     pub _pad: [std::ffi::c_char; 112usize],
 }
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct siginfo___bindgen_ty_1__bindgen_ty_1 {
+pub struct SigInfoKill {
     pub pid: pid_t_,
     pub uid: uid_t_,
 }
 const _: () = {
-    assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1__bindgen_ty_1>() == 8,
-        "Size of siginfo___bindgen_ty_1__bindgen_ty_1"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1__bindgen_ty_1>() == 4,
-        "Alignment of siginfo___bindgen_ty_1__bindgen_ty_1"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_1, pid) == 0,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_1::pid"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_1, uid) == 4,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_1::uid"
-    );
+    assert!(std::mem::size_of::<SigInfoKill>() == 8, "Size of SigInfoKill");
+    assert!(std::mem::align_of::<SigInfoKill>() == 4, "Alignment of SigInfoKill");
+    assert!(std::mem::offset_of!(SigInfoKill, pid) == 0, "Offset of SigInfoKill::pid");
+    assert!(std::mem::offset_of!(SigInfoKill, uid) == 4, "Offset of SigInfoKill::uid");
 };
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct siginfo___bindgen_ty_1__bindgen_ty_2 {
+pub struct SigInfoChild {
     pub pid: pid_t_,
     pub uid: uid_t_,
     pub status: int_t,
+    pub _pad: int_t,
     pub utime: sqword_t,
     pub stime: sqword_t,
 }
 const _: () = {
+    assert!(std::mem::size_of::<SigInfoChild>() == 32, "Size of SigInfoChild");
+    assert!(std::mem::align_of::<SigInfoChild>() == 8, "Alignment of SigInfoChild");
+    assert!(std::mem::offset_of!(SigInfoChild, pid) == 0, "Offset of SigInfoChild::pid");
+    assert!(std::mem::offset_of!(SigInfoChild, uid) == 4, "Offset of SigInfoChild::uid");
+    assert!(std::mem::offset_of!(SigInfoChild, status) == 8, "Offset of SigInfoChild::status");
+    assert!(std::mem::offset_of!(SigInfoChild, _pad) == 12, "Offset of SigInfoChild::_pad");
+    assert!(std::mem::offset_of!(SigInfoChild, utime) == 16, "Offset of SigInfoChild::utime");
+    assert!(std::mem::offset_of!(SigInfoChild, stime) == 24, "Offset of SigInfoChild::stime");
     assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1__bindgen_ty_2>() == 32,
-        "Size of siginfo___bindgen_ty_1__bindgen_ty_2"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1__bindgen_ty_2>() == 8,
-        "Alignment of siginfo___bindgen_ty_1__bindgen_ty_2"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_2, pid) == 0,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_2::pid"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_2, uid) == 4,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_2::uid"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_2, status) == 8,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_2::status"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_2, utime) == 16,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_2::utime"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_2, stime) == 24,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_2::stime"
+        std::mem::size_of::<SigInfoChild>()
+            == std::mem::size_of::<pid_t_>()
+                + std::mem::size_of::<uid_t_>()
+                + 2 * std::mem::size_of::<int_t>()
+                + 2 * std::mem::size_of::<sqword_t>(),
+        "SigInfoChild has implicit padding"
     );
 };
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct siginfo___bindgen_ty_1__bindgen_ty_3 {
+pub struct SigInfoFault {
     pub addr: addr_t,
 }
 const _: () = {
-    assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1__bindgen_ty_3>() == 8,
-        "Size of siginfo___bindgen_ty_1__bindgen_ty_3"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1__bindgen_ty_3>() == 8,
-        "Alignment of siginfo___bindgen_ty_1__bindgen_ty_3"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_3, addr) == 0,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_3::addr"
-    );
+    assert!(std::mem::size_of::<SigInfoFault>() == 8, "Size of SigInfoFault");
+    assert!(std::mem::align_of::<SigInfoFault>() == 8, "Alignment of SigInfoFault");
+    assert!(std::mem::offset_of!(SigInfoFault, addr) == 0, "Offset of SigInfoFault::addr");
 };
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
-pub struct siginfo___bindgen_ty_1__bindgen_ty_4 {
+pub struct SigInfoSys {
     pub addr: addr_t,
     pub syscall: int_t,
+    pub _pad: int_t,
 }
 const _: () = {
+    assert!(std::mem::size_of::<SigInfoSys>() == 16, "Size of SigInfoSys");
+    assert!(std::mem::align_of::<SigInfoSys>() == 8, "Alignment of SigInfoSys");
+    assert!(std::mem::offset_of!(SigInfoSys, addr) == 0, "Offset of SigInfoSys::addr");
+    assert!(std::mem::offset_of!(SigInfoSys, syscall) == 8, "Offset of SigInfoSys::syscall");
+    assert!(std::mem::offset_of!(SigInfoSys, _pad) == 12, "Offset of SigInfoSys::_pad");
     assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1__bindgen_ty_4>() == 16,
-        "Size of siginfo___bindgen_ty_1__bindgen_ty_4"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1__bindgen_ty_4>() == 8,
-        "Alignment of siginfo___bindgen_ty_1__bindgen_ty_4"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_4, addr) == 0,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_4::addr"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_4, syscall) == 8,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_4::syscall"
+        std::mem::size_of::<SigInfoSys>()
+            == std::mem::size_of::<addr_t>() + 2 * std::mem::size_of::<int_t>(),
+        "SigInfoSys has implicit padding"
     );
 };
 #[repr(C)]
 #[derive(Default, Copy, Clone)]
-pub struct siginfo___bindgen_ty_1__bindgen_ty_5 {
+pub struct SigInfoTimer {
     pub timer: int_t,
     pub overrun: int_t,
     pub value: sigval_,
     pub _private: int_t,
+    pub _pad: int_t,
 }
 const _: () = {
+    assert!(std::mem::size_of::<SigInfoTimer>() == 24, "Size of SigInfoTimer");
+    assert!(std::mem::align_of::<SigInfoTimer>() == 8, "Alignment of SigInfoTimer");
+    assert!(std::mem::offset_of!(SigInfoTimer, timer) == 0, "Offset of SigInfoTimer::timer");
+    assert!(std::mem::offset_of!(SigInfoTimer, overrun) == 4, "Offset of SigInfoTimer::overrun");
+    assert!(std::mem::offset_of!(SigInfoTimer, value) == 8, "Offset of SigInfoTimer::value");
+    assert!(std::mem::offset_of!(SigInfoTimer, _private) == 16, "Offset of SigInfoTimer::_private");
+    assert!(std::mem::offset_of!(SigInfoTimer, _pad) == 20, "Offset of SigInfoTimer::_pad");
     assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1__bindgen_ty_5>() == 24,
-        "Size of siginfo___bindgen_ty_1__bindgen_ty_5"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1__bindgen_ty_5>() == 8,
-        "Alignment of siginfo___bindgen_ty_1__bindgen_ty_5"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_5, timer) == 0,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_5::timer"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_5, overrun) == 4,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_5::overrun"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_5, value) == 8,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_5::value"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1__bindgen_ty_5, _private) == 16,
-        "Offset of field: siginfo___bindgen_ty_1__bindgen_ty_5::_private"
+        std::mem::size_of::<SigInfoTimer>()
+            == 4 * std::mem::size_of::<int_t>() + std::mem::size_of::<sigval_>(),
+        "SigInfoTimer has implicit padding"
     );
 };
 const _: () = {
-    assert!(
-        std::mem::size_of::<siginfo___bindgen_ty_1>() == 112,
-        "Size of siginfo___bindgen_ty_1"
-    );
-    assert!(
-        std::mem::align_of::<siginfo___bindgen_ty_1>() == 8,
-        "Alignment of siginfo___bindgen_ty_1"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, kill) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::kill"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, child) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::child"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, fault) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::fault"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, sigsys) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::sigsys"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, timer) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::timer"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo___bindgen_ty_1, _pad) == 0,
-        "Offset of field: siginfo___bindgen_ty_1::_pad"
-    );
+    assert!(std::mem::size_of::<SigInfoFields>() == 112, "Size of SigInfoFields");
+    assert!(std::mem::align_of::<SigInfoFields>() == 8, "Alignment of SigInfoFields");
+    assert!(std::mem::offset_of!(SigInfoFields, kill) == 0, "Offset of SigInfoFields::kill");
+    assert!(std::mem::offset_of!(SigInfoFields, child) == 0, "Offset of SigInfoFields::child");
+    assert!(std::mem::offset_of!(SigInfoFields, fault) == 0, "Offset of SigInfoFields::fault");
+    assert!(std::mem::offset_of!(SigInfoFields, sigsys) == 0, "Offset of SigInfoFields::sigsys");
+    assert!(std::mem::offset_of!(SigInfoFields, timer) == 0, "Offset of SigInfoFields::timer");
+    assert!(std::mem::offset_of!(SigInfoFields, _pad) == 0, "Offset of SigInfoFields::_pad");
 };
-impl Default for siginfo___bindgen_ty_1 {
+impl Default for SigInfoFields {
     fn default() -> Self {
         Self { _pad: [0; 112] }
     }
 }
 const _: () = {
     assert!(std::mem::size_of::<siginfo_>() == 128, "Size of siginfo_");
-    assert!(
-        std::mem::align_of::<siginfo_>() == 8,
-        "Alignment of siginfo_"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo_, sig) == 0,
-        "Offset of field: siginfo_::sig"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo_, sig_errno) == 4,
-        "Offset of field: siginfo_::sig_errno"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo_, code) == 8,
-        "Offset of field: siginfo_::code"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo_, _pad0) == 12,
-        "Offset of field: siginfo_::_pad0"
-    );
-    assert!(
-        std::mem::offset_of!(siginfo_, __bindgen_anon_1) == 16,
-        "Offset of field: siginfo_::__bindgen_anon_1"
-    );
+    assert!(std::mem::align_of::<siginfo_>() == 8, "Alignment of siginfo_");
+    assert!(std::mem::offset_of!(siginfo_, sig) == 0, "Offset of siginfo_::sig");
+    assert!(std::mem::offset_of!(siginfo_, sig_errno) == 4, "Offset of siginfo_::sig_errno");
+    assert!(std::mem::offset_of!(siginfo_, code) == 8, "Offset of siginfo_::code");
+    assert!(std::mem::offset_of!(siginfo_, _pad0) == 12, "Offset of siginfo_::_pad0");
+    assert!(std::mem::offset_of!(siginfo_, fields) == 16, "Offset of siginfo_::fields");
     // Every byte is a field's: the sum of the parts is the whole, so there is
     // no padding for a move to leave uninitialised.
     assert!(
         std::mem::size_of::<siginfo_>()
-            == 4 * std::mem::size_of::<int_t>() + std::mem::size_of::<siginfo___bindgen_ty_1>(),
+            == 4 * std::mem::size_of::<int_t>() + std::mem::size_of::<SigInfoFields>(),
         "siginfo_ has padding"
     );
 };

@@ -434,8 +434,7 @@ const TID_LEN: usize = thread_len(&PID_ENTRIES);
 /// Three of the modes are the access policy rather than a default, and each says
 /// why: these entries carry the task's own uid, so a mode that is too generous
 /// hands one user another user's secrets.
-#[unsafe(no_mangle)]
-pub static proc_pid_children: Children<PID_LEN> = Children(PID_ENTRIES);
+static proc_pid_children: Children<PID_LEN> = Children(PID_ENTRIES);
 
 /// The same entries for a thread, the `process_only` ones excepted: Linux's
 /// `tid_base_stuff` is `tgid_base_stuff` without `task`, `map_files` and
@@ -697,8 +696,7 @@ const PID_ENTRIES: [ffi::proc_dir_entry; PID_LEN] = [
 
 /// `/proc/<pid>` itself. The root directory's readdir points every numbered
 /// entry at this one.
-#[unsafe(no_mangle)]
-pub static proc_pid: Entry = Entry(ffi::proc_dir_entry {
+pub(crate) static proc_pid: Entry = Entry(ffi::proc_dir_entry {
     mode: libc::S_IFDIR,
     getname: Some(pid_getname),
     children: Some(proc_pid_children.as_slice()),

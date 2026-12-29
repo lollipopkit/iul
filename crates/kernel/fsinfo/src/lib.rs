@@ -29,7 +29,7 @@
 //! that returned NULL crashed rather than making `fork` answer `ENOMEM` — the
 //! caller has the check and never got to run it.
 
-use std::ffi::{c_uint, c_void};
+use std::ffi::c_uint;
 use std::sync::{Arc, Mutex};
 
 use iul_abi::FdOwned as Owned;
@@ -195,9 +195,9 @@ pub fn fs_info_new() -> Arc<FsInfo> {
 /// holds a count on -- and `fd` is a live `struct fd` carrying a reference the
 /// caller is giving up.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fs_chdir(h: *mut c_void, fd: *mut c_void) {
-    let fd = unsafe { Owned::from_raw(fd.cast()) };
-    unsafe { &*h.cast::<FsInfo>() }.chdir(fd);
+pub unsafe extern "C" fn fs_chdir(h: *mut FsInfo, fd: *mut iul_abi::fd) {
+    let fd = unsafe { Owned::from_raw(fd) };
+    unsafe { &*h }.chdir(fd);
 }
 
 /// Replaces the root. **Consumes** the caller's reference to `fd`.
@@ -210,9 +210,9 @@ pub unsafe extern "C" fn fs_chdir(h: *mut c_void, fd: *mut c_void) {
 ///
 /// As [`fs_chdir`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn fs_chroot(h: *mut c_void, fd: *mut c_void) {
-    let fd = unsafe { Owned::from_raw(fd.cast()) };
-    unsafe { &*h.cast::<FsInfo>() }.chroot(fd);
+pub unsafe extern "C" fn fs_chroot(h: *mut FsInfo, fd: *mut iul_abi::fd) {
+    let fd = unsafe { Owned::from_raw(fd) };
+    unsafe { &*h }.chroot(fd);
 }
 
 /// A machine-absolute path -- what `generic_getpath` answers -- as the task

@@ -10,43 +10,6 @@ use crate::{ ensure_inode, fakefs_fdops_get, ffi, is_under_bind_mount,
 
 use guest_errno::Errno;
 
-/// The guest open flags this reads, from `kernel/fs.h`.
-mod oflags {
-    pub const WRONLY: c_int = 1 << 0;
-    pub const RDWR: c_int = 1 << 1;
-    pub const CREAT: c_int = 1 << 6;
-    pub const EXCL: c_int = 1 << 7;
-    pub const TRUNC: c_int = 1 << 9;
-    pub const APPEND: c_int = 1 << 10;
-    pub const NONBLOCK: c_int = 1 << 11;
-    pub const NOFOLLOW: c_int = 1 << 15;
-    use std::ffi::c_int;
-
-    /// Every flag that means the caller intends to change the file.
-    pub const WRITING: c_int = WRONLY | RDWR | CREAT | TRUNC | APPEND;
-}
-
-/// The guest's open flags as the host's, and `O_CLOEXEC`, for the reason
-/// `realfs::flags` has.
-fn host_open_flags(flags: c_int) -> c_int {
-    let mut out = libc::O_CLOEXEC;
-    for (guest, host) in [
-        (oflags::WRONLY, libc::O_WRONLY),
-        (oflags::RDWR, libc::O_RDWR),
-        (oflags::CREAT, libc::O_CREAT),
-        (oflags::EXCL, libc::O_EXCL),
-        (oflags::TRUNC, libc::O_TRUNC),
-        (oflags::APPEND, libc::O_APPEND),
-        (oflags::NONBLOCK, libc::O_NONBLOCK),
-        (oflags::NOFOLLOW, libc::O_NOFOLLOW),
-    ] {
-        if flags & guest != 0 {
-            out |= host;
-        }
-    }
-    out
-}
-
 /// # Safety
 ///
 /// `mount` is live with a `fakefs` database and `path` is NUL-terminated.
@@ -56,11 +19,13 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     mode: c_int,
 ) -> Result<Box<ffi::fd>, Errno> {
     let path_c = path;
+    let uflags = flags as u32;
+    let writing = realfs::flags::may_modify(uflags);
 
     // A write-intent open under a read-only bind mount is refused here rather
     // than by the mode bits: the guest runs as root and bypasses the DAC
     // check, so the 0555 on the mount directory blocks nothing.
-    if flags & oflags::WRITING != 0 && is_under_readonly_bind_mount(mount, path_c) {
+    if writing && is_under_readonly_bind_mount(mount, path_c) {
         return Err(Errno::EROFS);
     }
 
@@ -74,7 +39,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             let host_fd = realfs::retrying(|| {
                 rustix::fs::open(
                     host.as_slice(),
-                    rustix::fs::OFlags::from_bits_retain(host_open_flags(flags) as _),
+                    rustix::fs::OFlags::from_bits_retain(realfs::flags::to_host(uflags) as _),
                     rustix::fs::Mode::from_raw_mode(0o666),
                 )
             })
@@ -83,7 +48,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             // recorded has to be recorded here -- without it the bind-mount
             // fast path was the one way to open a file whose later writes
             // produced no events.
-            if flags & oflags::WRITING != 0 {
+            if writing {
                 record_write(path_c);
             }
             let mut fd = Box::new({
@@ -98,7 +63,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             fd.change_path = Some(path.to_owned());
             fd
         }
-        None if flags & oflags::CREAT != 0 => {
+        None if uflags & ffi::O_CREAT_ != 0 => {
             // Fast path for `O_CREAT` without `O_EXCL`: try opening an existing
             // host file outside `db.write()` so common opens stay lock-free and
             // opening an existing FIFO never blocks while holding the DB lock.
@@ -108,9 +73,11 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
             // with respect to concurrent openers and stale rows are replaced
             // without clobbering another opener's newly published row.
             let mut opened = None;
+            let o_creat = ffi::O_CREAT_ as c_int;
+            let o_excl = ffi::O_EXCL_ as c_int;
             for attempt in 0..4 {
-                if flags & oflags::EXCL == 0 {
-                    match realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666) {
+                if uflags & ffi::O_EXCL_ == 0 {
+                    match realfs::realfs_open_at(mount, path, flags & !o_creat, 0o666) {
                         Ok(fd) => {
                             opened = Some(fd);
                             break;
@@ -124,7 +91,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                     tx.rollback();
                     return Err(Errno::EIO);
                 }
-                match realfs::realfs_open_at(mount, path, flags | oflags::EXCL, 0o666) {
+                match realfs::realfs_open_at(mount, path, flags | o_excl, 0o666) {
                     Ok(mut fd) => {
                         let existing = tx.path_stat(path_c.to_bytes());
                         if !tx.sound() {
@@ -158,14 +125,14 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
                         fd.ops = fakefs_fdops_get();
                         return Ok(fd);
                     }
-                    Err(Errno::EEXIST) if flags & oflags::EXCL == 0 => {
+                    Err(Errno::EEXIST) if uflags & ffi::O_EXCL_ == 0 => {
                         // Another creator won the race before `db.write()`.
                         // Release the DB lock before retrying the non-creating
                         // open (which may block on a FIFO) and reuse the
                         // published row below.
                         tx.rollback();
                         if attempt == 3 {
-                            opened = Some(realfs::realfs_open_at(mount, path, flags & !oflags::CREAT, 0o666)?);
+                            opened = Some(realfs::realfs_open_at(mount, path, flags & !o_creat, 0o666)?);
                             break;
                         }
                     }
@@ -204,7 +171,7 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
         fd.opened_as = Some(path.to_owned());
     }
     let mut inode = known.map_or(0, |(_, inode)| inode);
-    if inode == 0 && flags & oflags::CREAT != 0 {
+    if inode == 0 && uflags & ffi::O_CREAT_ != 0 {
         // Looked up again with the write lock held: two threads that open the
         // same new name both get here, and one file has one row.
         let mut tx = db.write();

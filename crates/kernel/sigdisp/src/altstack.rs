@@ -23,6 +23,7 @@ use super::{MINSIGSTKSZ, SA_ONSTACK, SS_DISABLE, SS_ONSTACK};
 pub struct AltStack {
     stack: u64,
     size: u64,
+    autodisarm: bool,
 }
 
 impl AltStack {
@@ -36,7 +37,7 @@ impl AltStack {
     /// Exclusive at the bottom and inclusive at the top, because a stack grows
     /// down and a freshly switched `sp` is one past the end.
     pub fn contains(&self, sp: u64) -> bool {
-        self.stack != 0 && sp > self.stack && sp <= self.stack + self.size
+        self.stack != 0 && sp > self.stack && sp - self.stack <= self.size
     }
 
     /// Whether a handler with these flags should run on it.
@@ -53,14 +54,28 @@ impl AltStack {
 
     /// What `sigaltstack` reports: the stack, its size and the `ss_flags`.
     pub fn report(&self, sp: u64) -> (u64, u64, u32) {
+        const SS_AUTODISARM: u32 = 1 << 31;
         let mut flags = 0;
         if self.stack == 0 {
             flags |= SS_DISABLE;
+        } else if self.autodisarm {
+            flags |= SS_AUTODISARM;
         }
         if self.contains(sp) {
             flags |= SS_ONSTACK;
         }
         (self.stack, self.size, flags)
+    }
+
+    /// Whether entering a handler on this stack disarms it (`SS_AUTODISARM`).
+    pub fn autodisarm(&self) -> bool {
+        self.autodisarm
+    }
+
+    /// Disarm the alternate stack upon entering a signal handler with
+    /// `SS_AUTODISARM`. `rt_sigreturn` restores it from `ucontext.uc_stack`.
+    pub fn disarm(&mut self) {
+        *self = AltStack::default();
     }
 
     /// `sigaltstack`'s setter. `Err` is a guest errno.
@@ -69,10 +84,22 @@ impl AltStack {
     /// is on that stack, and moving it out from under itself has nowhere to
     /// return to.
     pub fn set(&mut self, stack: u64, size: u64, flags: u32, sp: u64) -> Result<(), c_int> {
+        const SS_AUTODISARM: u32 = 1 << 31;
         if self.contains(sp) {
             return Err(-1); // _EPERM
         }
-        if flags & SS_DISABLE != 0 {
+        let autodisarm = flags & SS_AUTODISARM != 0;
+        let mode = flags & !SS_AUTODISARM;
+        // Linux's `do_sigaltstack` accepts `0`, `SS_ONSTACK` (treated identically
+        // to `0`, and passed back by `rt_sigreturn` for nested frames), and
+        // `SS_DISABLE` (which cannot be combined with `SS_AUTODISARM`).
+        if mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE {
+            return Err(-22); // _EINVAL
+        }
+        if mode == SS_DISABLE {
+            if autodisarm {
+                return Err(-22); // _EINVAL
+            }
             *self = AltStack::default();
             return Ok(());
         }
@@ -81,6 +108,7 @@ impl AltStack {
         }
         self.stack = stack;
         self.size = size;
+        self.autodisarm = autodisarm;
         Ok(())
     }
 

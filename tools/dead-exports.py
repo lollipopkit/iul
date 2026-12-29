@@ -219,7 +219,7 @@ def test_only_files() -> set[Path]:
     """
     out: set[Path] = set()
     pattern = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+(\w+)\s*;")
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts:
             continue
         for m in pattern.finditer(path.read_text(errors="replace")):
@@ -277,7 +277,7 @@ def exported_statics() -> dict[str, str]:
 def _no_mangle(pattern: re.Pattern) -> dict[str, str]:
     found: dict[str, str] = {}
     test_only = test_only_files()
-    for path in sorted(Path("crates").glob("**/*.rs")):
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts or path in test_only:
             continue
         text = blank_comments(path.read_text(errors="replace"))
@@ -412,14 +412,24 @@ def c_declared() -> set[str]:
     return set(out.split())
 
 
+def _stripped_identifiers(*rg_glob_args: str) -> set[str]:
+    """Every lowercase/underscore identifier in matching files, excluding comments and strings."""
+    out = run("rg", "--files", *rg_glob_args, ".")
+    word = re.compile(r"\b[a-z_][a-z0-9_]*\b")
+    names: set[str] = set()
+    for path in out.split():
+        try:
+            text = (ROOT / path).read_text(errors="replace")
+        except OSError:
+            continue
+        names.update(word.findall(strip_comments(text)))
+    return names
+
+
 def assembly_identifiers() -> set[str]:
     """Anything the gadgets name, including through the NAME() macro, and in the header
     of their macros."""
-    out = run(
-        "rg", "-o", "--no-filename", r"\b[a-z_][a-z0-9_]*\b",
-        "--glob", "*.S", "--glob", "gadgets.h", ".",
-    )
-    return set(out.split())
+    return _stripped_identifiers("--glob", "*.S", "--glob", "gadgets.h")
 
 
 def assembly_undefined(defined: set[str]) -> set[str]:
@@ -442,12 +452,15 @@ def assembly_undefined(defined: set[str]) -> set[str]:
 
 
 def rust_table_entries() -> set[str]:
-    """Names inside `Some(...)`, which is how a Rust-built ops table holds one."""
-    out = run(
-        "rg", "-o", "--no-filename", r"Some\((\w+)\)", "-r", "$1",
-        "--glob", "*.rs", "crates",
-    )
-    return set(out.split())
+    """Names inside struct-field `Some(...)`, which is how a Rust-built ops table holds one."""
+    names: set[str] = set()
+    pattern = re.compile(r":\s*Some\((\w+)\)")
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
+        if "target" in path.parts:
+            continue
+        text = blank_comments(path.read_text(errors="replace"))
+        names.update(pattern.findall(text))
+    return names
 
 
 def rust_extern_declared() -> set[str]:
@@ -471,12 +484,16 @@ def rust_extern_declared() -> set[str]:
     this: a hand-written declaration in another crate, which the header had
     been standing in for.
     """
-    out = run(
-        "rg", "-U", "--no-filename", "-o",
-        r'unsafe extern "C" \{[^}]*\}',
-        "--glob", "*.rs", "crates",
-    )
-    return set(re.findall(r"\bfn\s+(\w+)", out))
+    names: set[str] = set()
+    block_re = re.compile(r'unsafe\s+extern\s+"C"\s*\{[^}]*\}')
+    fn_re = re.compile(r"\bfn\s+(\w+)")
+    for path in sorted((ROOT / "crates").glob("**/*.rs")):
+        if "target" in path.parts:
+            continue
+        text = blank_comments(path.read_text(errors="replace"))
+        for block in block_re.findall(text):
+            names.update(fn_re.findall(block))
+    return names
 
 
 #: Exports that only a C header declares and that stay anyway, each with the
@@ -496,21 +513,19 @@ HEADER_ONLY_ALLOWED: dict[str, str] = {
 
 
 def c_source_identifiers() -> set[str]:
-    """Every identifier in a `.c` file, which is three files now."""
-    return set(run(
-        "rg", "-o", "--no-filename", r"\b[a-z_][a-z0-9_]*\b",
+    """Every identifier in a `.c` file (excluding comments and strings)."""
+    return _stripped_identifiers(
         "--glob", "*.c", "--glob", "!crates/**", "--glob", "!tests/guest/**",
-        "--glob", "!kernel/offload_tests/**", ".",
-    ).split())
+        "--glob", "!kernel/offload_tests/**",
+    )
 
 
 def declared_in_headers() -> set[str]:
-    """Every identifier in a `.h` file."""
-    return set(run(
-        "rg", "-o", "--no-filename", r"\b[a-z_][a-z0-9_]*\b",
+    """Every identifier in a `.h` file (excluding comments and strings)."""
+    return _stripped_identifiers(
         "--glob", "*.h", "--glob", "!crates/**", "--glob", "!tests/guest/**",
-        "--glob", "!kernel/offload_tests/**", ".",
-    ).split())
+        "--glob", "!kernel/offload_tests/**",
+    )
 
 
 def embedder_headers() -> set[str]:
@@ -565,7 +580,7 @@ def outside_the_embedder_surface(defined: dict[str, str]) -> dict[str, str]:
         p = ROOT / h
         if p.exists():
             surface_ids |= set(re.findall(r"\b[a-z_][a-z0-9_]*\b",
-                                          p.read_text(errors="replace")))
+                                          strip_comments(p.read_text(errors="replace"))))
     # `c_source_identifiers`, **not** `c_identifiers`: the latter reads `.h`
     # as well, which makes this whole filter vacuous — every export is
     # declared in a header, so "no C names it" would always be false. The

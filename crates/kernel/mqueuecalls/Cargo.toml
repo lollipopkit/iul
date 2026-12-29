@@ -11,7 +11,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 util-errno = { path = "../../util/errno" }
-util-identity = { path = "../../util/identity" }
 util-timeabi = { path = "../../util/timeabi" }
 util-strace = { path = "../../util/strace" }
 kernel-mqueue = { path = "../mqueue" }

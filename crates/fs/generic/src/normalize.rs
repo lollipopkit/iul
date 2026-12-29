@@ -48,6 +48,45 @@ use guest_errno::c_int_::{ENOENT, EXDEV};
 /// `MAX_PATH` plus room for the terminator.
 const PATH_BUF: usize = MAX_PATH + 1;
 
+thread_local! {
+    /// Reusable per-thread path buffers so relative/chroot path resolution does
+    /// not zero 4-8 KiB on the stack on every syscall.
+    static PATH_SCRATCH: std::cell::Cell<Option<Box<[u8; PATH_BUF]>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+struct ScratchPath(Option<Box<[u8; PATH_BUF]>>);
+
+impl ScratchPath {
+    fn take() -> Self {
+        let buf = PATH_SCRATCH
+            .with(|c| c.take())
+            .unwrap_or_else(|| Box::new([0u8; PATH_BUF]));
+        Self(Some(buf))
+    }
+
+    fn as_mut(&mut self) -> &mut [u8; PATH_BUF] {
+        self.0.as_deref_mut().expect("live until Drop")
+    }
+
+    fn terminated(&self) -> &[u8] {
+        let buf = self.0.as_deref().expect("live until Drop");
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        &buf[..len]
+    }
+}
+
+impl Drop for ScratchPath {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            let _ = PATH_SCRATCH.try_with(|c| {
+                let prev = c.take();
+                c.set(prev.or(Some(buf)));
+            });
+        }
+    }
+}
+
 /// Resolve what a guest wrote against this task's working directory, or the
 /// descriptor `at` names, and its root.
 ///
@@ -106,29 +145,33 @@ pub fn resolve_scoped(
         }
     };
 
-    let mut at_path = [0u8; PATH_BUF];
-    let mut root_path = [0u8; PATH_BUF];
-
     // What is wanted after the two are released is not the base but whether
     // there was one, so the question is asked here and the answer outlives the
     // borrow.
     let have_at = at.is_some();
 
-    // Where an absolute symlink target starts from, and the floor `..` cannot
-    // climb past: the task's root -- or the starting directory itself, under
-    // `RESOLVE_IN_ROOT`. An absolute path starts there too, and is not a second
-    // question about it.
-    let mut err = if scope.in_root { 0 } else { root_path_of(&bases, &mut root_path) };
-    if from_root {
-        at_path = root_path;
-    } else if err >= 0
+    // Fast path avoids touching any 4 KiB buffer when the task is at `/` (every
+    // non-chrooted task) and the input is absolute. When `generic_getpath` is
+    // needed (relative paths or chroot), borrow a reusable thread-local buffer
+    // instead of zeroing 8 KiB on the stack per syscall.
+    let mut root_buf: Option<ScratchPath> = None;
+    let mut at_buf: Option<ScratchPath> = None;
+    let mut err = 0;
+
+    if !scope.in_root && bases.root.is_some() && !bases.root_is_top {
+        let mut buf = ScratchPath::take();
+        err = root_path_of(&bases, buf.as_mut());
+        root_buf = Some(buf);
+    }
+    if !from_root
+        && err >= 0
         && let Some(at) = at
     {
-        err = crate::generic_getpath(at, &mut at_path);
+        let mut buf = ScratchPath::take();
+        err = crate::generic_getpath(at, buf.as_mut());
+        at_buf = Some(buf);
     }
-    if scope.in_root {
-        root_path = at_path;
-    }
+
     // Both released here, by going out of scope; `at` borrowed one of them and
     // is dead by now.
     drop(bases);
@@ -136,14 +179,21 @@ pub fn resolve_scoped(
         return Err(err);
     }
 
-    debug_assert!(!have_at || is_normalized(&at_path));
-    debug_assert!(is_normalized(&root_path));
+    let root_slice: &[u8] = if scope.in_root {
+        at_buf.as_ref().map_or(b"".as_slice(), ScratchPath::terminated)
+    } else {
+        root_buf.as_ref().map_or(b"/".as_slice(), ScratchPath::terminated)
+    };
+    let at_slice: Option<&[u8]> = if from_root {
+        have_at.then_some(root_slice)
+    } else {
+        have_at.then(|| at_buf.as_ref().map_or(b"".as_slice(), ScratchPath::terminated))
+    };
 
-    fn terminated(buf: &[u8; PATH_BUF]) -> &[u8] {
-        &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())]
-    }
-    let at = have_at.then(|| terminated(&at_path));
-    let resolved = path::normalize_scoped(at, terminated(&root_path), input, flags, scope)?;
+    debug_assert!(at_slice.is_none_or(is_normalized));
+    debug_assert!(is_normalized(root_slice));
+
+    let resolved = path::normalize_scoped(at_slice, root_slice, input, flags, scope)?;
     debug_assert!(is_normalized(&resolved.path));
     Ok(resolved)
 }

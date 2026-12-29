@@ -162,7 +162,8 @@ fn unbind(guest: &str) -> c_int {
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
-use guest_errno::c_int_::{ENOENT, EROFS};
+const S_IFLNK: u32 = 0o120000;
+use guest_errno::c_int_::{ELOOP, ENOENT, EROFS};
 
 #[test]
 fn stat_and_fstat_agree_over_a_hook_and_a_bind_mount() {
@@ -203,6 +204,8 @@ fn stat_and_fstat_agree_over_a_hook_and_a_bind_mount() {
     std::fs::create_dir_all(bound2.join("doc.txt")).unwrap();
     std::fs::write(host.join("doc.txt"), b"hello").unwrap();
     std::fs::write(bound.join("doc.txt"), b"bound").unwrap();
+    std::os::unix::fs::symlink("doc.txt", bound.join("sym")).unwrap();
+    std::os::unix::fs::symlink("missing", bound.join("dangling")).unwrap();
     for d in [&inside, &ro, &inner] {
         std::fs::write(d.join("doc.txt"), b"").unwrap();
     }
@@ -403,6 +406,22 @@ fn stat_and_fstat_agree_over_a_hook_and_a_bind_mount() {
     let (e, st) = statat("/inside/doc.txt");
     assert_eq!(e, 0);
     assert_eq!(st.mode & S_IFMT, S_IFREG);
+
+    // -- opening a host symlink under a bind mount with O_PATH | O_NOFOLLOW
+    // opens the symlink itself (Darwin O_SYMLINK), while O_NOFOLLOW alone
+    // refuses it with ELOOP.
+    for link in ["/bound/sym", "/bound/dangling"] {
+        let fd = open_flags(link, (ffi::O_PATH_ | ffi::O_NOFOLLOW_) as c_int)
+            .unwrap_or_else(|e| panic!("O_PATH|O_NOFOLLOW on {link} failed: {e}"));
+        let st = fs_fdobj::fd_fstat(&fd).expect("fstat on O_PATH symlink");
+        assert_eq!(st.mode & S_IFMT, S_IFLNK, "{link} should report S_IFLNK");
+        fd.close();
+        assert_eq!(
+            open_flags(link, (ffi::O_RDONLY_ | ffi::O_NOFOLLOW_) as c_int).err(),
+            Some(ELOOP),
+            "O_NOFOLLOW without O_PATH on {link} must fail with ELOOP"
+        );
+    }
 
     // -- the hook is consulted before the `meta.db` table, not instead of
     // it: a path it declines has to keep resolving the ordinary way.

@@ -72,7 +72,7 @@ fn syscall_stop(p: &ffi::ptrace_state) {
     // syscall stop").
     let sig = p.take_resume_signal();
     if sig != 0 {
-        crate::send_signal(Target::Me, sig, SigInfo { sig, ..kernel_info() });
+        crate::send_signal(Target::Me, sig, SigInfo::new(sig, ffi::SI_KERNEL_ as c_int));
     }
 }
 
@@ -210,13 +210,14 @@ fn ptrace_event_stop(event: c_int, option: u32, msg: u64) -> bool {
 /// "no sender" from a comment rather than measured; `ptrace_attach_probe`'s
 /// GETSIGINFO after `PTRACE_INTERRUPT` reads `signo 5 code 0x8005`.
 fn event_info(event: c_int) -> SigInfo {
-    let mut info = SigInfo {
-        sig: ffi::SIGTRAP_ as c_int,
-        code: ffi::SIGTRAP_ as c_int | (event << 8),
-        ..SigInfo::default()
-    };
-    info.__bindgen_anon_1.kill.pid = taskview::current_pid();
-    info.__bindgen_anon_1.kill.uid = taskview::with_current_creds(|c| c.uid()).unwrap_or(0);
+    let mut info = SigInfo::new(
+        ffi::SIGTRAP_ as c_int,
+        ffi::SIGTRAP_ as c_int | (event << 8),
+    );
+    info.set_kill(
+        taskview::current_pid(),
+        taskview::with_current_creds(|c| c.uid()).unwrap_or(0),
+    );
     info
 }
 
@@ -358,7 +359,11 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     // SAFETY: the caller's contract -- this is `task`'s own thread. `None` is
     // a task on its way out, for which each step below is what the adapters
     // it replaced made it: nothing.
-    let p = unsafe { taskview::ptrace_of(task) };
+    let p = if task.is_null() {
+        None
+    } else {
+        unsafe { (*task).ptrace.as_deref() }
+    };
     if let Some(p) = p {
         p.enter_stop(sig, info);
     }
@@ -398,10 +403,7 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     let delivered = if resume == sig {
         *info
     } else {
-        SigInfo {
-            sig: resume,
-            ..kernel_info()
-        }
+        SigInfo::new(resume, ffi::SI_KERNEL_ as c_int)
     };
     // Linux's `ptrace_signal`, after the stop: "If the (new) signal is now
     // blocked, requeue it." A tracee is very often parked with the signal

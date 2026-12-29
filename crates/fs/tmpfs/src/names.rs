@@ -88,15 +88,10 @@ pub(crate) fn tmpfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -
 /// `open(O_CREAT)`: return the existing entry, or make a regular file.
 fn create(root: &Arc<Dirent>, path: &[u8], mode: u32, excl: bool) -> Result<Arc<Dirent>> {
     let (parent, name) = lookup_parent(root, path)?;
-    if let Some(existing) = parent.children().lookup(name) {
-        return if excl { Err(EEXIST) } else { Ok(existing) };
-    }
     let (uid, gid) = current_ids();
-    link_into(
-        &parent,
-        name,
-        Inode::new(S_IFREG | (mode & 0o7777), uid, gid, 0),
-    )
+    link_or_open(&parent, name, excl, || {
+        Inode::new(S_IFREG | (mode & 0o7777), uid, gid, 0)
+    })
 }
 
 pub(crate) fn tmpfs_mkdir(mount: &ffi::mount,

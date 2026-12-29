@@ -49,13 +49,43 @@ pub(super) fn simd_structs(g: &mut Gen, insn: u32, post: bool) -> c_int {
     let per_reg = if q != 0 { 16 } else { 8 };
 
     if interleaved {
-        g.address(rn);
-        let f: emu_tlb::access::SlowFn = if l != 0 {
-            emu_tlb::access::slow_simd_load_interleaved
+        if rt + regs <= 32 {
+            // Inline ARMv8.0-A AdvSIMD LD2-4/ST2-4 gadget when registers do not
+            // wrap around v31. Arrangement index: (size << 1) | q mapped to 0..7
+            // (size=3, q=0 was rejected above).
+            let arr = match (size, q) {
+                (0, 0) => 0, // 8b
+                (0, _) => 1, // 16b
+                (1, 0) => 2, // 4h
+                (1, _) => 3, // 8h
+                (2, 0) => 4, // 2s
+                (2, _) => 5, // 4s
+                _ => 6,      // 2d
+            };
+            const LD: [[Gadget; 7]; 3] = [
+                [gadget_ld2_8b, gadget_ld2_16b, gadget_ld2_4h, gadget_ld2_8h, gadget_ld2_2s, gadget_ld2_4s, gadget_ld2_2d],
+                [gadget_ld3_8b, gadget_ld3_16b, gadget_ld3_4h, gadget_ld3_8h, gadget_ld3_2s, gadget_ld3_4s, gadget_ld3_2d],
+                [gadget_ld4_8b, gadget_ld4_16b, gadget_ld4_4h, gadget_ld4_8h, gadget_ld4_2s, gadget_ld4_4s, gadget_ld4_2d],
+            ];
+            const ST: [[Gadget; 7]; 3] = [
+                [gadget_st2_8b, gadget_st2_16b, gadget_st2_4h, gadget_st2_8h, gadget_st2_2s, gadget_st2_4s, gadget_st2_2d],
+                [gadget_st3_8b, gadget_st3_16b, gadget_st3_4h, gadget_st3_8h, gadget_st3_2s, gadget_st3_4s, gadget_st3_2d],
+                [gadget_st4_8b, gadget_st4_16b, gadget_st4_4h, gadget_st4_8h, gadget_st4_2s, gadget_st4_4s, gadget_st4_2d],
+            ];
+            let table = if l != 0 { &LD } else { &ST };
+            let base = slot::base(rn);
+            g.start(table[(regs - 2) as usize][arr], slot::ops(base, 0, slot::vector(rt) / 2, 0));
+            // `_value` still holds the base address for a post-index writeback.
+            g.left_in_value(Some(base));
         } else {
-            emu_tlb::access::slow_simd_store_interleaved
-        };
-        g.slow_call(f, rt as u64 | ((regs as u64) << 8) | ((size as u64) << 16) | ((q as u64) << 24));
+            g.address(rn);
+            let f: emu_tlb::access::SlowFn = if l != 0 {
+                emu_tlb::access::slow_simd_load_interleaved
+            } else {
+                emu_tlb::access::slow_simd_store_interleaved
+            };
+            g.slow_call(f, rt as u64 | ((regs as u64) << 8) | ((size as u64) << 16) | ((q as u64) << 24));
+        }
     } else {
         let (access, log2) = access(if q != 0 { 0 } else { 3 }, 1, (q << 1) | l);
         for i in 0..regs {

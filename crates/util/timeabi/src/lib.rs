@@ -29,14 +29,8 @@ pub use arithmetic::*;
 
 // ------------------------------------------------------------- C binding
 
-/* `timeabi_absolute_deadline` was here, for `util/sync.c`'s `wait_for`. That is
- * `crates/util/waitfor` as of 2026-09-03 and calls `absolute_deadline` above as
- * ordinary Rust, so the export had no C caller -- and `util/sync.c` was still
- * declaring it, which is what kept `tools/dead-exports.py` from saying so. */
-
-pub fn timeabi_timespec_valid(sec: i64, nsec: i64) -> i32 {
-    timespec_valid(sec, nsec) as i32
-}
+/* `timeabi_absolute_deadline` and `timeabi_timespec_valid` were C shims here;
+ * all callers now use `absolute_deadline` and `timespec_valid` directly. */
 
 #[cfg(test)]
 /// User plus system as nanoseconds, or -1 on overflow.

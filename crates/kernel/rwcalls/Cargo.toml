@@ -20,7 +20,6 @@ fs-generic = { path = "../../fs/generic" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 kernel-v8mute = { path = "../v8mute" }
-libc.workspace = true
 rwabi = { path = "../rwabi" }
 # `NoSigpipe`, which is `RWF_NOSIGNAL`.
 kernel-errno = { path = "../errno" }
@@ -37,3 +36,10 @@ inotify = { path = "../../fs/inotify" }
 # The `POLL_*` bits, which are Rust constants in the crate that owns the
 # readiness model. `fs/poll.h` had them as `#define`s no C read.
 fs-poll = { path = "../../fs/poll" }
+
+[dev-dependencies]
+iul = { path = "../../iul" }
+kernel-boot = { path = "../boot" }
+kernel-mmapcalls = { path = "../mmapcalls" }
+tmpfs = { path = "../../fs/tmpfs" }
+asbestos-gadgets = { path = "../../asbestos/gadgets" }

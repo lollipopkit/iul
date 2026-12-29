@@ -26,10 +26,7 @@ fn record_signo(bytes: &[u8]) -> u32 {
 }
 
 fn queued(sig: i32) -> SigInfo {
-    SigInfo {
-        sig,
-        ..Default::default()
-    }
+    SigInfo::new(sig, 0)
 }
 
 /// An address another thread also uses, always under sighand's lock.

@@ -65,24 +65,16 @@ static WATCH: std::sync::Mutex<(Vec<Hit>, u64)> = std::sync::Mutex::new((Vec::ne
 
 /// The sub-page windows a record must fall in, and the guest `u32` to snapshot
 /// at every hit. Set by [`diag_arm_watchpoint`].
-#[unsafe(no_mangle)]
-pub static g_watch_lo: AtomicU64 = AtomicU64::new(0);
-#[unsafe(no_mangle)]
-pub static g_watch_hi: AtomicU64 = AtomicU64::new(0);
-#[unsafe(no_mangle)]
-pub static g_watch_lo2: AtomicU64 = AtomicU64::new(0);
-#[unsafe(no_mangle)]
-pub static g_watch_hi2: AtomicU64 = AtomicU64::new(0);
-#[unsafe(no_mangle)]
-pub static g_watch_field: AtomicU64 = AtomicU64::new(0);
+static WATCH_LO: AtomicU64 = AtomicU64::new(0);
+static WATCH_HI: AtomicU64 = AtomicU64::new(0);
+static WATCH_LO2: AtomicU64 = AtomicU64::new(0);
+static WATCH_HI2: AtomicU64 = AtomicU64::new(0);
+static WATCH_FIELD: AtomicU64 = AtomicU64::new(0);
 
-/// The page the assembly compares a store against.
+/// The two pages the assembly compares a store against.
 ///
-/// `g_watch_pages[0]` is a shadow copy of it, which is why the two are set
-/// together: the fast path reads the *pair* with one `ldp` and compares both,
-/// so a second watched page costs no extra load.
-#[unsafe(no_mangle)]
-pub static g_watch_page_val: AtomicU64 = AtomicU64::new(0);
+/// The fast path reads the *pair* with one `ldp` and compares both, so a
+/// second watched page costs no extra load.
 #[unsafe(no_mangle)]
 pub static g_watch_pages: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -161,22 +153,17 @@ pub(super) fn dump_stage_trace() {}
 /// could not be tested. The values come from `iul_env` now, masked where they
 /// are parsed.
 ///
-/// The two globals holding the first page are set **together**: the assembly's
-/// store fast path does an `ldp` of `g_watch_pages`, and `g_watch_page_val` is
-/// the copy the C-side checks read, so a divergence arms one and not the other.
-///
 /// Called before any guest thread exists. No longer `unsafe`: the globals are
 /// atomics, so writing them needs no contract from the caller.
 pub fn diag_arm_watchpoint() {
     let w = util_iulenv::watch();
-    g_watch_page_val.store(w.pages[0], Relaxed);
     g_watch_pages[0].store(w.pages[0], Relaxed);
     g_watch_pages[1].store(w.pages[1], Relaxed);
-    g_watch_lo.store(w.lo, Relaxed);
-    g_watch_hi.store(w.hi, Relaxed);
-    g_watch_lo2.store(w.lo2, Relaxed);
-    g_watch_hi2.store(w.hi2, Relaxed);
-    g_watch_field.store(w.field, Relaxed);
+    WATCH_LO.store(w.lo, Relaxed);
+    WATCH_HI.store(w.hi, Relaxed);
+    WATCH_LO2.store(w.lo2, Relaxed);
+    WATCH_HI2.store(w.hi2, Relaxed);
+    WATCH_FIELD.store(w.field, Relaxed);
 }
 
 /// The watched sub-page window, for a reader in another crate.
@@ -186,7 +173,7 @@ pub fn diag_arm_watchpoint() {
 /// every reader spell the type itself. See `CLAUDE.md` on why the graph
 /// matters.
 pub fn watch_window() -> (u64, u64) {
-    (g_watch_lo.load(Relaxed), g_watch_hi.load(Relaxed))
+    (WATCH_LO.load(Relaxed), WATCH_HI.load(Relaxed))
 }
 
 /// The two watched pages. `[0]` is zero when nothing is armed, which is what
@@ -209,7 +196,7 @@ pub fn watch_pages() -> [u64; 2] {
 /// page granularity to keep them.
 fn in_window(hit: &Hit) -> bool {
     let (lo, hi) = watch_window();
-    let (lo2, hi2) = (g_watch_lo2.load(Relaxed), g_watch_hi2.load(Relaxed));
+    let (lo2, hi2) = (WATCH_LO2.load(Relaxed), WATCH_HI2.load(Relaxed));
     hi == 0 || hit.reaches(lo, hi) || hi2 != 0 && hit.reaches(lo2, hi2)
 }
 
@@ -238,7 +225,7 @@ fn record(addr: u64, cpu_pc: u64, from: u8) {
     if !in_window(&Hit { addr, from, ..Hit::default() }) {
         return;
     }
-    let field = match g_watch_field.load(Relaxed) {
+    let field = match WATCH_FIELD.load(Relaxed) {
         0 => 0,
         at => PEEK32.get().map_or(0, |f| unsafe { f(at) }),
     };
@@ -294,7 +281,7 @@ pub unsafe extern "C" fn jit_watch_write_hit(cpu: *const emu_abi::cpu_state, add
     // SAFETY: the caller's contract; only this thread writes them.
     let (pc, regs) = unsafe { ((*cpu).pc, (*cpu).regs) };
     record(addr, pc, 0);
-    let field = g_watch_field.load(Relaxed);
+    let field = WATCH_FIELD.load(Relaxed);
     if field == 0 || !(Hit { addr, from: 0, ..Hit::default() }).reaches(field, field.saturating_add(4)) {
         return;
     }
@@ -409,7 +396,7 @@ mod tests {
     fn jit_watch_write_hit_strips_tag_and_handles_field_boundary() {
         let mut cpu = emu_abi::cpu_state { pc: 0x40_0000, ..Default::default() };
         cpu.regs[0] = 0x1111;
-        g_watch_field.store(0x1010, Relaxed);
+        WATCH_FIELD.store(0x1010, Relaxed);
         *FIELD_REGS.lock().unwrap() = FieldRegs::default();
         // Tagged pointer 16 bytes below watched field still matches a 32-byte store.
         unsafe { jit_watch_write_hit(&raw const cpu, 0xb400_0000_0000_1000, 0) };
@@ -423,9 +410,9 @@ mod tests {
             assert_eq!((f.last_pc, f.last[0]), (0x40_0008, 0x2222));
         }
         // Saturated field near u64::MAX must not overflow or panic.
-        g_watch_field.store(u64::MAX, Relaxed);
+        WATCH_FIELD.store(u64::MAX, Relaxed);
         unsafe { jit_watch_write_hit(&raw const cpu, 0x1000, 0) };
-        g_watch_field.store(0, Relaxed);
+        WATCH_FIELD.store(0, Relaxed);
         *FIELD_REGS.lock().unwrap() = FieldRegs::default();
     }
 }

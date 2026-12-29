@@ -30,11 +30,11 @@ use std::os::fd::BorrowedFd;
 use std::os::raw::{c_char, c_int, c_uint, c_ulong, c_void};
 
 mod dev;
-pub mod dir;
+mod dir;
 mod errno;
 pub mod flags;
 mod io;
-pub mod ioctl;
+mod ioctl;
 pub mod map;
 mod metadata;
 mod ops;
@@ -177,26 +177,7 @@ pub fn realfs_open_at(mount: &ffi::mount,
     flags: c_int,
     mode: c_int,
 ) -> std::result::Result<Box<ffi::fd>, guest_errno::Errno> {
-    let mut host_flags = flags::to_host(flags as u32);
-
-    // `O_PATH | O_NOFOLLOW` names the **symlink itself**, and it is how
-    // Go's `os.Root`, systemd and every container runtime walk a tree
-    // without following a link out of it. The host's `O_NOFOLLOW` refuses
-    // one instead, so this answered `ELOOP` for a call Linux serves.
-    //
-    // Darwin has exactly the right flag for it: `O_SYMLINK` opens the link
-    // rather than its target, and an `fstat` of the result reports
-    // `S_IFLNK`, which is what `crates/fs/generic` needs to type the
-    // descriptor. The comment there said realfs had "no portable way to
-    // ask a host for" this -- true of a portable one and not of the host
-    // this runs on.
-    //
-    // Only together: `O_NOFOLLOW` without `O_PATH` still refuses, which is
-    // Linux's rule and what `fs_probe`'s neighbouring case checks.
-    const O_PATH_NOFOLLOW: u32 = ffi::O_PATH_ | ffi::O_NOFOLLOW_;
-    if flags as u32 & O_PATH_NOFOLLOW == O_PATH_NOFOLLOW {
-        host_flags = (host_flags & !libc::O_NOFOLLOW) | libc::O_SYMLINK;
-    }
+    let host_flags = flags::to_host(flags as u32);
 
     let root = root(mount).map_err(guest_errno::Errno::from_negative_or_eio)?;
     // A FIFO waits here for its other end.
@@ -261,7 +242,7 @@ pub fn realfs_close(fd: &mut ffi::fd) -> c_int {
 /// rather than being a `None` a reader has to chase to a call site. A mount
 /// with nothing of its own to release has nothing to do at `umount`, and there
 /// is no per-inode state for an orphan notification to free.
-pub struct Realfs;
+struct Realfs;
 
 impl ffi::FsOps for Realfs {
     fn name(&self) -> Option<&'static std::ffi::CStr> {
@@ -445,7 +426,7 @@ impl ffi::FdOps for RealfsFd {
     }
 
     fn lseek(&self, fd: &ffi::fd, off: i64, whence: c_int) -> i64 {
-        unsafe { dir::realfs_lseek(fd, off, whence) }
+        dir::realfs_lseek(fd, off, whence)
     }
 
     fn readdir(&self, fd: &ffi::fd) -> std::result::Result<Option<ffi::dir_entry>, c_int> {

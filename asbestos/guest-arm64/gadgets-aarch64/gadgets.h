@@ -68,6 +68,12 @@ _changes .req x27
 _left   .req x26
 #define BLOCKS_PER_ENTRY 1024
 
+// Cached pointers for `chain_to_address` (control.S), loaded once in
+// `fiber_enter` and constant for the whole quantum: callee-saved, so C calls
+// preserve them.
+_bcache .req x24    // &tlb->block_cache[0]
+_invgen .req x25    // frame->invalidate_gen (or NULL in single-step mode)
+
 _addr   .req x7     // the guest's, and stays that through a lookup
 _host   .req x11    // out of one, where the page is in the host,
 _offset .req x8     // and how far into it

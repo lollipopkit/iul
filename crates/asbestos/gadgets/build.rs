@@ -73,11 +73,8 @@ fn main() {
     build.file(vector);
     println!("cargo:rerun-if-changed={}", dir.join("vector.h").display());
     println!("cargo:rerun-if-changed={}", dir.join("gadgets.h").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        root.join("asbestos/guest-arm64/gadgets-generic.h")
-            .display()
-    );
+    println!("cargo:rerun-if-changed={}", root.join("asbestos/gadgets-generic.h").display());
+    println!("cargo:rerun-if-changed={}", root.join("emu/interrupt.h").display());
     // `compile` rather than `try_compile` so a bad flag stops the build here
     // rather than at a link error four crates later.
     build.compile("iul_gadgets");

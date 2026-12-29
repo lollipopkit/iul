@@ -106,10 +106,26 @@ pub(super) fn cas(g: &mut Gen, insn: u32) -> c_int {
     let rs = (insn >> 16) & 0x1f;
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
+    let acquire = insn & 1 << 22 != 0;
+    let release = insn & 1 << 15 != 0;
+
+    // Inline ARMv8.0-A LL/SC fast path for 32/64-bit CAS when `Rs != XZR`
+    // (when `Rs == 31`, expected is `zero` while output is discarded to `sink`).
+    if rs != 31 && (size == 2 || size == 3) {
+        let gadget: Gadget = match (size == 3, acquire && release) {
+            (false, false) => gadget_cas32,
+            (true, false) => gadget_cas64,
+            (false, true) => gadget_cas32_al,
+            (true, true) => gadget_cas64_al,
+        };
+        let imm = (rs | (rt << 8)) as u16;
+        g.op(gadget, slot::base(rn), slot::source(rt), slot::dest(rs), imm);
+        return DECODED;
+    }
 
     g.address(rn);
     let arg = rs as u64 | ((rt as u64) << 8) | ((size as u64) << 16);
-    g.slow_atomic(emu_tlb::access::slow_atomic_cas, arg, insn & 1 << 22 != 0, insn & 1 << 15 != 0);
+    g.slow_atomic(emu_tlb::access::slow_atomic_cas, arg, acquire, release);
     DECODED
 }
 

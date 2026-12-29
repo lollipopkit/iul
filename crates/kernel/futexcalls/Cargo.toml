@@ -15,8 +15,6 @@ kernel-pids = { path = "../pids" }
 kernel-creds = { path = "../creds" }
 util-logline = { path = "../../util/logline" }
 kernel-pagetable = { path = "../../kernel/pagetable" }
-kernel-procattr = { path = "../../kernel/procattr" }
-kernel-proctree = { path = "../../kernel/proctree" }
 # The IUL_* settings as a safe read; see crates/util/iulenv.
 util-iulenv = { path = "../../util/iulenv" }
 kernel-taskview = { path = "../../kernel/taskview" }

@@ -357,14 +357,6 @@ fn device_open(major: c_int, minor: c_int, fd: &mut ffi::fd) -> c_int {
     }
 }
 
-fn ptmx_open(_major: c_int, _minor: c_int, fd: &mut ffi::fd) -> c_int {
-    device_open(
-        ffi::TTY_ALTERNATE_MAJOR as c_int,
-        ffi::DEV_PTMX_MINOR as c_int,
-        fd,
-    )
-}
-
 /// The six descriptor operations a terminal carries, shared by both device
 /// tables. `ioctl_size` is beside `ioctl` because a missing one makes the other
 /// **unreachable**: `fd_ioctl` answers `ENOTTY` for a negative size before it
@@ -412,20 +404,6 @@ impl ffi::FdOps for TtyFd {
 /// might fill in.
 pub static TTY_DEV: ffi::dev_ops = ffi::dev_ops {
     open: Some(device_open),
-    fd: Some(&TTY_FDOPS),
-};
-
-/// `/dev/ptmx` as a device of its own.
-///
-/// **Nothing reads this**, in this workspace or outside it: `/dev/ptmx` is
-/// reached through [`TTY_DEV`]'s `device_open` with `DEV_PTMX_MINOR`. It was
-/// `#[no_mangle] static mut` and the attribute came off with `dev_ops`'s
-/// `#[repr(C)]` — an export that claims a C-visible layout the type no longer
-/// has is worse than no export. Left in place rather than deleted because
-/// whether an out-of-tree embedder registers it is not a fact this repository
-/// holds; `tools/dead-exports.py` is where that question belongs.
-pub static PTMX_DEV: ffi::dev_ops = ffi::dev_ops {
-    open: Some(ptmx_open),
     fd: Some(&TTY_FDOPS),
 };
 

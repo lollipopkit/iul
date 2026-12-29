@@ -14,4 +14,3 @@ crate-type = ["rlib"]
 # *layer*: its closure is 41 crates and contains `kernel-taskview`, which is
 # what stopped `struct task` from naming `FsInfo`.
 kernel-abi = { path = "../abi" }
-libc.workspace = true

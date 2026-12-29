@@ -18,7 +18,6 @@ kernel-proctree = { path = "../../kernel/proctree" }
 util-iulenv = { path = "../../util/iulenv" }
 kernel-grouprusage = { path = "../grouprusage" }
 kernel-taskview = { path = "../../kernel/taskview" }
-libc.workspace = true
 kernel-rlimit = { path = "../rlimit" }
 kernel-schedabi = { path = "../schedabi" }
 kernel-pids = { path = "../pids" }

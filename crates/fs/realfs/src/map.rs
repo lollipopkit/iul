@@ -183,6 +183,11 @@ const POLL_RDHUP: c_int = 1 << 13;
 /// `unsafe` came off on 2026-09-16, with the caller that stopped having a
 /// pointer to give it.
 pub fn realfs_poll_events(fd: &ffi::fd) -> c_int {
+    // Sockets are always readable and writable at the host descriptor level;
+    // skipping `fcntl(F_GETFL)` avoids a host syscall per socket per poll pass.
+    if file_type(fd) == libc::S_IFSOCK as u32 {
+        return (libc::POLLIN | libc::POLLOUT | libc::POLLPRI) as c_int;
+    }
     let access = fd.host().and_then(|host| rustix::fs::fcntl_getfl(host).ok());
     let access = access.map(|flags| flags & OFlags::RWMODE);
     let mut events = libc::POLLPRI;
@@ -203,80 +208,73 @@ pub fn realfs_poll_events(fd: &ffi::fd) -> c_int {
 /// [`realfs_poll`], which re-probes each bit separately.
 ///
 /// **Safe**, for the reason [`realfs_poll_events`] is.
+/// The file type (`S_IFMT` bits) of a descriptor. `generic_openat` populates
+/// `fd.type_` while leaving `fd.stat.mode` at 0; adhoc/pipe/socket fds populate
+/// `fd.stat.mode`.
+pub(crate) fn file_type(fd: &ffi::fd) -> u32 {
+    let ty = (fd.type_ as u32) & libc::S_IFMT as u32;
+    if ty != 0 { ty } else { fd.stat.mode & libc::S_IFMT as u32 }
+}
+
 pub fn realfs_poll_fixup(fd: &ffi::fd, revents: c_int) -> c_int {
     let revents = fd.ops.map_or(revents, |ops| ops.host_revents(fd, revents));
-    {
-        let mut revents = revents as libc::c_short;
-        {
-            // Darwin reports a hung-up descriptor as writable, and the guest
-            // needs to hear that so a write can fail with EPIPE rather than
-            // blocking for ever.
-            // darwin-xnu bsd/kern/sys_generic.c, sys_generic.c:1856.
-            if revents & libc::POLLHUP != 0 {
-                revents |= libc::POLLOUT;
-            }
-            // A pipe can come back with POLLPRI set, which it has no business
-            // having: the guest would take it for out-of-band data.
-            if fs_adhoc::is_adhoc_fd(fd)
-                && fd.stat.mode & libc::S_IFMT as u32 == libc::S_IFIFO as u32
-            {
-                revents &= !libc::POLLPRI;
-            }
-            if revents & libc::POLLNVAL != 0 {
-                return -1;
-            }
-        }
-        // A peer that shut down its writing end is EPOLLRDHUP on Linux, and
-        // *not* EPOLLHUP -- which means the connection is finished in both
-        // directions. Darwin has no POLLRDHUP and reports POLLHUP for the
-        // half-close, so a guest server was told the connection was dead and
-        // stopped writing its reply.
-        //
-        // Synthesised rather than translated, and only for sockets: a pipe
-        // whose writer closed is POLLHUP on Linux too, and adding a bit there
-        // would be inventing one.
-        //
-        // POLLHUP is left in place. A caller that already keys on it behaves
-        // as it did; one that asked for EPOLLRDHUP now hears about the case it
-        // asked about. Reporting the half-close as *only* RDHUP would need to
-        // know whether the local end is also finished, which Darwin does not
-        // say.
-        if revents & libc::POLLHUP != 0
-            && fd.stat.mode & libc::S_IFMT as u32 == libc::S_IFSOCK as u32
-        {
-            {
-                // Darwin uses HUP for both a peer half-close and a full close.
-                // The local socket is still writable after SHUT_WR, which
-                // distinguishes the half-close and matches Linux's RDHUP-only
-                // result. A full close loses POLLOUT and keeps HUP.
-                if fd.host().is_some_and(|host| ready_now(host, libc::POLLOUT) & libc::POLLOUT != 0) {
-                    return (revents as c_int & !(libc::POLLHUP as c_int)) | POLL_RDHUP;
-                }
-            }
-            return revents as c_int | POLL_RDHUP;
-        }
-        if revents & libc::POLLHUP != 0
-            && fd.stat.mode & libc::S_IFMT as u32 == libc::S_IFIFO as u32
-        {
-            // Darwin reports both broken pipe directions as HUP. Linux reports
-            // HUP for the read end and ERR for the write end. F_GETFL carries
-            // the direction for anonymous pipes, so normalize it here for both
-            // transient poll and Rust epoll's synchronous readiness check.
+    let ty = file_type(fd);
+    let mut revents = revents as libc::c_short;
+    if revents & libc::POLLNVAL != 0 {
+        return -1;
+    }
+    // A pipe or FIFO can come back with POLLPRI set on Darwin, which it has no
+    // business having: the guest would take it for out-of-band data.
+    if ty == libc::S_IFIFO as u32 {
+        revents &= !libc::POLLPRI;
+        if revents & libc::POLLHUP != 0 {
+            // Darwin reports both broken pipe/FIFO directions as HUP. Linux
+            // reports HUP (never POLLOUT) for the read end and ERR (plus
+            // POLLOUT when requested) for the write end.
             let host = fd.host();
             let access = host
                 .and_then(|host| rustix::fs::fcntl_getfl(host).ok())
                 .map(|flags| flags & OFlags::RWMODE);
             if access == Some(OFlags::WRONLY) {
-                return (revents as c_int & !(libc::POLLHUP as c_int)) | libc::POLLERR as c_int;
+                return (revents as c_int & !(libc::POLLHUP as c_int))
+                    | libc::POLLERR as c_int
+                    | libc::POLLOUT as c_int;
             }
-            if access == Some(OFlags::RDONLY)
-                && host.and_then(|host| rustix::io::ioctl_fionread(host).ok()) == Some(0)
-            {
-                return libc::POLLHUP as c_int;
+            if access == Some(OFlags::RDONLY) {
+                if host.and_then(|host| rustix::io::ioctl_fionread(host).ok()) == Some(0) {
+                    return libc::POLLHUP as c_int;
+                }
+                return revents as c_int & !(libc::POLLOUT as c_int);
             }
         }
-        revents as c_int
     }
+    // Darwin reports a hung-up descriptor as writable, and the guest needs to
+    // hear that so a write can fail with EPIPE rather than blocking for ever.
+    // darwin-xnu bsd/kern/sys_generic.c, sys_generic.c:1856.
+    if revents & libc::POLLHUP != 0 {
+        revents |= libc::POLLOUT;
+    }
+    // A peer that shut down its writing end is EPOLLRDHUP on Linux, and
+    // *not* EPOLLHUP -- which means the connection is finished in both
+    // directions. Darwin has no POLLRDHUP and reports POLLHUP for the
+    // half-close, so a guest server was told the connection was dead and
+    // stopped writing its reply.
+    //
+    // Synthesised rather than translated, and only for sockets: a pipe
+    // whose writer closed is POLLHUP on Linux too, and adding a bit there
+    // would be inventing one.
+    if revents & libc::POLLHUP != 0 && ty == libc::S_IFSOCK as u32 {
+        // Darwin uses HUP for both a peer half-close and a full close.
+        // The local socket is still writable after SHUT_WR, which
+        // distinguishes the half-close and matches Linux's RDHUP-only
+        // result. A full close loses POLLOUT and keeps HUP.
+        #[cfg(target_vendor = "apple")]
+        if fd.host().is_some_and(|host| ready_now(host, libc::POLLOUT) & libc::POLLOUT != 0) {
+            return (revents as c_int & !(libc::POLLHUP as c_int)) | POLL_RDHUP;
+        }
+        return revents as c_int | POLL_RDHUP;
+    }
+    revents as c_int
 }
 
 pub fn realfs_poll(fd: &ffi::fd) -> c_int {
@@ -367,5 +365,64 @@ mod tests {
         // file's own pages.
         let private = ffi::MMAP_PRIVATE as c_int;
         assert_eq!(host_prot(ffi::P_WRITE as c_int, private), libc::PROT_READ);
+    }
+
+    #[test]
+    fn named_fifo_poll_fixup_matches_linux() {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+
+        let dir = std::env::temp_dir().join(format!("iul-fifo-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("p");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let open_fd = |flags: c_int| {
+            // SAFETY: NUL-terminated path.
+            let raw = unsafe { libc::open(c_fifo.as_ptr(), flags) };
+            assert!(raw >= 0);
+            let mut fd = ffi::fd::default();
+            // generic_openat sets `fd.type_` and leaves `fd.stat.mode` at 0.
+            fd.type_ = libc::S_IFIFO;
+            // SAFETY: freshly opened fd.
+            fd.real_fd = Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) });
+            fd
+        };
+
+        // 1. Write end after reader closes -> POLLERR (and no POLLHUP).
+        let reader = open_fd(libc::O_RDONLY | libc::O_NONBLOCK);
+        let writer = open_fd(libc::O_WRONLY);
+        drop(reader);
+        let fixed_w = realfs_poll_fixup(&writer, libc::POLLHUP as c_int);
+        assert_ne!(fixed_w & libc::POLLERR as c_int, 0, "broken FIFO writer must report POLLERR, got {fixed_w:#x}");
+        assert_eq!(fixed_w & libc::POLLHUP as c_int, 0, "broken FIFO writer must not report POLLHUP, got {fixed_w:#x}");
+        drop(writer);
+
+        // 2. Read end with unread data after writer closes -> POLLIN | POLLHUP (never POLLOUT).
+        let reader = open_fd(libc::O_RDONLY | libc::O_NONBLOCK);
+        let writer = open_fd(libc::O_WRONLY);
+        assert_eq!(rustix::io::write(writer.host().unwrap(), b"hi"), Ok(2));
+        drop(writer);
+        let fixed_r_data = realfs_poll_fixup(&reader, (libc::POLLIN | libc::POLLHUP) as c_int);
+        assert_eq!(
+            fixed_r_data,
+            (libc::POLLIN | libc::POLLHUP) as c_int,
+            "FIFO reader with unread data must report POLLIN|POLLHUP without POLLOUT, got {fixed_r_data:#x}"
+        );
+
+        // 3. Read end empty after writer closes -> POLLHUP alone (never POLLOUT).
+        let mut buf = [0u8; 4];
+        assert_eq!(rustix::io::read(reader.host().unwrap(), &mut buf), Ok(2));
+        let fixed_r_empty = realfs_poll_fixup(&reader, libc::POLLHUP as c_int);
+        assert_eq!(
+            fixed_r_empty,
+            libc::POLLHUP as c_int,
+            "empty FIFO reader at EOF must report POLLHUP alone, got {fixed_r_empty:#x}"
+        );
+        drop(reader);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

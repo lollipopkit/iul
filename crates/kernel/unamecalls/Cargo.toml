@@ -12,7 +12,6 @@ crate-type = ["rlib"]
 [dependencies]
 util-errno = { path = "../../util/errno" }
 kernel-pagetable = { path = "../../kernel/pagetable" }
-libc.workspace = true
 rustix.workspace = true
 kernel-usercopy = { path = "../usercopy" }
 kernel-pids = { path = "../pids" }

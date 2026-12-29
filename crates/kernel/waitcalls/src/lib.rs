@@ -157,7 +157,10 @@ pub fn sys_wait4(
         // not reentrant. `pgid` is atomic for exactly this read.
         (P_PGID, taskview::current_pgid())
     } else {
-        (P_PGID, -id)
+        let Some(pgid) = id.checked_neg() else {
+            return Err(Errno::ESRCH);
+        };
+        (P_PGID, pgid)
     };
 
     let mut info = kernel_sigqueue::SigInfo::default();

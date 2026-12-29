@@ -69,7 +69,7 @@ pub fn retrying<T>(mut call: impl FnMut() -> rustix::io::Result<T>) -> Result<T>
 ///   only on the rare path where a signal is pending.
 ///
 pub fn realfs_interrupted_before_blocking(fd: &ffi::fd, events: c_int) -> bool {
-    let mode = fd.stat.mode & libc::S_IFMT as u32;
+    let mode = crate::map::file_type(fd);
     if mode != libc::S_IFIFO as u32
         && mode != libc::S_IFSOCK as u32
         && mode != libc::S_IFCHR as u32

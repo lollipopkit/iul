@@ -92,82 +92,79 @@ pub(crate) fn realfs_seekdir(fd: &ffi::fd, ptr: c_ulong) {
 }
 
 
-/// # Safety
-/// Called by the VFS with a live descriptor.
-pub unsafe fn realfs_lseek(fd: &ffi::fd, offset: i64, whence: c_int) -> i64 {
-    unsafe {
-        // A directory is positioned in its stream's terms -- entries, which is
-        // what a `d_off` counts -- and never in the host descriptor's, which
-        // the stream shares and reads on from.
-        //
-        // `SEEK_CUR` used to fall through to the host, which for a directory
-        // opened with `opendir` answers a byte offset into the host's own
-        // buffer: `lseek(dirfd, 0, SEEK_CUR)` gave a number that `SEEK_SET`
-        // could not seek back to, so the `telldir`/`seekdir` pair a caller
-        // builds out of the two syscalls did not round-trip. `dir_probe`
-        // measured it.
-        //
-        // A negative `SEEK_SET` used to be passed to `seekdir` and *returned*,
-        // and -1 as an offset is EPERM to a caller. Linux answers EINVAL.
-        if u32::from(fd.type_) & ffi::S_IFMT == ffi::S_IFDIR && stream(fd).is_some() {
-            match whence as u32 {
-                ffi::LSEEK_SET => {
-                    if offset < 0 {
-                        return errno::EINVAL as i64;
-                    }
-                    realfs_seekdir(fd, offset as c_ulong);
-                    return offset;
+pub(crate) fn realfs_lseek(fd: &ffi::fd, offset: i64, whence: c_int) -> i64 {
+    // A directory is positioned in its stream's terms -- entries, which is
+    // what a `d_off` counts -- and never in the host descriptor's, which
+    // the stream shares and reads on from.
+    //
+    // `SEEK_CUR` used to fall through to the host, which for a directory
+    // opened with `opendir` answers a byte offset into the host's own
+    // buffer: `lseek(dirfd, 0, SEEK_CUR)` gave a number that `SEEK_SET`
+    // could not seek back to, so the `telldir`/`seekdir` pair a caller
+    // builds out of the two syscalls did not round-trip. `dir_probe`
+    // measured it.
+    //
+    // A negative `SEEK_SET` used to be passed to `seekdir` and *returned*,
+    // and -1 as an offset is EPERM to a caller. Linux answers EINVAL.
+    if u32::from(fd.type_) & ffi::S_IFMT == ffi::S_IFDIR && stream(fd).is_some() {
+        match whence as u32 {
+            ffi::LSEEK_SET => {
+                if offset < 0 {
+                    return errno::EINVAL as i64;
                 }
-                ffi::LSEEK_CUR => {
-                    let here = realfs_telldir(fd) as i64;
-                    let Some(new) = here.checked_add(offset) else {
-                        return errno::EINVAL as i64;
-                    };
-                    if new < 0 {
-                        return errno::EINVAL as i64;
-                    }
-                    if offset != 0 {
-                        realfs_seekdir(fd, new as c_ulong);
-                    }
-                    return new;
-                }
-                // After the last entry. The offset is not looked at: a caller
-                // that seeks a directory from its end is not asking a question
-                // with a portable answer.
-                ffi::LSEEK_END => {
-                    realfs_seekdir(fd, i64::MAX as c_ulong);
-                    return realfs_telldir(fd) as i64;
-                }
-                // The two data/hole whences are the host's.
-                _ => {}
+                realfs_seekdir(fd, offset as c_ulong);
+                return offset;
             }
+            ffi::LSEEK_CUR => {
+                let here = realfs_telldir(fd) as i64;
+                let Some(new) = here.checked_add(offset) else {
+                    return errno::EINVAL as i64;
+                };
+                if new < 0 {
+                    return errno::EINVAL as i64;
+                }
+                if offset != 0 {
+                    realfs_seekdir(fd, new as c_ulong);
+                }
+                return new;
+            }
+            // After the last entry. The offset is not looked at: a caller
+            // that seeks a directory from its end is not asking a question
+            // with a portable answer.
+            ffi::LSEEK_END => {
+                realfs_seekdir(fd, i64::MAX as c_ulong);
+                return realfs_telldir(fd) as i64;
+            }
+            // The two data/hole whences are the host's.
+            _ => {}
         }
-        // The guest's numbering, not the host's. `SEEK_DATA` and `SEEK_HOLE`
-        // are **swapped** between Linux and Darwin -- 3 and 4 against 4 and 3
-        // -- so passing the guest's number through would answer the opposite
-        // question, reporting a hole where the data is. Nothing about the
-        // types would object; the values are both small integers.
-        let host = match whence as u32 {
-            ffi::LSEEK_SET => libc::SEEK_SET,
-            ffi::LSEEK_CUR => libc::SEEK_CUR,
-            ffi::LSEEK_END => libc::SEEK_END,
-            // `libc`'s, which are Darwin's on every Apple target. They were two
-            // constants written out under `cfg(target_os = "macos")`, with the
-            // Linux numbers for "not macOS" -- which is iOS, so on the product
-            // the two were swapped again.
-            ffi::LSEEK_DATA => libc::SEEK_DATA,
-            ffi::LSEEK_HOLE => libc::SEEK_HOLE,
-            _ => return errno::EINVAL as i64,
-        };
-        // `libc`'s rather than `rustix::fs::seek`: `SeekFrom` takes the offset
-        // unsigned for three of the five, and what the host answers for a
-        // negative one is part of what `seek_probe` records.
-        let Some(real) = fd.host() else {
-            return errno::EBADF as i64;
-        };
-        match ck(libc::lseek(real.as_raw_fd(), offset, host)) {
-            Ok(pos) => pos,
-            Err(e) => e as i64,
-        }
+    }
+    // The guest's numbering, not the host's. `SEEK_DATA` and `SEEK_HOLE`
+    // are **swapped** between Linux and Darwin -- 3 and 4 against 4 and 3
+    // -- so passing the guest's number through would answer the opposite
+    // question, reporting a hole where the data is. Nothing about the
+    // types would object; the values are both small integers.
+    let host = match whence as u32 {
+        ffi::LSEEK_SET => libc::SEEK_SET,
+        ffi::LSEEK_CUR => libc::SEEK_CUR,
+        ffi::LSEEK_END => libc::SEEK_END,
+        // `libc`'s, which are Darwin's on every Apple target. They were two
+        // constants written out under `cfg(target_os = "macos")`, with the
+        // Linux numbers for "not macOS" -- which is iOS, so on the product
+        // the two were swapped again.
+        ffi::LSEEK_DATA => libc::SEEK_DATA,
+        ffi::LSEEK_HOLE => libc::SEEK_HOLE,
+        _ => return errno::EINVAL as i64,
+    };
+    // `libc`'s rather than `rustix::fs::seek`: `SeekFrom` takes the offset
+    // unsigned for three of the five, and what the host answers for a
+    // negative one is part of what `seek_probe` records.
+    let Some(real) = fd.host() else {
+        return errno::EBADF as i64;
+    };
+    // SAFETY: `real` is an open host descriptor owned by `fd`.
+    match ck(unsafe { libc::lseek(real.as_raw_fd(), offset, host) }) {
+        Ok(pos) => pos,
+        Err(e) => e as i64,
     }
 }

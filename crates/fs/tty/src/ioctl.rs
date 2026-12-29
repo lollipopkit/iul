@@ -237,18 +237,12 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
             0
         }
         (TCSETSF, Arg::Termios(new)) => {
-            let settings = tty_.settings_side();
-            {
-                let mut state = settings.lock();
-                state.ldisc.buffer.clear();
-                state.termios = *new;
-            }
-            settings.made_room();
+            apply_termios(tty_, true, |state| state.termios = *new);
             0
         }
         // TCSETSW drains the output first; there is no output buffer here.
         (TCSETS | TCSETSW, Arg::Termios(new)) => {
-            tty_.settings_side().lock().termios = *new;
+            apply_termios(tty_, false, |state| state.termios = *new);
             0
         }
         // The `termios2` forms answer from the same stored settings plus the
@@ -260,17 +254,11 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
             0
         }
         (TCSETSF2, Arg::Termios2(new)) => {
-            let settings = tty_.settings_side();
-            {
-                let mut state = settings.lock();
-                state.ldisc.buffer.clear();
-                state.set_termios2(new);
-            }
-            settings.made_room();
+            apply_termios(tty_, true, |state| state.set_termios2(new));
             0
         }
         (TCSETS2 | TCSETSW2, Arg::Termios2(new)) => {
-            tty_.settings_side().lock().set_termios2(new);
+            apply_termios(tty_, false, |state| state.set_termios2(new));
             0
         }
         (TIOCGWINSZ, Arg::Winsize(out)) => {
@@ -289,6 +277,37 @@ fn dispatch(pids: &PidsHeld, tty_: &Arc<Tty>, cmd: c_int, arg: Arg<'_>) -> c_int
             pty::master_ioctl(tty_, cmd, word)
         }
         _ => tty::ENOTTY,
+    }
+}
+
+/// Update `termios` on the settings side, flushing input when requested and
+/// waking blocked readers / pollers if readability or read-mode settings changed.
+fn apply_termios(tty_: &Arc<Tty>, flush: bool, update: impl FnOnce(&mut tty::State)) {
+    let settings = tty_.settings_side();
+    let (was_readable, now_readable, mode_changed) = {
+        let mut state = settings.lock();
+        let was_readable = state.is_readable();
+        let old_lflags = state.termios.lflags;
+        let old_vmin = state.termios.cc[tty::VMIN];
+        let old_vtime = state.termios.cc[tty::VTIME];
+        if flush {
+            state.ldisc.buffer.clear();
+        }
+        update(&mut state);
+        let now_readable = state.is_readable();
+        let mode_changed = (old_lflags ^ state.termios.lflags) & tty::ICANON != 0
+            || old_vmin != state.termios.cc[tty::VMIN]
+            || old_vtime != state.termios.cc[tty::VTIME];
+        (was_readable, now_readable, mode_changed)
+    };
+    if flush {
+        settings.made_room();
+    }
+    if now_readable || mode_changed {
+        settings.notify_produced();
+    }
+    if now_readable && !was_readable {
+        settings.wake_pollers(tty::POLL_READ);
     }
 }
 

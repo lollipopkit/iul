@@ -51,7 +51,7 @@ use io::{
 };
 use tree::{
     Dirent, Inode, MAX_NAME, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
-    S_IFSOCK, Timespec, link_into, rename as tree_rename, unlink_from,
+    S_IFSOCK, Timespec, link_into, link_or_open, rename as tree_rename, unlink_from,
 };
 
 pub(crate) use xattr_ops::{tmpfs_fxattr, tmpfs_xattr};
@@ -344,10 +344,7 @@ impl ffi::FsOps for Tmpfs {
 }
 
 /// The filesystem. Not in `iul.h` — an embedder mounts tmpfs by name through
-/// `mount(2)`, not by address — but `#[no_mangle]` is kept for now because
-/// removing an export is `tools/dead-exports.py`'s question rather than this
-/// change's.
-#[unsafe(no_mangle)]
+/// `mount(2)`, not by address.
 pub static tmpfs: ffi::FsHandle = ffi::FsHandle(&Tmpfs);
 
 /// tmpfs's descriptor driver: the contents are this crate's own tree, so

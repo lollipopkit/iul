@@ -51,8 +51,3 @@ kernel-syscallrestart = { path = "../syscallrestart" }
 kernel-groupexit = { path = "../groupexit" }
 kernel-vforkhandoff = { path = "../vforkhandoff" }
 kernel-rlimitstate = { path = "../rlimitstate" }
-
-[build-dependencies]
-iul-buildcfg = { path = "../../util/buildcfg" }
-# `struct task` and `struct tgroup` are defined in Rust. See the crate comment
-# for why this exists rather than an accessor per field.

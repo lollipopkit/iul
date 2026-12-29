@@ -27,7 +27,6 @@ kernel-usercopy = { path = "../usercopy" }
 util-timeabi = { path = "../../util/timeabi" }
 kernel-pids = { path = "../pids" }
 util-strace = { path = "../../util/strace" }
-kernel-signalfd = { path = "../signalfd" }
 
 [dev-dependencies]
 # The real signal state, so a test runs the real `wait_for`. It ran

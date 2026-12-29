@@ -17,6 +17,5 @@ fs-adhoc = { path = "../../fs/adhoc" }
 fs-fdobj = { path = "../../fs/fdobj" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
-libc.workspace = true
 kernel-eventfd = { path = "../eventfd" }
 util-strace = { path = "../../util/strace" }

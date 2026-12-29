@@ -548,7 +548,7 @@ impl ffi::FdOps for ProcfsFd {
 /// the default is `_EOPNOTSUPP`: "this filesystem does not support extended
 /// attributes", which is a different answer from the `_EPERM` a namespace rule
 /// gives.
-pub struct Procfs;
+struct Procfs;
 
 impl ffi::FsOps for Procfs {
     fn name(&self) -> Option<&'static std::ffi::CStr> {

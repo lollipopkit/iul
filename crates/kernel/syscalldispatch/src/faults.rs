@@ -314,22 +314,20 @@ pub unsafe fn handle_int_gpf() {
         && page_exists
         && ReadGuard::current().expect("a guest fault is taken in an address space").space().bus_error(addr, write);
 
-    // `mut`: the union member below is bindgen's and cannot be named in a
-    // struct literal.
-    let mut info = ffi::siginfo_ {
+    let mut info = ffi::siginfo_::new(
+        0,
         // Under the read lock, which this read the page table without --
         // as the C did -- while another thread of the process could be
         // mapping or unmapping.
-        code: if align {
+        if align {
             BUS_ADRALN
         } else if bus {
             BUS_ADRERR
         } else {
             ReadGuard::current().expect("a guest fault is taken in an address space").segv_reason(addr)
         },
-        ..Default::default()
-    };
-    info.__bindgen_anon_1.fault.addr = addr;
+    );
+    info.set_fault_addr(addr);
     if env.exec_trace {
         dump_stack(8);
         dump_maps();

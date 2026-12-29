@@ -327,6 +327,7 @@ fn guest_cwd() -> Option<Vec<u8>> {
 }
 
 /// The host directory the calling task's `/` is, `chroot` and all.
+#[cfg(target_os = "macos")]
 pub(super) fn host_root() -> Option<PathBuf> {
     Place::of(b"/").ok()?.host()
 }

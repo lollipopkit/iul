@@ -18,5 +18,5 @@ util-errno = { path = "../../util/errno" }
 # a `kernel` one for a mutex.
 util-synctypes = { path = "../synctypes" }
 util-locks = { path = "../../util/locks" }
-libc = "0.2"
+libc.workspace = true
 util-waitfor = { path = "../../util/waitfor" }

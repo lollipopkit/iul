@@ -1,6 +1,14 @@
-//! Futex identity and wait queue model.
+//! Futex identity and sharded wait queue model.
 //!
-//! # One queue, three kinds of waiter
+//! # 256 sharded buckets
+//!
+//! Independent futex words hash into 256 buckets, each guarded by its own
+//! [`GuestLock<Queue>`]. Operations touching two buckets (`requeue`,
+//! `cmp_requeue_pi`) or multiple buckets (`futex_waitv`) acquire bucket locks
+//! strictly in ascending bucket-index order so concurrent cross-bucket
+//! operations can never deadlock.
+//!
+//! # One queue per bucket, three kinds of waiter
 //!
 //! - a **plain** waiter is `FUTEX_WAIT`, `futex_wait` or `futex_waitv`, parked
 //!   on one or more [`Entry`]s and woken by whichever matches first;
@@ -23,11 +31,6 @@
 //! and `futex_waitv` learns *which* of its words woke it, which removal could
 //! not tell it.
 //!
-//! The condition was one for the whole table until 2026-12-25, so every wake
-//! ran every parked thread in the process to look for an outcome it did not
-//! have. The outcome is still what decides: a notify may arrive late, for a
-//! park that ended by its deadline, and find the thread parked on another word.
-//!
 //! # Priority inheritance is the handoff, not the priority
 //!
 //! This kernel has no priorities to inherit: every guest thread is a host
@@ -42,26 +45,29 @@
 //!
 //! A PI waiter sleeps until somebody hands it the lock, and the only somebody
 //! is the owner. So an owner that exits holding the lock has to say so, which
-//! is [`Table::owner_exited`]: it wakes the oldest PI waiter behind it with
-//! [`Outcome::OwnerGone`], and that waiter takes the lock over in its own
+//! is [`Table::owner_exited`]: it wakes every PI waiter behind it with
+//! [`Outcome::OwnerGone`], and the winner takes the lock over in its own
 //! address space -- the dying thread may not have the waiter's, for a shared
 //! futex.
 //!
 //! The race is the waiter that looked the owner up, found it alive, and
 //! enqueues after the owner's notice went past. The lookup cannot be done under
-//! this lock (it takes `pids_lock`, which the stall diagnostic holds while it
-//! asks this table how many are parked), so the notice bumps an epoch under the
-//! lock, and a waiter that saw a different epoch before its lookup looks again.
+//! a bucket lock (it takes `pids_lock`, which the stall diagnostic holds while
+//! asking this table how many are parked), so the notice bumps `Table::exits`
+//! atomically, and a waiter that saw a different epoch before its lookup looks
+//! again.
 
 use std::ffi::c_int;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use util_guestlock::{GuestGuard, GuestLock, Woke};
 use util_synctypes::cond_t;
 
 use crate::{EAGAIN, EDEADLK, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, ESRCH, ETIMEDOUT};
+
+const NUM_BUCKETS: usize = 256;
 
 /// One address in one address space.
 ///
@@ -100,6 +106,27 @@ impl Key {
     }
 }
 
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+pub(crate) fn bucket_index(key: Key) -> usize {
+    let h = match key {
+        Key::Private { space, addr } => {
+            mix64((addr >> 2) ^ (space as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        }
+        Key::Host(addr) => mix64(addr >> 2),
+        Key::File { dev, ino, offset } => {
+            mix64((offset >> 2) ^ ino.rotate_left(17) ^ dev.rotate_left(37))
+        }
+    };
+    (h as usize) & (NUM_BUCKETS - 1)
+}
+
 /// One word a waiter is parked on, and the bits it will be woken for.
 ///
 /// `bitset` is `FUTEX_WAIT_BITSET`'s mask and futex2's `mask`; `!0` for a
@@ -115,7 +142,7 @@ pub const FUTEX_WAITERS: u32 = 0x8000_0000;
 pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
-/// The PI futex word, as the caller reaches it. Called **with the queue
+/// The PI futex word, as the caller reaches it. Called **with the bucket
 /// locked**, for the reason [`Table::wait_any`]'s `check` is.
 pub trait PiWord {
     /// The word, or `None` when the address is not mapped.
@@ -146,38 +173,137 @@ enum Kind {
     RequeuePi { target: Key },
 }
 
-/// One entry, or a `futex_waitv`'s many.
+/// One entry stored inside a bucket's queue, preserving its original index in
+/// a `futex_waitv` wait vector (always `0` for single-entry waits).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct WaitEntry {
+    key: Key,
+    bitset: u32,
+    index: u32,
+}
+
+/// One entry, or a bucket-local subset of a `futex_waitv`'s entries.
 ///
 /// An enum so that the overwhelmingly common single wait allocates nothing.
+/// Multi-entry `futex_waitv` waiters store only the entries that currently
+/// hash into *that* bucket, so a cross-bucket `requeue` never leaves stale
+/// copies behind in other buckets.
+#[derive(Clone)]
 enum Entries {
-    One(Entry),
-    Many(Box<[Entry]>),
+    One(WaitEntry),
+    Many(Vec<WaitEntry>),
 }
 
 impl Entries {
-    fn as_slice(&self) -> &[Entry] {
+    fn as_slice(&self) -> &[WaitEntry] {
         match self {
             Entries::One(e) => std::slice::from_ref(e),
             Entries::Many(v) => v,
         }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [Entry] {
+    fn as_mut_slice(&mut self) -> &mut [WaitEntry] {
         match self {
             Entries::One(e) => std::slice::from_mut(e),
             Entries::Many(v) => v,
         }
     }
 
-    /// The index of the first entry on `key` whose bits overlap.
-    fn matching(&self, key: Key, bitset: u32) -> Option<usize> {
+    /// The original wait-vector index of the first entry on `key` whose bits
+    /// overlap.
+    fn matching(&self, key: Key, bitset: u32) -> Option<u32> {
         self.as_slice()
             .iter()
-            .position(|e| e.key == key && e.bitset & bitset != 0)
+            .find(|e| e.key == key && e.bitset & bitset != 0)
+            .map(|e| e.index)
     }
 
     fn on(&self, key: Key) -> bool {
         self.as_slice().iter().any(|e| e.key == key)
+    }
+}
+
+/// Per-thread condition variable and current bucket tracker.
+///
+/// A thread is in at most one futex wait at a time, so it keeps one `ThreadSlot`
+/// from call to call. `bucket` tracks where a single-bucket waiter currently
+/// lives if a cross-bucket `requeue` or `cmp_requeue_pi` moves it while asleep.
+struct ThreadSlot {
+    cond: cond_t,
+    bucket: AtomicUsize,
+}
+
+thread_local! {
+    static OWN: Arc<ThreadSlot> = Arc::new(ThreadSlot {
+        cond: cond_t::new(),
+        bucket: AtomicUsize::new(0),
+    });
+}
+
+/// Shared coordination state for a `futex_waitv` whose entries may span
+/// multiple buckets.
+struct SharedWaitv {
+    /// `0` while pending; `entry_index + 1` once a waker claims this waiter;
+    /// `CANCELLED` once the waiting thread cancels on timeout or interruption.
+    woken: AtomicU64,
+    /// The lowest bucket index, where the waiting thread sleeps in `wait_on`.
+    park_bucket: usize,
+    /// 256-bit bitmap of every bucket this waiter has been placed in (including
+    /// any target bucket reached via cross-bucket `requeue`), so teardown
+    /// removes every copy cleanly without allocation or extra locks.
+    touched: [AtomicU64; 4],
+}
+
+impl SharedWaitv {
+    const CANCELLED: u64 = u64::MAX;
+
+    fn new(park_bucket: usize) -> Arc<SharedWaitv> {
+        Arc::new(SharedWaitv {
+            woken: AtomicU64::new(0),
+            park_bucket,
+            touched: [const { AtomicU64::new(0) }; 4],
+        })
+    }
+
+    fn mark_bucket(&self, bucket: usize) {
+        self.touched[bucket >> 6].fetch_or(1u64 << (bucket & 63), Ordering::Release);
+    }
+
+    fn clear_bucket(&self, bucket: usize) {
+        self.touched[bucket >> 6].fetch_and(!(1u64 << (bucket & 63)), Ordering::Release);
+    }
+
+    fn is_pending(&self) -> bool {
+        self.woken.load(Ordering::Acquire) == 0
+    }
+
+    fn try_claim(&self, entry_idx: u32) -> bool {
+        self.woken
+            .compare_exchange(0, entry_idx as u64 + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Atomically transition from pending to `CANCELLED` on timeout or signal.
+    /// Returns `Err(entry_idx)` if a waker already claimed this waiter first,
+    /// preserving the wakeup token.
+    fn try_cancel(&self) -> Result<(), usize> {
+        match self.woken.compare_exchange(
+            0,
+            Self::CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(()),
+            Err(v) => {
+                debug_assert!(v != 0 && v != Self::CANCELLED);
+                Err((v - 1) as usize)
+            }
+        }
+    }
+
+    fn outcome_index(&self) -> Option<usize> {
+        let v = self.woken.load(Ordering::Acquire);
+        (v != 0 && v != Self::CANCELLED).then(|| (v - 1) as usize)
     }
 }
 
@@ -188,71 +314,100 @@ struct Waiter {
     /// waiter, which never needs it.
     tid: u32,
     /// What the thread is parked on, and nobody else is.
-    cond: Arc<cond_t>,
-    /// Changed by a requeue while this thread is asleep. It goes on waiting on
-    /// its own condition, which is what makes a requeue a field assignment
-    /// rather than a wakeup.
+    slot: Arc<ThreadSlot>,
+    /// Changed by a requeue while this thread is asleep.
     entries: Entries,
     kind: Kind,
-    /// Set by a waker, under the lock. A waiter with one is no longer waiting
-    /// for anything and every other waker passes it by.
+    /// Set by a waker under the bucket lock (for single-bucket waiters).
     outcome: Option<Outcome>,
-}
-
-thread_local! {
-    /// The condition this thread parks on. A thread is in one futex call at a
-    /// time, so it needs one, and keeps it from call to call.
-    static OWN: Arc<cond_t> = Arc::new(cond_t::new());
+    /// Non-`None` only for a multi-bucket `futex_waitv` waiter.
+    shared: Option<Arc<SharedWaitv>>,
 }
 
 impl Waiter {
-    /// The calling thread, about to park.
-    fn new(id: u64, tid: u32, entries: Entries, kind: Kind) -> Waiter {
-        Waiter { id, tid, cond: OWN.with(Arc::clone), entries, kind, outcome: None }
+    /// The calling thread, about to park in `bucket`.
+    fn new(
+        id: u64,
+        tid: u32,
+        slot: Arc<ThreadSlot>,
+        entries: Entries,
+        kind: Kind,
+        shared: Option<Arc<SharedWaitv>>,
+    ) -> Waiter {
+        Waiter { id, tid, slot, entries, kind, outcome: None, shared }
     }
 
     fn pending(&self) -> bool {
-        self.outcome.is_none()
+        match &self.shared {
+            Some(s) => s.is_pending(),
+            None => self.outcome.is_none(),
+        }
     }
 
-    /// Give it an outcome, and have `wakes` run it.
-    fn decide(&mut self, outcome: Outcome, wakes: &mut Wakes) {
+    /// Give a single-bucket waiter an outcome and schedule its wakeup.
+    fn decide(&mut self, outcome: Outcome, wakes: &mut Wakes<'_>) {
+        debug_assert!(self.shared.is_none());
         self.outcome = Some(outcome);
-        wakes.add(&self.cond);
+        wakes.add(&self.slot, None);
     }
+}
+
+struct WakeItem {
+    slot: Arc<ThreadSlot>,
+    /// If `Some(pb)`, a multi-bucket `futex_waitv` waiter was woken from a
+    /// bucket other than its `park_bucket`. Briefly lock `pb` before signalling
+    /// `slot.cond` so the notification cannot race the waiter's entry into
+    /// `wait_on` on `pb`.
+    sync_bucket: Option<usize>,
 }
 
 /// The waiters a call gave an outcome, to be run when this is dropped.
 ///
-/// **Declared before the queue's guard**, so it goes after it: a thread woken
-/// with the queue still locked only runs into the lock. The other order is
-/// slower and no less right, and an outcome cannot be left unannounced.
-///
-/// Its own references, because a waiter that saw its outcome some other way
-/// -- a deadline, a signal -- may have left, and its thread may be gone.
-#[derive(Default)]
-struct Wakes {
+/// **Declared before any bucket guard**, so it drops after all bucket locks are
+/// released: a thread woken while its bucket is still locked only runs into the
+/// lock, and a cross-bucket `sync_bucket` acquisition never nests inside another
+/// bucket lock.
+struct Wakes<'a> {
+    table: &'a Table,
     /// Nearly every wake is of one thread, and allocates nothing.
-    first: Option<Arc<cond_t>>,
-    rest: Vec<Arc<cond_t>>,
+    first: Option<WakeItem>,
+    rest: Vec<WakeItem>,
 }
 
-impl Wakes {
-    fn add(&mut self, cond: &Arc<cond_t>) {
+impl<'a> Wakes<'a> {
+    fn new(table: &'a Table) -> Self {
+        Self { table, first: None, rest: Vec::new() }
+    }
+
+    /// Ensure room for one more deferred `WakeItem` before claiming a waiter.
+    fn reserve_one(&mut self) -> bool {
+        self.first.is_none() || self.rest.try_reserve(1).is_ok()
+    }
+
+    fn add(&mut self, slot: &Arc<ThreadSlot>, sync_bucket: Option<usize>) {
+        let item = WakeItem { slot: Arc::clone(slot), sync_bucket };
         if self.first.is_none() {
-            self.first = Some(cond.clone());
+            self.first = Some(item);
         } else if self.rest.try_reserve(1).is_ok() {
-            self.rest.push(cond.clone());
+            self.rest.push(item);
         } else {
-            waitfor::notify_all(cond);
+            // Only reachable for non-cross-bucket wakes (cross-bucket callers
+            // pre-reserve via `reserve_one` before claiming).
+            debug_assert!(sync_bucket.is_none());
+            waitfor::notify_all(&item.slot.cond);
         }
     }
 }
 
-impl Drop for Wakes {
+impl Drop for Wakes<'_> {
     fn drop(&mut self) {
-        for cond in self.first.iter().chain(&self.rest) {
-            waitfor::notify_all(cond);
+        for item in self.first.iter().chain(&self.rest) {
+            if let Some(pb) = item.sync_bucket {
+                let _guard = self.table.buckets[pb].lock();
+                waitfor::notify_all(&item.slot.cond);
+            } else {
+                waitfor::notify_all(&item.slot.cond);
+            }
         }
     }
 }
@@ -263,8 +418,6 @@ struct Queue {
     /// the longest-waiting first, and handing a lock to the newest arrival
     /// starves everything behind it.
     waiters: Vec<Waiter>,
-    /// Bumped by every [`Table::owner_exited`]; see the module comment.
-    exits: u64,
 }
 
 impl Queue {
@@ -273,29 +426,50 @@ impl Queue {
     /// `Err` with the number already woken when a PI or requeue-PI waiter is
     /// on the word, which is Linux's `futex_wake`: the check is made per
     /// matching waiter, so those before it stay woken.
-    fn take(&mut self, key: Key, max: u32, bitset: u32, wakes: &mut Wakes) -> (u32, Option<c_int>) {
+    fn take(
+        &mut self,
+        bucket: usize,
+        key: Key,
+        max: u32,
+        bitset: u32,
+        wakes: &mut Wakes<'_>,
+    ) -> (u32, Option<c_int>) {
         let mut n = 0;
-        for w in self.waiters.iter_mut().filter(|w| w.pending()) {
+        for w in self.waiters.iter_mut() {
             if n >= max {
                 break;
             }
-            if !w.entries.on(key) {
+            if !w.pending() || !w.entries.on(key) {
                 continue;
             }
             if w.kind != Kind::Plain {
                 return (n, Some(EINVAL));
             }
             if let Some(i) = w.entries.matching(key, bitset) {
-                w.decide(Outcome::Woken(i as u32), wakes);
-                n += 1;
+                if let Some(shared) = &w.shared {
+                    let sync = (shared.park_bucket != bucket).then_some(shared.park_bucket);
+                    if sync.is_some() && !wakes.reserve_one() {
+                        // Cannot store the cross-bucket wake item on OOM: stop
+                        // before claiming so the waiter stays pending and is
+                        // never lost.
+                        break;
+                    }
+                    if shared.try_claim(i) {
+                        wakes.add(&w.slot, sync);
+                        n += 1;
+                    }
+                } else {
+                    w.decide(Outcome::Woken(i), wakes);
+                    n += 1;
+                }
             }
         }
         (n, None)
     }
 
-    /// Move up to `max` pending plain waiters from `from` to `to`, without
-    /// waking them. A requeue-PI waiter on `from` is `EINVAL`, as in `take`.
-    fn move_to(&mut self, from: Key, to: Key, max: u32) -> Result<u32, c_int> {
+    /// Move up to `max` pending plain waiters from `from` to `to` within the
+    /// same bucket, without waking them.
+    fn move_same_bucket(&mut self, from: Key, to: Key, max: u32) -> Result<u32, c_int> {
         let mut n = 0;
         for w in self.waiters.iter_mut().filter(|w| w.pending()) {
             if n >= max {
@@ -368,6 +542,174 @@ impl Queue {
         let at = self.position(id);
         self.waiters.remove(at)
     }
+
+    fn remove_if_present(&mut self, id: u64) {
+        if let Some(at) = self.waiters.iter().position(|w| w.id == id) {
+            self.waiters.remove(at);
+        }
+    }
+}
+
+/// Move up to `max` pending plain waiters from `from_q` (bucket `from_b`) to
+/// `to_q` (bucket `to_b`), where `from_b != to_b`.
+fn move_across_buckets(
+    from_q: &mut Queue,
+    to_q: &mut Queue,
+    _from_b: usize,
+    to_b: usize,
+    from: Key,
+    to: Key,
+    max: u32,
+) -> Result<u32, c_int> {
+    if max == 0 {
+        return Ok(0);
+    }
+    let mut n = 0;
+    let mut i = 0;
+    while i < from_q.waiters.len() && n < max {
+        if !from_q.waiters[i].pending() || !from_q.waiters[i].entries.on(from) {
+            i += 1;
+            continue;
+        }
+        if from_q.waiters[i].kind != Kind::Plain {
+            return Err(EINVAL);
+        }
+        if let Some(shared) = from_q.waiters[i].shared.clone() {
+            // Multi-entry `futex_waitv` waiter: each bucket stores only its own
+            // bucket-local subset of `(key, bitset, orig_index)`. Extract the
+            // entries matching `from`, rewrite them to `to`, and merge into
+            // `to_q`'s waiter (or insert a new waiter there). Reserve all
+            // memory before mutating either queue so `ENOMEM` is atomic.
+            let id = from_q.waiters[i].id;
+            let moved_count = from_q.waiters[i]
+                .entries
+                .as_slice()
+                .iter()
+                .filter(|e| e.key == from)
+                .count();
+            let dest_pos = to_q.waiters.iter().position(|w| w.id == id);
+            let mut new_vec = Vec::new();
+            if let Some(dp) = dest_pos {
+                if let Entries::Many(dest_entries) = &mut to_q.waiters[dp].entries {
+                    if dest_entries.try_reserve(moved_count).is_err() {
+                        return Err(ENOMEM);
+                    }
+                } else {
+                    unreachable!("shared futex_waitv waiter always uses Entries::Many");
+                }
+            } else {
+                if to_q.waiters.try_reserve(1).is_err()
+                    || new_vec.try_reserve_exact(moved_count).is_err()
+                {
+                    return Err(ENOMEM);
+                }
+            }
+
+            // Record `to_b` while holding both bucket locks so concurrent
+            // teardown of `from_b` is guaranteed to observe `to_b`.
+            shared.mark_bucket(to_b);
+
+            let mut moved_into_existing = false;
+            if let Some(dp) = dest_pos {
+                let Entries::Many(dest_entries) = &mut to_q.waiters[dp].entries else {
+                    unreachable!("shared futex_waitv waiter always uses Entries::Many");
+                };
+                if let Entries::Many(src_entries) = &mut from_q.waiters[i].entries {
+                    let mut j = 0;
+                    while j < src_entries.len() {
+                        if src_entries[j].key == from {
+                            let mut e = src_entries.remove(j);
+                            e.key = to;
+                            dest_entries.push(e);
+                        } else {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    unreachable!("shared futex_waitv waiter always uses Entries::Many");
+                }
+                moved_into_existing = true;
+            } else if let Entries::Many(src_entries) = &mut from_q.waiters[i].entries {
+                let mut j = 0;
+                while j < src_entries.len() {
+                    if src_entries[j].key == from {
+                        let mut e = src_entries.remove(j);
+                        e.key = to;
+                        new_vec.push(e);
+                    } else {
+                        j += 1;
+                    }
+                }
+            } else {
+                unreachable!("shared futex_waitv waiter always uses Entries::Many");
+            }
+
+            let empty_in_from = from_q.waiters[i].entries.as_slice().is_empty();
+            if empty_in_from {
+                let mut w = from_q.waiters.remove(i);
+                if !moved_into_existing {
+                    w.entries = Entries::Many(new_vec);
+                    to_q.waiters.push(w);
+                }
+            } else {
+                if !moved_into_existing {
+                    let w = &from_q.waiters[i];
+                    to_q.waiters.push(Waiter::new(
+                        w.id,
+                        w.tid,
+                        Arc::clone(&w.slot),
+                        Entries::Many(new_vec),
+                        w.kind,
+                        Some(shared),
+                    ));
+                }
+                i += 1;
+            }
+        } else {
+            if to_q.waiters.try_reserve(1).is_err() {
+                return Err(ENOMEM);
+            }
+            let mut w = from_q.waiters.remove(i);
+            for e in w.entries.as_mut_slice().iter_mut().filter(|e| e.key == from) {
+                e.key = to;
+            }
+            w.slot.bucket.store(to_b, Ordering::Release);
+            to_q.waiters.push(w);
+        }
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Guards for either one bucket (`from_b == to_b`) or two buckets locked in
+/// strictly ascending bucket-index order.
+enum PairGuard<'a> {
+    Same(GuestGuard<'a, Queue>),
+    Both {
+        first: GuestGuard<'a, Queue>,
+        second: GuestGuard<'a, Queue>,
+        from_is_first: bool,
+    },
+}
+
+impl<'a> PairGuard<'a> {
+    fn src_mut(&mut self) -> &mut Queue {
+        match self {
+            PairGuard::Same(q) => q,
+            PairGuard::Both { first, second, from_is_first } => {
+                if *from_is_first { first } else { second }
+            }
+        }
+    }
+
+    fn dst_mut(&mut self) -> &mut Queue {
+        match self {
+            PairGuard::Same(q) => q,
+            PairGuard::Both { first, second, from_is_first } => {
+                if *from_is_first { second } else { first }
+            }
+        }
+    }
 }
 
 /// How a park ended.
@@ -378,7 +720,7 @@ enum Parked {
     Failed(c_int, Kind),
 }
 
-/// Whether a tid names a live thread, asked **without** the queue lock.
+/// Whether a tid names a live thread, asked **without** any bucket lock.
 ///
 /// Remembered per iteration of the PI loops, so a retry that finds the same
 /// owner under the same epoch does not ask again.
@@ -403,8 +745,12 @@ impl Liveness<'_> {
 }
 
 pub struct Table {
-    queue: GuestLock<Queue>,
+    buckets: Box<[GuestLock<Queue>; NUM_BUCKETS]>,
     next_id: AtomicU64,
+    /// Bumped by every [`Table::owner_exited`]; see the module comment.
+    exits: AtomicU64,
+    /// Total live `Kind::Pi` waiters across all buckets.
+    pi_waiters: AtomicUsize,
 }
 
 impl Default for Table {
@@ -415,11 +761,34 @@ impl Default for Table {
 
 impl Table {
     pub fn new() -> Table {
+        let buckets: Vec<GuestLock<Queue>> = (0..NUM_BUCKETS)
+            .map(|_| GuestLock::new(Queue::default(), 0))
+            .collect();
+        let buckets: Box<[GuestLock<Queue>; NUM_BUCKETS]> = buckets
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("NUM_BUCKETS elements");
         Table {
-            // No condition of the lock's own: each waiter brings one.
-            queue: GuestLock::new(Queue::default(), 0),
+            buckets,
             next_id: AtomicU64::new(1),
+            exits: AtomicU64::new(0),
+            pi_waiters: AtomicUsize::new(0),
         }
+    }
+
+    fn lock_pair(&self, from_b: usize, to_b: usize) -> PairGuard<'_> {
+        if from_b == to_b {
+            return PairGuard::Same(self.buckets[from_b].lock());
+        }
+        let (lo, hi, from_is_first) = if from_b < to_b {
+            (from_b, to_b, true)
+        } else {
+            (to_b, from_b, false)
+        };
+        let first = self.buckets[lo].lock();
+        let second = self.buckets[hi].lock();
+        PairGuard::Both { first, second, from_is_first }
     }
 
     fn enqueue(q: &mut Queue, w: Waiter) -> Result<(), c_int> {
@@ -434,16 +803,46 @@ impl Table {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn own_slot() -> Arc<ThreadSlot> {
+        OWN.with(Arc::clone)
+    }
+
+    fn account_leave(&self, kind: Kind) {
+        if matches!(kind, Kind::Pi { .. }) {
+            self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// Sleep until a waker gives `id` an outcome, `deadline` passes, or a
-    /// signal. The waiter leaves the queue either way.
-    ///
-    /// A deadline rather than a duration: a wait can end for no reason of this
-    /// call's, and re-arming a timeout each time would make the call wait
-    /// arbitrarily longer than it was asked to.
-    fn park(q: &mut GuestGuard<'_, Queue>, id: u64, deadline: Option<Instant>) -> Parked {
-        let at = q.position(id);
-        let own = q.waiters[at].cond.clone();
+    /// signal. The waiter leaves its bucket either way, following any
+    /// cross-bucket requeue that moved it while parked.
+    fn park_single<'a>(
+        &'a self,
+        mut cur_b: usize,
+        mut q: GuestGuard<'a, Queue>,
+        slot: &Arc<ThreadSlot>,
+        id: u64,
+        deadline: Option<Instant>,
+    ) -> Parked {
         let err = loop {
+            // Re-sync bucket lock if a cross-bucket requeue moved us while asleep.
+            loop {
+                let actual = slot.bucket.load(Ordering::Acquire);
+                if actual == cur_b {
+                    break;
+                }
+                drop(q);
+                cur_b = actual;
+                q = self.buckets[cur_b].lock();
+            }
+
+            let at = q.position(id);
+            if let Some(o) = q.waiters[at].outcome {
+                let w = q.waiters.remove(at);
+                self.account_leave(w.kind);
+                return Parked::Done(o);
+            }
+
             let remaining = match deadline {
                 Some(d) => match d.checked_duration_since(Instant::now()) {
                     Some(left) if !left.is_zero() => Some(left),
@@ -451,19 +850,25 @@ impl Table {
                 },
                 None => None,
             };
-            let woke = q.wait_on(&own, remaining);
-            // The outcome is asked **first**, whatever the wait said.
-            //
-            // A waker that gave this waiter an outcome has already counted it
-            // in the number its own syscall returned. So a wake that raced the
-            // deadline is still a wake: answering `ETIMEDOUT` here would leave
-            // one side believing it woke somebody and the other believing
-            // nobody woke it, and the token would be gone. The same for a
-            // signal arriving in the same instant -- and for a PI handoff it
-            // is not even a choice, because the word already names this thread.
+            let woke = q.wait_on(&slot.cond, remaining);
+
+            // Follow any cross-bucket requeue before inspecting outcome or giving up.
+            loop {
+                let actual = slot.bucket.load(Ordering::Acquire);
+                if actual == cur_b {
+                    break;
+                }
+                drop(q);
+                cur_b = actual;
+                q = self.buckets[cur_b].lock();
+            }
+
+            // The outcome is checked **first**, whatever the wait said: a wake
+            // that raced the deadline or a signal is still a wake.
             let at = q.position(id);
             if let Some(o) = q.waiters[at].outcome {
-                q.waiters.remove(at);
+                let w = q.waiters.remove(at);
+                self.account_leave(w.kind);
                 return Parked::Done(o);
             }
             match woke {
@@ -473,15 +878,14 @@ impl Table {
             }
         };
         let w = q.remove(id);
+        self.account_leave(w.kind);
         Parked::Failed(err, w.kind)
     }
 
     /// `FUTEX_WAIT` on one word. 0 when woken, or a negative errno.
     ///
-    /// `read` is called **with the queue locked**, which is the whole
-    /// correctness argument: a waker that changed the word and woke between
-    /// the comparison and the enqueue would find nobody, and this thread would
-    /// sleep for ever on a value that had already moved.
+    /// `read` is called **with the bucket locked**, closing the window between
+    /// value comparison and enqueue.
     pub fn wait(
         &self,
         key: Key,
@@ -504,8 +908,8 @@ impl Table {
     /// `futex_waitv`, and every wait: park on all of `entries` until one of
     /// them is woken. The index of that one, or a negative errno.
     ///
-    /// `check` reads and compares every word, **with the queue locked**, for
-    /// the reason [`Self::wait`] gives; its error is the answer.
+    /// `check` reads and compares every word, **with every involved bucket
+    /// locked**, for the reason [`Self::wait`] gives; its error is the answer.
     pub fn wait_any(
         &self,
         entries: &[Entry],
@@ -515,25 +919,160 @@ impl Table {
         if entries.iter().any(|e| e.bitset == 0) {
             return Err(EINVAL);
         }
-        let entries = match entries {
-            [one] => Entries::One(*one),
-            many => {
-                let mut v = Vec::new();
-                v.try_reserve_exact(many.len()).map_err(|_| ENOMEM)?;
-                v.extend_from_slice(many);
-                Entries::Many(v.into_boxed_slice())
+        if entries.is_empty() {
+            return Err(EINVAL);
+        }
+
+        // Fast path: single entry (all `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` calls).
+        if let [one] = entries {
+            let b = bucket_index(one.key);
+            let id = self.new_id();
+            let slot = Self::own_slot();
+            slot.bucket.store(b, Ordering::Relaxed);
+            let mut q = self.buckets[b].lock();
+            check()?;
+            Self::enqueue(
+                &mut q,
+                Waiter::new(
+                    id,
+                    0,
+                    Arc::clone(&slot),
+                    Entries::One(WaitEntry { key: one.key, bitset: one.bitset, index: 0 }),
+                    Kind::Plain,
+                    None,
+                ),
+            )?;
+            return match self.park_single(b, q, &slot, id, deadline) {
+                Parked::Done(Outcome::Woken(i)) => Ok(i as usize),
+                Parked::Done(_) => Ok(0),
+                Parked::Failed(e, _) => Err(e),
+            };
+        }
+
+        // Collect unique buckets in ascending order.
+        let mut bucket_ids: Vec<usize> = Vec::new();
+        bucket_ids.try_reserve_exact(entries.len()).map_err(|_| ENOMEM)?;
+        for e in entries {
+            bucket_ids.push(bucket_index(e.key));
+        }
+        bucket_ids.sort_unstable();
+        bucket_ids.dedup();
+
+        // Build each bucket's disjoint subset of entries, keeping the original
+        // wait-vector index on each entry so a wake reports the exact index and
+        // cross-bucket requeues never leave stale entries in other buckets.
+        let mut per_bucket: Vec<Vec<WaitEntry>> = Vec::new();
+        per_bucket.try_reserve_exact(bucket_ids.len()).map_err(|_| ENOMEM)?;
+        for &b in &bucket_ids {
+            let count = entries.iter().filter(|e| bucket_index(e.key) == b).count();
+            let mut local = Vec::new();
+            local.try_reserve_exact(count).map_err(|_| ENOMEM)?;
+            for (idx, e) in entries.iter().enumerate() {
+                if bucket_index(e.key) == b {
+                    local.push(WaitEntry { key: e.key, bitset: e.bitset, index: idx as u32 });
+                }
+            }
+            per_bucket.push(local);
+        }
+
+        // Multi-entry `futex_waitv` (even when all entries currently hash to
+        // one bucket, because a later `requeue` could move one entry to a
+        // different bucket): lock all involved buckets in ascending order,
+        // verify values, enqueue bucket-local copies, release non-park buckets,
+        // and park on `bucket_ids[0]`.
+        let id = self.new_id();
+        let slot = Self::own_slot();
+        let park_bucket = bucket_ids[0];
+        let shared = SharedWaitv::new(park_bucket);
+        let mut guards: Vec<GuestGuard<'_, Queue>> = Vec::new();
+        guards.try_reserve_exact(bucket_ids.len()).map_err(|_| ENOMEM)?;
+        for &b in &bucket_ids {
+            guards.push(self.buckets[b].lock());
+        }
+        check()?;
+        for g in &mut guards {
+            if g.waiters.try_reserve(1).is_err() {
+                return Err(ENOMEM);
+            }
+        }
+        for ((&b, g), local) in bucket_ids.iter().zip(guards.iter_mut()).zip(per_bucket) {
+            shared.mark_bucket(b);
+            g.waiters.push(Waiter::new(
+                id,
+                0,
+                Arc::clone(&slot),
+                Entries::Many(local),
+                Kind::Plain,
+                Some(Arc::clone(&shared)),
+            ));
+        }
+
+        // Keep only `park_bucket`'s guard while sleeping.
+        let mut park_guard = guards.drain(..1).next().expect("non-empty guards");
+        drop(guards);
+
+        let result = loop {
+            // Check `shared.woken` under `park_bucket` before sleeping so a
+            // cross-bucket waker that locks `park_bucket` to notify cannot race
+            // ahead of `wait_on`.
+            if let Some(idx) = shared.outcome_index() {
+                break Ok(idx);
+            }
+            let remaining = match deadline {
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Some(left),
+                    _ => match shared.try_cancel() {
+                        Ok(()) => break Err(ETIMEDOUT),
+                        Err(idx) => break Ok(idx),
+                    },
+                },
+                None => None,
+            };
+            let woke = park_guard.wait_on(&slot.cond, remaining);
+            if let Some(idx) = shared.outcome_index() {
+                break Ok(idx);
+            }
+            match woke {
+                Woke::Notified => {}
+                Woke::TimedOut => match shared.try_cancel() {
+                    Ok(()) => break Err(ETIMEDOUT),
+                    Err(idx) => break Ok(idx),
+                },
+                Woke::Interrupted => match shared.try_cancel() {
+                    Ok(()) => break Err(EINTR),
+                    Err(idx) => break Ok(idx),
+                },
             }
         };
-        let id = self.new_id();
-        let mut q = self.queue.lock();
-        check()?;
-        Self::enqueue(&mut q, Waiter::new(id, 0, entries, Kind::Plain))?;
-        match Self::park(&mut q, id, deadline) {
-            Parked::Done(Outcome::Woken(i)) => Ok(i as usize),
-            // A plain waiter is only ever woken.
-            Parked::Done(_) => Ok(0),
-            Parked::Failed(e, _) => Err(e),
+
+        // `shared.woken` is now terminal (either claimed or `CANCELLED`), so no
+        // future wake or requeue can treat any linked copy as pending. Remove
+        // from `park_bucket` and clear its bit under `park_guard`, then drain
+        // `shared.touched` in a swap loop until empty so any in-flight requeue
+        // that had already passed `pending()` before cancellation is cleaned up
+        // (including one that moved an entry back into `park_bucket`).
+        park_guard.remove_if_present(id);
+        shared.clear_bucket(park_bucket);
+        drop(park_guard);
+        loop {
+            let mut any = false;
+            for (word_idx, word) in shared.touched.iter().enumerate() {
+                let mut bits = word.swap(0, Ordering::AcqRel);
+                if bits != 0 {
+                    any = true;
+                }
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let b = (word_idx << 6) | tz;
+                    self.buckets[b].lock().remove_if_present(id);
+                }
+            }
+            if !any {
+                break;
+            }
         }
+        result
     }
 
     /// `FUTEX_WAKE`: up to `max` waiters on `key` whose bitset overlaps. How
@@ -543,7 +1082,7 @@ impl Table {
         self.wake_inner(key, max, bitset, || {})
     }
 
-    /// The body, with a hook that runs **with the queue locked** before the
+    /// The body, with a hook that runs **with the bucket locked** before the
     /// take. Production passes nothing; the test uses it to hold the lock past
     /// a waiter's deadline, which is the one interleaving that cannot be raced
     /// for reliably.
@@ -554,17 +1093,18 @@ impl Table {
         bitset: u32,
         before_take: impl FnOnce(),
     ) -> Result<u32, c_int> {
-        let mut wakes = Wakes::default();
-        let mut q = self.queue.lock();
+        let b = bucket_index(key);
+        let mut wakes = Wakes::new(self);
+        let mut q = self.buckets[b].lock();
         before_take();
-        let (n, err) = q.take(key, max, bitset, &mut wakes);
+        let (n, err) = q.take(b, key, max, bitset, &mut wakes);
         match err {
             Some(e) => Err(e),
             None => Ok(n),
         }
     }
 
-    /// [`Self::wake`], holding the queue lock for `hold` first.
+    /// [`Self::wake`], holding the bucket lock for `hold` first.
     #[cfg(test)]
     pub fn wake_after_holding(&self, key: Key, max: u32, hold: std::time::Duration) -> u32 {
         self.wake_inner(key, max, !0, || std::thread::sleep(hold)).unwrap()
@@ -574,22 +1114,20 @@ impl Table {
     /// that comes late does.
     #[cfg(test)]
     pub fn run_for_nothing(&self) {
-        for w in &self.queue.lock().waiters {
-            waitfor::notify_all(&w.cond);
+        for bucket in self.buckets.iter() {
+            for w in &bucket.lock().waiters {
+                waitfor::notify_all(&w.slot.cond);
+            }
         }
     }
 
     /// `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE` / `futex_requeue`: wake up to
     /// `wake_max` on `from`, then move up to `requeue_max` of the rest to `to`.
     ///
-    /// `check`, when given, compares the first word **under the queue lock**:
-    /// done before taking it, a waiter could arrive with the new value between
+    /// `check`, when given, compares the first word **under the bucket locks**:
+    /// done before taking them, a waiter could arrive with the new value between
     /// the comparison and the move and be moved onto a mutex it was never
     /// meant to wait on.
-    ///
-    /// The move does not wake anything. That is the point of the call — a
-    /// `pthread_cond_broadcast` moves every waiter to the mutex's futex instead
-    /// of waking them all onto a lock only one can hold.
     pub fn requeue(
         &self,
         from: Key,
@@ -598,21 +1136,34 @@ impl Table {
         requeue_max: u32,
         check: Option<&dyn Fn() -> Result<(), c_int>>,
     ) -> Result<u32, c_int> {
-        let mut wakes = Wakes::default();
-        let mut q = self.queue.lock();
+        let from_b = bucket_index(from);
+        let to_b = bucket_index(to);
+        let mut wakes = Wakes::new(self);
+        let mut pair = self.lock_pair(from_b, to_b);
         if let Some(check) = check {
             check()?;
         }
-        let (woken, err) = q.take(from, wake_max, !0, &mut wakes);
-        match err {
-            Some(e) => Err(e),
-            None => q.move_to(from, to, requeue_max).map(|moved| woken + moved),
+        let (woken, err) = pair.src_mut().take(from_b, from, wake_max, !0, &mut wakes);
+        if let Some(e) = err {
+            return Err(e);
         }
+        let moved = match &mut pair {
+            PairGuard::Same(q) => q.move_same_bucket(from, to, requeue_max)?,
+            PairGuard::Both { first, second, from_is_first } => {
+                let (from_q, to_q) = if *from_is_first {
+                    (&mut **first, &mut **second)
+                } else {
+                    (&mut **second, &mut **first)
+                };
+                move_across_buckets(from_q, to_q, from_b, to_b, from, to, requeue_max)?
+            }
+        };
+        Ok(woken + moved)
     }
 
     /// How many are parked on `key`.
     pub fn waiters_on(&self, key: Key) -> usize {
-        self.queue.lock().count(key)
+        self.buckets[bucket_index(key)].lock().count(key)
     }
 
     // -------------------------------------------------------------- PI
@@ -621,7 +1172,7 @@ impl Table {
     /// 0 with the lock held, or a negative errno.
     ///
     /// `alive` answers whether a tid names a live thread; it is called with
-    /// the queue **unlocked**, see the module comment.
+    /// the bucket **unlocked**, see the module comment.
     pub fn lock_pi(
         &self,
         key: Key,
@@ -645,8 +1196,9 @@ impl Table {
         try_only: bool,
         mut dead: Option<u32>,
     ) -> c_int {
+        let b = bucket_index(key);
         loop {
-            let mut q = self.queue.lock();
+            let mut q = self.buckets[b].lock();
             let Some(v) = word.read() else { return EFAULT };
             let owner = v & FUTEX_TID_MASK;
             // Free, or held by the owner this thread was told has died.
@@ -664,8 +1216,8 @@ impl Table {
             if owner == tid {
                 return EDEADLK;
             }
-            let Some(owner_alive) = live.cached(owner, q.exits) else {
-                let epoch = q.exits;
+            let epoch = self.exits.load(Ordering::SeqCst);
+            let Some(owner_alive) = live.cached(owner, epoch) else {
                 drop(q);
                 live.ask(owner, epoch);
                 continue;
@@ -689,12 +1241,30 @@ impl Table {
             if !owner_alive && !q.has_pi_behind(key, owner) {
                 return ESRCH;
             }
+            // Publish `pi_waiters += 1` (SeqCst) and recheck `exits` (SeqCst)
+            // before parking so an `owner_exited` on another core cannot both
+            // miss `pi_waiters` and precede our `exits` observation (Dekker).
+            self.pi_waiters.fetch_add(1, Ordering::SeqCst);
+            if self.exits.load(Ordering::SeqCst) != epoch {
+                self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+                continue;
+            }
             let id = self.new_id();
-            let parked = Waiter::new(id, tid, Entries::One(Entry { key, bitset: !0 }), Kind::Pi { owner });
+            let slot = Self::own_slot();
+            slot.bucket.store(b, Ordering::Relaxed);
+            let parked = Waiter::new(
+                id,
+                tid,
+                Arc::clone(&slot),
+                Entries::One(WaitEntry { key, bitset: !0, index: 0 }),
+                Kind::Pi { owner },
+                None,
+            );
             if let Err(e) = Self::enqueue(&mut q, parked) {
+                self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
                 return e;
             }
-            match Self::park(&mut q, id, deadline) {
+            match self.park_single(b, q, &slot, id, deadline) {
                 Parked::Done(Outcome::Handoff) => return 0,
                 Parked::Done(Outcome::OwnerGone(t)) => dead = Some(t),
                 Parked::Done(Outcome::Woken(_)) => {}
@@ -705,9 +1275,10 @@ impl Table {
 
     /// `FUTEX_UNLOCK_PI`: hand the lock to the oldest waiter, or release it.
     pub fn unlock_pi(&self, key: Key, tid: u32, word: &dyn PiWord) -> c_int {
-        let mut wakes = Wakes::default();
+        let b = bucket_index(key);
+        let mut wakes = Wakes::new(self);
         loop {
-            let mut q = self.queue.lock();
+            let mut q = self.buckets[b].lock();
             let Some(v) = word.read() else { return EFAULT };
             if v & FUTEX_TID_MASK != tid {
                 return EPERM;
@@ -722,7 +1293,9 @@ impl Table {
                 Some(Ok(())) => {}
             }
             if let Some(t) = next {
-                q.first_pi(key).expect("still first").decide(Outcome::Handoff, &mut wakes);
+                q.first_pi(key)
+                    .expect("still first")
+                    .decide(Outcome::Handoff, &mut wakes);
                 q.set_pi_owner(key, t);
             }
             return 0;
@@ -743,21 +1316,30 @@ impl Table {
         alive: &dyn Fn(u32) -> bool,
         deadline: Option<Instant>,
     ) -> c_int {
+        let b = bucket_index(key);
         let id = self.new_id();
-        let mut q = self.queue.lock();
+        let slot = Self::own_slot();
+        slot.bucket.store(b, Ordering::Relaxed);
+        let mut q = self.buckets[b].lock();
         match read() {
             None => return EFAULT,
             Some(seen) if seen != val => return EAGAIN,
             Some(_) => {}
         }
-        let parked = Waiter::new(id, tid, Entries::One(Entry { key, bitset: !0 }), Kind::RequeuePi { target });
+        let parked = Waiter::new(
+            id,
+            tid,
+            Arc::clone(&slot),
+            Entries::One(WaitEntry { key, bitset: !0, index: 0 }),
+            Kind::RequeuePi { target },
+            None,
+        );
         if let Err(e) = Self::enqueue(&mut q, parked) {
             return e;
         }
-        match Self::park(&mut q, id, deadline) {
+        match self.park_single(b, q, &slot, id, deadline) {
             Parked::Done(Outcome::Handoff) => 0,
             Parked::Done(Outcome::OwnerGone(t)) => {
-                drop(q);
                 let mut live = Liveness { alive, known: None };
                 self.acquire_pi(target, tid, word, &mut live, deadline, false, Some(t))
             }
@@ -788,12 +1370,14 @@ impl Table {
         word: &dyn PiWord,
         alive: &dyn Fn(u32) -> bool,
     ) -> Result<u32, c_int> {
+        let from_b = bucket_index(from);
+        let to_b = bucket_index(to);
         let mut live = Liveness { alive, known: None };
-        let mut wakes = Wakes::default();
+        let mut wakes = Wakes::new(self);
         loop {
-            let mut q = self.queue.lock();
+            let mut pair = self.lock_pair(from_b, to_b);
             check()?;
-            let top = match q.waiters.iter().find(|w| w.pending() && w.entries.on(from)) {
+            let top = match pair.src_mut().waiters.iter().find(|w| w.pending() && w.entries.on(from)) {
                 None => return Ok(0),
                 Some(w) => match w.kind {
                     Kind::RequeuePi { target } if target == to => (w.id, w.tid),
@@ -809,17 +1393,17 @@ impl Table {
                     Some(Err(_)) => continue,
                     Some(Ok(())) => {}
                 }
-                let at = q.position(top.0);
-                q.waiters[at].decide(Outcome::Handoff, &mut wakes);
-                q.set_pi_owner(to, top.1);
+                let at = pair.src_mut().position(top.0);
+                pair.src_mut().waiters[at].decide(Outcome::Handoff, &mut wakes);
+                pair.dst_mut().set_pi_owner(to, top.1);
                 owner = top.1;
                 woken = 1;
             } else if owner == top.1 {
                 return Err(EDEADLK);
             } else {
-                let Some(owner_alive) = live.cached(owner, q.exits) else {
-                    let epoch = q.exits;
-                    drop(q);
+                let epoch = self.exits.load(Ordering::SeqCst);
+                let Some(owner_alive) = live.cached(owner, epoch) else {
+                    drop(pair);
                     live.ask(owner, epoch);
                     continue;
                 };
@@ -836,29 +1420,78 @@ impl Table {
                         Some(Ok(())) => {}
                     }
                 }
+                // Publish a temporary `pi_waiters` guard and recheck `exits` so
+                // an exiting owner cannot slip past before the waiters move.
+                self.pi_waiters.fetch_add(1, Ordering::SeqCst);
+                if self.exits.load(Ordering::SeqCst) != epoch {
+                    self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
             }
+            let guarded_pi = woken == 0;
             let limit = requeue_max.saturating_add(1) - woken;
             let mut moved = 0;
             let mut refused = false;
-            for w in q.waiters.iter_mut().filter(|w| w.pending() && w.entries.on(from)) {
-                if moved >= limit {
-                    break;
-                }
-                // Linux's requeue loop refuses a waiter bound elsewhere, or not
-                // a requeue-PI waiter at all, with `EINVAL` -- after what it has
-                // already done, so the top waiter given the lock is still woken.
-                match w.kind {
-                    Kind::RequeuePi { target } if target == to => {}
-                    _ => {
-                        refused = true;
-                        break;
+            match &mut pair {
+                PairGuard::Same(q) => {
+                    for w in q.waiters.iter_mut().filter(|w| w.pending() && w.entries.on(from)) {
+                        if moved >= limit {
+                            break;
+                        }
+                        match w.kind {
+                            Kind::RequeuePi { target } if target == to => {}
+                            _ => {
+                                refused = true;
+                                break;
+                            }
+                        }
+                        w.kind = Kind::Pi { owner };
+                        for e in w.entries.as_mut_slice().iter_mut().filter(|e| e.key == from) {
+                            e.key = to;
+                        }
+                        self.pi_waiters.fetch_add(1, Ordering::SeqCst);
+                        moved += 1;
                     }
                 }
-                w.kind = Kind::Pi { owner };
-                for e in w.entries.as_mut_slice().iter_mut().filter(|e| e.key == from) {
-                    e.key = to;
+                PairGuard::Both { first, second, from_is_first } => {
+                    let (from_q, to_q) = if *from_is_first {
+                        (&mut **first, &mut **second)
+                    } else {
+                        (&mut **second, &mut **first)
+                    };
+                    let mut i = 0;
+                    while i < from_q.waiters.len() && moved < limit {
+                        if !from_q.waiters[i].pending() || !from_q.waiters[i].entries.on(from) {
+                            i += 1;
+                            continue;
+                        }
+                        match from_q.waiters[i].kind {
+                            Kind::RequeuePi { target } if target == to => {}
+                            _ => {
+                                refused = true;
+                                break;
+                            }
+                        }
+                        if to_q.waiters.try_reserve(1).is_err() {
+                            if guarded_pi {
+                                self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+                            }
+                            return Err(ENOMEM);
+                        }
+                        let mut w = from_q.waiters.remove(i);
+                        w.kind = Kind::Pi { owner };
+                        for e in w.entries.as_mut_slice().iter_mut().filter(|e| e.key == from) {
+                            e.key = to;
+                        }
+                        w.slot.bucket.store(to_b, Ordering::Release);
+                        to_q.waiters.push(w);
+                        self.pi_waiters.fetch_add(1, Ordering::SeqCst);
+                        moved += 1;
+                    }
                 }
-                moved += 1;
+            }
+            if guarded_pi {
+                self.pi_waiters.fetch_sub(1, Ordering::SeqCst);
             }
             return if refused { Err(EINVAL) } else { Ok(woken + moved) };
         }
@@ -867,17 +1500,21 @@ impl Table {
     /// A thread is exiting: whoever is parked behind it on a PI lock has to
     /// be told, or will sleep for ever. See the module comment.
     pub fn owner_exited(&self, tid: u32) {
-        let mut wakes = Wakes::default();
-        let mut q = self.queue.lock();
-        q.exits += 1;
-        // **Every** waiter behind it, not the oldest: one that fails to take
-        // the lock over (its mapping gone, say) would otherwise leave the rest
-        // parked behind a tid nobody will ever report again. The first to
-        // retry takes it and names itself the owner; the rest find a live
-        // owner and park again.
-        for w in q.waiters.iter_mut().filter(|w| w.pending()) {
-            if w.kind == (Kind::Pi { owner: tid }) {
-                w.decide(Outcome::OwnerGone(tid), &mut wakes);
+        self.exits.fetch_add(1, Ordering::SeqCst);
+        // Fast path: 99.99% of thread exits have no PI waiters anywhere.
+        if self.pi_waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut wakes = Wakes::new(self);
+        for bucket in self.buckets.iter() {
+            let mut q = bucket.lock();
+            // **Every** waiter behind it, not the oldest: one that fails to
+            // take the lock over (its mapping gone, say) would otherwise leave
+            // the rest parked behind a tid nobody will ever report again.
+            for w in q.waiters.iter_mut().filter(|w| w.pending()) {
+                if w.kind == (Kind::Pi { owner: tid }) {
+                    w.decide(Outcome::OwnerGone(tid), &mut wakes);
+                }
             }
         }
     }

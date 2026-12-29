@@ -309,7 +309,7 @@ fn tell_embedder(exited: &Exited) {
 /// # Safety
 /// `leader` is the group's leader and the group has no live threads.
 pub unsafe fn tgroup_release(pids: &PidsHeld, leader: *mut ffi::task, deferred: &Deferred) {
-    let group = unsafe { taskview::group_of(leader) };
+    let group = unsafe { (*leader).group.load(Ordering::Acquire) };
     unsafe {
         if let Some(g) = kernel_pids::Group::from_raw(pids, group) {
             groupcalls::group_leave_session(pids, g);

@@ -31,7 +31,7 @@ use util_timeabi as timeabi;
 use taskview::ffi;
 
 use guest_errno::Errno;
-use guest_errno::i64_::{EBADF, EFAULT, EINVAL};
+use guest_errno::i64_::{EBADF, EFAULT, EINTR, EINVAL, ENOMEM};
 
 // Through the enum, not the macros: three of these names belong to
 // `<signal.h>` as well, and bindgen keeps the definition it saw first. See

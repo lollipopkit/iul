@@ -104,12 +104,13 @@ pub struct Asbestos {
     /// block cache is stale. `Relaxed` both ways -- what keeps a stale block
     /// from being freed under a thread is `jetsam_lock`, not this.
     pub invalidate_gen: AtomicU32,
-    /// Threads inside the JIT.
-    pub active_threads: AtomicU32,
     /// Held for reading by every thread in the JIT for its whole quantum, and
     /// tried for writing by whoever frees the jetsam list.
     pub jetsam_lock: locks::wrlock::wrlock_t,
     cache: locks::mutex::Mutex<Cache>,
+    /// Mirrors `!cache.jetsam.is_empty()` so [`Asbestos::collect_jetsam`] skips
+    /// the cache mutex on the steady-state syscall exit path.
+    has_jetsam: Arc<AtomicBool>,
     /// The cache's occupancy bits, for the one question asked **without** the
     /// lock: [`Asbestos::page_has_blocks`].
     occupied: Arc<[AtomicBool]>,
@@ -147,12 +148,13 @@ impl Asbestos {
     pub fn create(mmu: *mut ffi::mmu) -> *mut ffi::asbestos {
         let cache = Cache::new();
         let occupied = cache.occupancy();
+        let has_jetsam = cache.has_jetsam_flag();
         Box::into_raw(Box::new(Asbestos {
             mmu,
             invalidate_gen: AtomicU32::new(0),
-            active_threads: AtomicU32::new(0),
             jetsam_lock: Default::default(),
             cache: locks::mutex::Mutex::new(cache),
+            has_jetsam,
             occupied,
             compiling: AtomicU64::new(NOT_COMPILING),
         }))
@@ -301,7 +303,7 @@ impl Asbestos {
     ///
     /// The caller holds neither lock.
     pub fn collect_jetsam(&self) {
-        if !self.cache().has_jetsam() {
+        if !self.has_jetsam.load(Ordering::Acquire) {
             return;
         }
         if let Some(_quiet) = locks::write_tryguard!(&self.jetsam_lock) {
@@ -410,8 +412,10 @@ mod tests {
         assert!(!asb.page_has_blocks(2));
         asb.invalidate_page(1);
         assert!(!asb.page_has_blocks(1), "and cleared");
+        assert!(asb.has_jetsam.load(Ordering::Acquire), "lock-free jetsam flag set on retire");
         assert_eq!(asb.invalidate_gen.load(Ordering::Relaxed), 1, "and the generation moved");
         asb.collect_jetsam();
+        assert!(!asb.has_jetsam.load(Ordering::Acquire), "lock-free jetsam flag cleared after collect");
         assert!(!asb.cache().has_jetsam(), "and freed, with no thread in the JIT");
         unsafe { Asbestos::free(a) };
     }

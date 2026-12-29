@@ -86,25 +86,29 @@ fn writable(flags: u32) -> bool {
     flags & ffi::P_WRITE != 0 && flags & ffi::P_COW == 0
 }
 
-/// The host address for `addr`, or null — **without** changing anything.
-///
-/// The fast half, and what the JIT's TLB fill uses when it must not fault.
-fn nofault(space: Space<'_>, addr: u64, kind: c_int) -> *mut u8 {
+/// The host address for `addr`, or null — **without** changing anything —
+/// alongside whether the page can be cached writable in the TLB (never true for
+/// a `P_CODE` page, so stores to compiled code always trap for W^X invalidation).
+fn nofault_with_writable(space: Space<'_>, addr: u64, kind: c_int) -> (*mut u8, bool) {
     let Some(entry) = space.pt(addr >> ffi::PAGE_BITS) else {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), false);
     };
-    if kind == ffi::MEM_WRITE as c_int && !writable(entry.flags()) {
-        return std::ptr::null_mut();
+    let flags = entry.flags();
+    if kind == ffi::MEM_WRITE as c_int && !writable(flags) {
+        return (std::ptr::null_mut(), false);
     }
     if kind == ffi::MEM_WRITE_PTRACE as c_int
-        && entry.flags() & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
+        && flags & (ffi::P_COW | ffi::P_GUARD | ffi::P_SHARED) != 0
     {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), false);
     }
-    entry
+    let host = entry
         .host()
         .unwrap()
-        .wrapping_add((addr & PAGE_MASK) as usize)
+        .wrapping_add((addr & PAGE_MASK) as usize);
+    let can_cache_write =
+        kind == ffi::MEM_WRITE as c_int && writable(flags) && flags & ffi::P_CODE == 0;
+    (host, can_cache_write)
 }
 
 /// Is a fault at `page` the stack growing down, and is it within `RLIMIT_STACK`?
@@ -326,10 +330,15 @@ fn break_cow(held: &mut ReadHeld, page: u64) -> bool {
 /// As [`mem_ptr`], whose read lock `held` is.
 #[cold]
 #[inline(never)]
-unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut u8 {
+unsafe fn past_eof_or_zapped(
+    mut held: ReadHeld,
+    mem: *mut ffi::mem,
+    addr: u64,
+    kind: c_int,
+) -> (*mut u8, bool) {
     let page = addr >> ffi::PAGE_BITS;
     if !held.space().pt(page).is_some_and(PtEntry::zapped) {
-        return std::ptr::null_mut();
+        return (std::ptr::null_mut(), false);
     }
     held.upgraded(|space| {
         if space.space().pt(page).is_some_and(PtEntry::zapped) {
@@ -337,7 +346,7 @@ unsafe fn past_eof_or_zapped(mut held: ReadHeld, mem: *mut ffi::mem, addr: u64, 
         }
     });
     // SAFETY: the caller's contract.
-    unsafe { mem_ptr(mem, addr, kind) }
+    unsafe { mem_ptr_with_writable(mem, addr, kind) }
 }
 
 /// Whether a debugger's write to a `PROT_NONE` page has somewhere to go.
@@ -381,32 +390,88 @@ fn forced_write_can_land(entry: &PtEntry) -> bool {
 /// `mem` is live, the read lock is held, and this is a guest thread.
 pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut u8 {
     // SAFETY: the caller's contract.
-    let mut held = unsafe { ReadHeld::assume(mem) };
+    unsafe { mem_ptr_with_writable(mem, addr, kind).0 }
+}
+
+/// Resolves `addr` for `kind` in a single page-table walk on the common path
+/// and also reports whether guest stores may write directly through the page
+/// without faulting (writable, not COW, not `P_CODE`, not given back).
+///
+/// The fast path stays a leaf function (no stack frame, no callee-saved spills)
+/// for mapped anonymous pages without special flags; faults, file mappings,
+/// COW breaks, W^X clears, discard take-back, ptrace, and armed watchpoints
+/// go to [`mem_ptr_slow`].
+///
+/// # Safety
+/// As [`mem_ptr`].
+unsafe fn mem_ptr_with_writable(mem: *mut ffi::mem, addr: u64, kind: c_int) -> (*mut u8, bool) {
+    // SAFETY: the caller's contract.
+    let held = unsafe { ReadHeld::assume(mem) };
+    let page = addr >> ffi::PAGE_BITS;
+    if let Some(entry) = held.pt(page)
+        && let Some(data) = entry.data()
+    {
+        let flags = entry.flags.load(Ordering::Acquire);
+        if (flags & (ffi::P_GUARD | ffi::P_NOACCESS | ffi::P_ANONYMOUS)) == ffi::P_ANONYMOUS {
+            let offset = entry.offset();
+            let can_write = (flags & (ffi::P_WRITE | ffi::P_COW | ffi::P_CODE)) == ffi::P_WRITE
+                && !data.is_given_back(offset);
+            if kind == ffi::MEM_READ as c_int {
+                let host = data
+                    .host()
+                    .cast::<u8>()
+                    .wrapping_add(offset + (addr & PAGE_MASK) as usize);
+                return (host, can_write);
+            }
+            if kind == ffi::MEM_WRITE as c_int
+                && can_write
+                && asbestos_diag::watch_pages()[0] == 0
+            {
+                let host = data
+                    .host()
+                    .cast::<u8>()
+                    .wrapping_add(offset + (addr & PAGE_MASK) as usize);
+                return (host, true);
+            }
+        }
+    }
+    // SAFETY: the caller's contract.
+    unsafe { mem_ptr_slow(held, mem, addr, kind) }
+}
+
+/// Slow path for [`mem_ptr_with_writable`]: absent pages (reservations and
+/// stack growth), file mappings, protection faults, ptrace writes, W^X code
+/// clears, COW breaks, discarded-page take-back, and armed watchpoints.
+///
+/// # Safety
+/// As [`mem_ptr`].
+#[cold]
+#[inline(never)]
+unsafe fn mem_ptr_slow(
+    mut held: ReadHeld,
+    mem: *mut ffi::mem,
+    addr: u64,
+    kind: c_int,
+) -> (*mut u8, bool) {
     let page = addr >> ffi::PAGE_BITS;
     let write = kind == ffi::MEM_WRITE as c_int || kind == ffi::MEM_WRITE_PTRACE as c_int;
     let ptrace = kind == ffi::MEM_WRITE_PTRACE as c_int;
 
-    if held.space().pt(page).is_none() && !resolve_absent(&mut held, page, kind) {
-        return std::ptr::null_mut();
-    }
-
-    // Host-side writes -- user_write, madvise's zeroing, the copy above --
-    // bypass the guest store gadgets, so the watchpoint records them here.
-    let watched = asbestos_diag::watch_pages();
-    if write && watched[0] != 0 {
-        let at = addr & !PAGE_MASK;
-        if at == watched[0] || at == watched[1] {
-            // The ring's field read walks a page table, which is this
-            // crate's; installed here because this is the one place a
-            // host-side write reaches the ring at all.
-            asbestos_diag::set_peek32_hook(mem_watch_peek32);
-            asbestos_diag::watch_record_memptr(addr);
-        }
-    }
-
+    let mut tried_absent = false;
+    let mut watched_checked = false;
     let mut cow_retries = 0;
-    while let Some(entry) = held.space().pt(page) {
-        let flags = entry.flags();
+    loop {
+        let Some(entry) = held.space().pt(page) else {
+            if tried_absent || !resolve_absent(&mut held, page, kind) {
+                return (std::ptr::null_mut(), false);
+            }
+            tried_absent = true;
+            continue;
+        };
+
+        // Acquire covers `P_CODE` too so the read path can decide speculative
+        // writability from this same entry without a second walk.
+        let flags = entry.flags.load(Ordering::Acquire);
 
         // A PROT_NONE page must fault on every access. Writes were already
         // refused for want of P_WRITE; reads were refused by nothing, so
@@ -429,12 +494,12 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // EFAULT there. Checked before `P_NOACCESS` so a ptrace write never
         // opens a host page behind a guarded `PROT_NONE` mapping.
         if flags & ffi::P_GUARD != 0 {
-            return std::ptr::null_mut();
+            return (std::ptr::null_mut(), false);
         }
         // A ptrace write is exempt: a debugger may write a page the process
         // itself cannot, which is what the branch below exists for.
         if flags & ffi::P_NOACCESS != 0 && (!ptrace || !forced_write_can_land(entry)) {
-            return std::ptr::null_mut();
+            return (std::ptr::null_mut(), false);
         }
         // After the protection, which is Linux's order: a store to a
         // read-only page past the end is SIGSEGV. See `crate::eof`. The flag
@@ -445,8 +510,31 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
             return unsafe { past_eof_or_zapped(held, mem, addr, kind) };
         }
         if !write {
-            break;
+            let host = entry.host().unwrap().wrapping_add((addr & PAGE_MASK) as usize);
+            // W^X and discard: never stamp a writable entry for a page holding
+            // compiled code or given back to the host.
+            let can_write =
+                writable(flags) && flags & ffi::P_CODE == 0 && !entry.is_given_back();
+            return (host, can_write);
         }
+
+        // Host-side writes -- user_write, madvise's zeroing, the copy above --
+        // bypass the guest store gadgets, so the watchpoint records them here.
+        if !watched_checked {
+            watched_checked = true;
+            let watched = asbestos_diag::watch_pages();
+            if watched[0] != 0 {
+                let at = addr & !PAGE_MASK;
+                if at == watched[0] || at == watched[1] {
+                    // The ring's field read walks a page table, which is this
+                    // crate's; installed here because this is the one place a
+                    // host-side write reaches the ring at all.
+                    asbestos_diag::set_peek32_hook(mem_watch_peek32);
+                    asbestos_diag::watch_record_memptr(addr);
+                }
+            }
+        }
+
         // A ptrace write goes through whatever the page's protection is,
         // which is `FOLL_FORCE`: a debugger sets a breakpoint in text the
         // process cannot write. It does **not** change the protection. This
@@ -461,7 +549,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // Linux's `check_vma_flags` answers `EFAULT` for `FOLL_FORCE` there,
         // and the host mapping behind a read-only one is read-only too.
         if flags & ffi::P_WRITE == 0 && (!ptrace || flags & ffi::P_SHARED != 0) {
-            return std::ptr::null_mut();
+            return (std::ptr::null_mut(), false);
         }
 
         // W^X: the page holds compiled guest code, and its blocks are about to be
@@ -469,10 +557,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         // every thread's cached writable TLB entry for it goes stale -- stores keep
         // coming back through here while blocks exist. It waits for a compile that has
         // started, whose block is then one of them.
-        //
-        // The flag as it is now, and once for both: a page that was marked in
-        // between would lose the mark and keep its blocks.
-        if entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 {
+        if flags & ffi::P_CODE != 0 {
             held.page_written(page, || {
                 entry.flags.fetch_and(!ffi::P_CODE, Ordering::AcqRel);
                 ST_WX_CLEARS.fetch_add(1, Ordering::Relaxed);
@@ -480,9 +565,11 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
             });
         }
 
-        if entry.flags() & ffi::P_COW == 0 {
+        let after_flags = entry.flags();
+        if after_flags & ffi::P_COW == 0 {
             entry.take_back();
-            break;
+            let host = entry.host().unwrap().wrapping_add((addr & PAGE_MASK) as usize);
+            return (host, !ptrace && after_flags & ffi::P_CODE == 0);
         }
         cow_retries += 1;
         if !break_cow(&mut held, page) || cow_retries >= 16 {
@@ -490,7 +577,7 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
         }
     }
 
-    nofault(held.space(), addr, kind)
+    nofault_with_writable(held.space(), addr, kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,8 +587,12 @@ pub(crate) unsafe fn mem_ptr(mem: *mut ffi::mem, addr: u64, kind: c_int) -> *mut
 /// A TLB miss: resolve it properly, because a miss can be a stack to grow or a
 /// copy-on-write to break. The TLB calls this from a guest thread, which holds
 /// the read lock for its quantum.
-unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> *mut c_void {
-    unsafe { mem_ptr(mem_of(mmu), addr, kind).cast() }
+unsafe fn translate(mmu: *mut ffi::mmu, addr: u64, kind: c_int) -> emu_tlb::Translation {
+    let (host, writable) = unsafe { mem_ptr_with_writable(mem_of(mmu), addr, kind) };
+    emu_tlb::Translation {
+        host: host.cast(),
+        writable,
+    }
 }
 
 /// A TLB read that never resolves a fault or upgrades `mem->lock`.
@@ -528,30 +619,10 @@ unsafe fn translate_read_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
         .cast()
 }
 
-/// A TLB fill for a *store*, which must not fault and must not change anything.
-///
-/// W^X: never stamp a writable entry for a page holding compiled code. Stores
-/// have to take the miss path above, which invalidates the page's blocks and
-/// clears `P_CODE` before the store is allowed to land. The same goes for a
-/// page that was given back to the host, which has to be told of the store.
-unsafe fn translate_write_nofault(mmu: *mut ffi::mmu, addr: u64) -> *mut c_void {
-    // SAFETY: as `translate`.
-    let held = unsafe { ReadHeld::assume(mem_of(mmu)) };
-    let space = held.space();
-    if space
-        .pt(addr >> ffi::PAGE_BITS)
-        .is_some_and(|entry| entry.flags.load(Ordering::Acquire) & ffi::P_CODE != 0 || entry.is_given_back())
-    {
-        return std::ptr::null_mut();
-    }
-    nofault(space, addr, ffi::MEM_WRITE as c_int).cast()
-}
-
 /// What `emu_tlb` dispatches a miss through, installed by `mem_init`.
 pub(crate) const TRANSLATOR: emu_tlb::Translator = emu_tlb::Translator {
     translate,
     translate_read_nofault,
-    translate_write_nofault,
 };
 
 // ---------------------------------------------------------------------------

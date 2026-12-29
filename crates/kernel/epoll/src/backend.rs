@@ -1,5 +1,6 @@
 //! Host readiness backend and transition batching.
 
+use std::mem::MaybeUninit;
 use std::ptr;
 
 use libc::c_int;
@@ -11,34 +12,29 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 
-const EMPTY_TRANSITION: (DescriptionId, u32) = (
-    DescriptionId {
-        slot: u32::MAX,
-        generation: 0,
-    },
-    0,
-);
-
 pub(crate) struct TransitionBatch {
-    entries: [(DescriptionId, u32); 32],
+    entries: [MaybeUninit<(DescriptionId, u32)>; 32],
     len: usize,
 }
 
 impl TransitionBatch {
     fn new() -> Self {
         Self {
-            entries: [EMPTY_TRANSITION; 32],
+            entries: [const { MaybeUninit::uninit() }; 32],
             len: 0,
         }
     }
 
     fn push(&mut self, transition: (DescriptionId, u32)) {
-        self.entries[self.len] = transition;
+        self.entries[self.len].write(transition);
         self.len += 1;
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (DescriptionId, u32)> + '_ {
-        self.entries[..self.len].iter().copied()
+        // SAFETY: `entries[..self.len]` were initialized by `push`.
+        self.entries[..self.len]
+            .iter()
+            .map(|slot| unsafe { slot.assume_init() })
     }
 }
 
@@ -211,7 +207,7 @@ impl Backend {
     /// there is no `None`. And zero is told apart, being what every wait begins with:
     /// as a timeout it took 19 us to find nothing, and as this flag 0.3.
     pub(crate) fn drain(&self, timeout: std::time::Duration) -> Result<TransitionBatch, c_int> {
-        let mut raw = [NO_EVENT; 32];
+        let mut raw = [MaybeUninit::<libc::kevent64_s>::uninit(); 32];
         let immediate = timeout.is_zero();
         let flags = if immediate { libc::KEVENT_FLAG_IMMEDIATE } else { libc::KEVENT_FLAG_NONE };
         let timeout_spec = libc::timespec {
@@ -219,12 +215,13 @@ impl Backend {
             tv_nsec: i64::from(timeout.subsec_nanos()),
         };
         let timeout_ptr = if immediate { ptr::null() } else { &timeout_spec };
+        // SAFETY: `raw` provides 32 writable `kevent64_s` slots; kernel initializes `0..count`.
         let count = unsafe {
             libc::kevent64(
                 self.fd.as_raw_fd(),
                 ptr::null(),
                 0,
-                raw.as_mut_ptr(),
+                raw.as_mut_ptr().cast::<libc::kevent64_s>(),
                 raw.len() as c_int,
                 flags,
                 timeout_ptr,
@@ -237,7 +234,9 @@ impl Backend {
             .guest);
         }
         let mut events = TransitionBatch::new();
-        for event in raw.into_iter().take(count as usize) {
+        for slot in &raw[..count as usize] {
+            // SAFETY: `kevent64` initialized the first `count` entries.
+            let event = unsafe { slot.assume_init() };
             let token = event.udata;
             if token == u64::MAX {
                 // The notification pipe mirrors Core's durable ready queue. It

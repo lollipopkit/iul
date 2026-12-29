@@ -46,6 +46,8 @@ fn apply_attr(dirent: &Dirent, attr: ffi::Attr) -> Result<()> {
             }
             let size = u64::try_from(size).map_err(|_| EINVAL)?;
             dirent.inode.set_size(&mut body, size)?;
+            body.touch_mtime();
+            return Ok(());
         }
     }
     body.ctime = Timespec::now();

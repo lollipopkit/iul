@@ -612,7 +612,7 @@ pub unsafe fn task_destroy(pids: &PidsHeld, task: *mut ffi::task) {
         // Given back where it was taken from. Linux drops the count in
         // release_task, which is here: when the parent reaps, not when the task
         // exits, so a guest that forks and never waits stays at its limit.
-        proccount_remove(pids, (*taskview::creds_of(task)).nproc_uid());
+        proccount_remove(pids, (*(*task).creds.get()).nproc_uid());
         // Still set only if this task never reached the run loop -- a clone
         // that failed after copy_task, which sys_clone destroys. A task that
         // did run moved the handle into its cleanup struct, and its own pthread

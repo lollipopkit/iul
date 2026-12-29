@@ -147,7 +147,10 @@ fn a_page_given_back_is_taken_back_by_the_store_that_uses_it() {
     // SAFETY: as above; the read lock is what a translation is made under.
     let a_load_may_store = |page: u64| {
         let _held = read();
-        !unsafe { (crate::fault::TRANSLATOR.translate_write_nofault)(&raw mut (*mem).mmu, page << 12) }.is_null()
+        unsafe {
+            (crate::fault::TRANSLATOR.translate)(&raw mut (*mem).mmu, page << 12, ffi::MEM_READ as c_int)
+        }
+        .writable
     };
 
     write().map_nothing(first, 3 * per, ffi::P_READ | ffi::P_WRITE).unwrap();

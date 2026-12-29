@@ -169,6 +169,34 @@ for_each_condition make_compare, fused_subs32_reg, reg, w, 1
 .endr
 
 /*
+ * TST (ANDS XZR/WZR) and B.cond (eq/ne, mi/pl) fused into one gadget.
+ * Immediate form code stream: [gadget][ops][mask][slot if it holds][slot if not]
+ * Register form code stream:  [gadget][ops][slot if it holds][slot if not]
+ */
+.macro make_tst_imm cond, name, w
+.gadget \name\()_bcond_\cond
+    first
+    ldr x12, [_pc], #8
+    ands \w\()10, \w\()10, \w\()12
+    store_flags
+    chain_if b.\cond
+.endm
+.macro make_tst_reg cond, name, w
+.gadget \name\()_bcond_\cond
+    first
+    second x11
+    ands \w\()10, \w\()10, \w\()11
+    store_flags
+    chain_if b.\cond
+.endm
+.irp cond, eq, mi
+    make_tst_imm \cond, fused_tst_imm_64, x
+    make_tst_imm \cond, fused_tst_imm_32, w
+    make_tst_reg \cond, fused_tst_reg_64, x
+    make_tst_reg \cond, fused_tst_reg_32, w
+.endr
+
+/*
  * CBZ, and CBNZ with the slots swapped.
  * Code stream: [gadget][where Rt is][slot if zero][slot if not]
  */
@@ -247,17 +275,14 @@ make_cbz cbz_32, w
     and x10, x10, #0x00ffffffffffffff
     eor x11, x10, x10, lsr #12
     and x11, x11, #(FIBER_CACHE_SIZE - 1)
-    add x12, _tlb, #(TLB_block_cache - TLB_entries)
-    ldr x9, [x12, x11, lsl #3]
+    ldr x9, [_bcache, x11, lsl #3]
     cbz x9, to_address
     ldr x11, [x9, #FIBER_BLOCK_addr]
     cmp x11, x10
     b.ne to_address
-    add x12, x12, #(TLB_block_cache_gen - TLB_block_cache)
-    ldr w11, [x12]
-    ldr x12, [_cpu, #LOCAL_invalidate_gen]
-    cbz x12, to_address
-    ldr w12, [x12]
+    cbz _invgen, to_address
+    ldur w11, [_tlb, #(TLB_block_cache_gen - TLB_entries)]
+    ldr w12, [_invgen]
     cmp w11, w12
     b.ne to_address
     add _pc, x9, #FIBER_BLOCK_code
@@ -338,33 +363,25 @@ ret_elsewhere:
     b fiber_exit
 
 /*
- * CSEL, CSINC, CSINV and CSNEG: one gadget per operation and condition, as the
- * branches have and for the same reason -- the decoder knows the condition, so a
- * jump table on it is an indirect branch for nothing. AL and NV are the decoder's.
- * Code stream: [gadget][ops][the mask of the result, all ones or the low half]
- *
- * The operation is done at 64 bits either way, since none of the four carries
- * downwards.
- *
- * These were four gadgets of thirty instructions each until 2026-12-25.
+ * CSEL, CSINC, CSINV and CSNEG: split by 64/32-bit width so no 8-byte mask
+ * word sits in the code stream and 32-bit forms zero-extend natively.
+ * Code stream: [gadget][ops]
  */
-.macro make_select op
+.macro make_select op, bits, w
 .irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
-.gadget \op\()_\cond
+.gadget \op\()_\bits\()_\cond
     first
     second x11
-    ldr x13, [_pc], #8
     load_flags
-    \op x10, x10, x11, \cond
-    and x10, x10, x13
+    \op \w\()10, \w\()10, \w\()11, \cond
     result
 .endr
 .endm
 
-make_select csel
-make_select csinc
-make_select csinv
-make_select csneg
+.irp op, csel, csinc, csinv, csneg
+    make_select \op, 64, x
+    make_select \op, 32, w
+.endr
 
 /*
  * gadget_prebuilt_entry — entry point for a "prebuilt gadget" (specialized block).

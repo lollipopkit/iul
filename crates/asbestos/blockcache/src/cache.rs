@@ -157,6 +157,9 @@ pub struct Cache {
     /// can be freed. `asbestos->jetsam_lock` is what makes that wait; this is
     /// only the list.
     jetsam: Vec<Held>,
+    /// Mirrors `!jetsam.is_empty()` for lock-free checks on every syscall exit
+    /// in [`Asbestos::collect_jetsam`].
+    has_jetsam: Arc<AtomicBool>,
     /// How much gadget memory the live blocks take, for the resize trace.
     mem_used: usize,
 }
@@ -179,6 +182,7 @@ impl Cache {
             by_page: vec![NONE; PAGE_BUCKETS],
             occupied: (0..PAGE_BUCKETS).map(|_| AtomicBool::new(false)).collect(),
             jetsam: Vec::new(),
+            has_jetsam: Arc::new(AtomicBool::new(false)),
             mem_used: 0,
         }
     }
@@ -187,6 +191,12 @@ impl Cache {
     /// without the lock.
     pub(crate) fn occupancy(&self) -> Arc<[AtomicBool]> {
         Arc::clone(&self.occupied)
+    }
+
+    /// Whether jetsam is pending, shared with [`Asbestos`] for its lock-free
+    /// syscall-exit check.
+    pub(crate) fn has_jetsam_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.has_jetsam)
     }
 
     /// Whether any retired blocks are waiting for reclamation.
@@ -399,6 +409,7 @@ impl Cache {
         self.unindex(block);
         self.header(block).is_jetsam.store(true, Ordering::Relaxed);
         self.jetsam.push(block);
+        self.has_jetsam.store(true, Ordering::Release);
     }
 
     /// Is there a block of this page? With the lock held; [`Asbestos`] answers
@@ -436,6 +447,7 @@ impl Cache {
             // in no index, and freed once because drained.
             unsafe { Block::free(block.as_ptr()) };
         }
+        self.has_jetsam.store(false, Ordering::Release);
     }
 
     /// Free every block, retired or not, and shrink tables in place without fresh
@@ -462,6 +474,7 @@ impl Cache {
         }
         self.nodes = Vec::new();
         self.jetsam = Vec::new();
+        self.has_jetsam.store(false, Ordering::Release);
         self.free = NONE;
         self.count = 0;
         self.mem_used = 0;

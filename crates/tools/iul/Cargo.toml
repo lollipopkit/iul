@@ -64,11 +64,8 @@ kernel-offloadexec = { path = "../../kernel/offloadexec" }
 fs-mount = { path = "../../fs/mount" }
 kernel-taskcalls = { path = "../../kernel/taskcalls" }
 kernel-pids = { path = "../../kernel/pids" }
-kernel-fsinfo = { path = "../../kernel/fsinfo" }
-fs-fdobj = { path = "../../fs/fdobj" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
-kernel-proctree = { path = "../../kernel/proctree" }
 # The whole Rust half of the kernel, as an rlib. Depending on it rather than
 # linking `libiul.a` is what keeps one copy of the standard library in this
 # binary: `libiul.a` carries the staticlib's, and under the release profile's

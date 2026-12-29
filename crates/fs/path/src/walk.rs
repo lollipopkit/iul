@@ -25,6 +25,7 @@
 //! `RESOLVE_NO_SYMLINKS` first, then `RESOLVE_CACHED`, then
 //! `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_XDEV` and the two scoping flags.
 
+use std::borrow::Cow;
 use std::ffi::CStr;
 
 use libc::c_int;
@@ -197,21 +198,20 @@ pub fn resolve(
     //
     // `"/"` becoming `None` is what the old `filter(|b| *b != b"/")` did, and
     // falls out of the same rule.
-    let mut base: Option<Vec<u8>> = at
-        .map(|b| {
-            let mut v = b.to_vec();
-            while v.last() == Some(&b'/') {
-                v.pop();
+    let mut base: Option<Cow<'_, [u8]>> = at
+        .map(|mut b| {
+            while b.last() == Some(&b'/') {
+                b = &b[..b.len() - 1];
             }
-            v
+            Cow::Borrowed(b)
         })
         .filter(|v| !v.is_empty());
-    let mut remaining: Vec<u8> = input.to_vec();
+    let mut remaining: Cow<'_, [u8]> = Cow::Borrowed(input);
 
     // `RESOLVE_BENEATH`'s floor is the starting directory itself, and `..`
     // there is refused rather than absorbed.
     let floor = if scope.beneath {
-        base.as_ref().map_or(0, Vec::len)
+        base.as_ref().map_or(0, |v| v.len())
     } else {
         root_floor
     };
@@ -246,8 +246,8 @@ pub fn resolve(
                 restart_at,
                 expanded,
             } => {
-                base = restart_at;
-                remaining = expanded;
+                base = restart_at.map(Cow::Owned);
+                remaining = Cow::Owned(expanded);
             }
         }
     }
@@ -352,9 +352,13 @@ impl Walk<'_> {
     fn pass(&mut self, base: Option<&[u8]>, input: &[u8], last: AtLast) -> Result<Pass> {
         let root = self.root;
         let root_floor = self.floor;
-        let mut out: Vec<u8> = base.map(|b| b.to_vec()).unwrap_or_default();
-        if out.len() + 2 > MAX_PATH {
+        let base_len = base.map_or(0, |b| b.len());
+        if base_len + 2 > MAX_PATH {
             return Err(ENAMETOOLONG);
+        }
+        let mut out = Vec::with_capacity((base_len + input.len() + 1).min(MAX_PATH));
+        if let Some(b) = base {
+            out.extend_from_slice(b);
         }
 
         // POSIX: a trailing slash requires the path to name a directory. For a
@@ -593,11 +597,7 @@ impl Walk<'_> {
 
 /// The id of the mount `path` is on: what `RESOLVE_NO_XDEV` compares.
 fn mount_id_of(path: &[u8]) -> u32 {
-    let mut buf = Vec::with_capacity(path.len() + 1);
-    buf.extend_from_slice(path);
-    buf.push(0);
-    let path = CStr::from_bytes_until_nul(&buf).expect("terminated just above");
-    fs_mounttable::mount_find(path).id
+    fs_mounttable::find_mount_for_bytes(path).0.id
 }
 
 /// Split off the leading component, returning it and what follows with any
@@ -658,7 +658,9 @@ fn readlink(path: &[u8], known_link: bool) -> Result<Option<Link>> {
         if let Some(file) = fs.magic_link(mount, trimmed)? {
             return Ok(Some(Link::Open(file)));
         }
-        let mut buf = vec![0u8; MAX_PATH];
+        let mut buf = READLINK_SCRATCH
+            .with(|c| c.take())
+            .unwrap_or_else(|| Box::new([0u8; MAX_PATH]));
         // One less than the buffer: readlink does not write a terminator, and
         // the length it returns is used to size the result below.
         //
@@ -667,17 +669,21 @@ fn readlink(path: &[u8], known_link: bool) -> Result<Option<Link>> {
         // gets, and the `res < 0` below already treats both the same way.
         let last = buf.len() - 1;
         let res = fs.readlink(mount, trimmed, &mut buf[..last]);
+        let target = (res >= 0).then(|| buf[..res as usize].to_vec());
+        READLINK_SCRATCH.with(|c| {
+            let prev = c.take();
+            c.set(prev.or(Some(buf)));
+        });
         if res < 0 && known_link && res != EINVAL as isize {
             return Err(res as c_int);
         }
-        if res < 0 {
+        let Some(target) = target else {
             // Not a symlink, or a filesystem with no readlink at all: both
             // mean "carry on treating it as a name".
             return Ok(None);
-        }
-        buf.truncate(res as usize);
+        };
         Ok(Some(Link::Text {
-            target: buf,
+            target,
             magic: fs.is_magic_link(mount, trimmed),
             in_memory: fs.links_in_memory(),
         }))
@@ -798,24 +804,32 @@ fn permits_despite_mode(mount: &ffi::mount, trimmed: &CStr, want: c_int) -> bool
     mount.fs.is_some_and(|fs| fs.permits_despite_mode(mount, trimmed, want))
 }
 
+thread_local! {
+    /// Reusable per-thread buffer for `fs.readlink`, avoiding a 4 KiB heap
+    /// allocation and zeroing on every symlink lookup.
+    static READLINK_SCRATCH: std::cell::Cell<Option<Box<[u8; MAX_PATH]>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Find the mount `path` falls in, run `f` against it and the path trimmed to
 /// be relative to it, and release the mount however `f` ends.
 fn with_mount<T>(path: &[u8], f: impl FnOnce(&ffi::mount, &CStr) -> Result<T>) -> Result<T> {
-    // find_mount_and_trim_path rewrites the buffer in place, so it gets its
-    // own copy rather than the caller's.
-    let mut buf = Vec::with_capacity(path.len() + 1);
-    buf.extend_from_slice(path);
-    buf.push(0);
-
-    // No null check: `mount_find` panics when nothing is mounted rather than
-    // answering one, so the `if mount.is_null() { ENOENT }` that stood here was
-    // unreachable and the guard type makes saying so free.
-    let mount = fs_mounttable::find_mount_and_trim_path(&mut buf);
-    // Still NUL-terminated -- the trim only moves the contents down.
-    let trimmed = CStr::from_bytes_until_nul(&buf).expect("the trim keeps the NUL");
-    // Lent: `mount` outlives the call and is released by its own drop,
-    // however `f` ends. It was handed over as a raw pointer each caller
-    // dereferenced in an `unsafe` block until 2026-10-17.
+    let (mount, trim) = fs_mounttable::find_mount_for_bytes(path);
+    let rel = &path[trim..];
+    // Most mount-relative paths fit in 256 bytes, avoiding a heap allocation
+    // and memmove on every path component.
+    let mut stack = [0u8; 256];
+    if rel.len() < stack.len() {
+        stack[..rel.len()].copy_from_slice(rel);
+        stack[rel.len()] = 0;
+        let trimmed =
+            CStr::from_bytes_until_nul(&stack[..=rel.len()]).expect("NUL written at rel.len()");
+        return f(&mount, trimmed);
+    }
+    let mut heap = Vec::with_capacity(rel.len() + 1);
+    heap.extend_from_slice(rel);
+    heap.push(0);
+    let trimmed = CStr::from_bytes_until_nul(&heap).expect("NUL written at end");
     f(&mount, trimmed)
 }
 

@@ -243,8 +243,17 @@ fn populate(first: u64, pages: u64, write: bool) -> Result<(), Errno> {
         if flags & ffi::P_GUARD != 0 {
             return Err(Errno::EFAULT);
         }
-        if mapped.is_none() && held.resolve(page << PAGE_BITS, kind).is_null() {
-            return Err(Errno::ENOMEM);
+        let needs_resolve = mapped.is_none()
+            || flags & ffi::P_ANONYMOUS == 0
+            || (write && flags & ffi::P_COW != 0);
+        if needs_resolve {
+            let addr = page << PAGE_BITS;
+            if held.resolve(addr, kind).is_null() {
+                if held.space().bus_error(addr, write) {
+                    return Err(Errno::EFAULT);
+                }
+                return Err(Errno::ENOMEM);
+            }
         }
     }
     Ok(())

@@ -476,7 +476,7 @@ pub struct PidsHeld(PhantomData<*const ()>);
 // holding `pids_lock`, and `!Sync` keeps the reference there.
 unsafe impl locks::mutex::Held for PidsHeld {
     fn held(&self) -> &locks::mutex::lock_t {
-        &pids_lock
+        &PIDS_LOCK
     }
 }
 
@@ -548,7 +548,7 @@ impl PidsGuard {
     pub fn take() -> PidsGuard {
         // Recursion deadlocks rather than being undefined: a default mutex,
         // and `-DLOCK_DEBUG=1` names the site.
-        PidsGuard { _held: locks::guard!(&pids_lock) }
+        PidsGuard { _held: locks::guard!(&PIDS_LOCK) }
     }
 
     /// The lock if it is free, and `None` rather than a wait.
@@ -566,7 +566,7 @@ impl PidsGuard {
         // `try_guard!` is the `if` this was not: `then_some` built and dropped
         // a guard -- an unlock -- on the failing branch, releasing a lock
         // another thread held. `a_failed_try_take_leaves_the_holders_lock_held`.
-        Some(PidsGuard { _held: locks::try_guard!(&pids_lock)? })
+        Some(PidsGuard { _held: locks::try_guard!(&PIDS_LOCK)? })
     }
 
     /// The task with this pid, including a zombie.
@@ -971,8 +971,7 @@ impl PidsGuard {
 /// its own `Sync` now, so a shared reference to it is the ordinary thing and
 /// there is no mutable global left here. The symbol does not move: a `static`
 /// whose type has interior mutability is still writable data.
-#[unsafe(no_mangle)]
-pub static pids_lock: locks::mutex::lock_t = locks::mutex::lock_t::new();
+static PIDS_LOCK: locks::mutex::lock_t = locks::mutex::lock_t::new();
 
 // `pids_lock_ref` was here until 2026-10-17, for `waitcalls`' wait to name the
 // lock it parks under; a `&PidsHeld` is that now (`locks::mutex::Held`).
@@ -990,7 +989,7 @@ pub static pids_lock: locks::mutex::lock_t = locks::mutex::lock_t::new();
 /// and needs no `-DLOCK_DEBUG=1` — which matters, because that build is the one
 /// nobody runs by default and this rule is broken on a path that is.
 pub fn held_by_this_thread() -> bool {
-    locks::mutex::held_by_this_thread(&pids_lock)
+    locks::mutex::held_by_this_thread(&PIDS_LOCK)
 }
 
 // A `__mod_init_func` constructor initialised `pids_lock` before `main` until

@@ -440,9 +440,9 @@ impl Db {
     /// write transaction.
     pub fn inode_orphaned(&self, inode: InodeT) {
         {
-            // Check `PRAGMA data_version` under `inner` before trusting `Some(false)`
-            // so an external connection's unlink within the last 100 ms cannot be
-            // missed, while keeping lock order strictly `inner -> cache`.
+            // Re-check `PRAGMA data_version` under `inner` so unlinks made by
+            // another SQLite connection are always noticed before concluding an
+            // inode still has a name, keeping lock order strictly `inner -> cache`.
             let conn = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             self.notice_others(&conn);
             let state = self

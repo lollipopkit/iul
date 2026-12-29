@@ -1,8 +1,9 @@
 [package]
 name = "asbestos-gen"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -27,6 +28,3 @@ asbestos-vector = { path = "../vector" }
 asbestos-blockcache = { path = "../blockcache" }
 # The ID register values a guest reads, from the table HWCAP is built from.
 asbestos-features = { path = "../features" }
-# The types, and `current` -- both the foundation's. This crate names no
-# field accessor, so it does not depend on `taskview`, a layer above it.
-libc = "0.2"

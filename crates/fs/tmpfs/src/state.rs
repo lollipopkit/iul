@@ -45,7 +45,7 @@ impl DirPos {
             DirPos::Dot => 0,
             DirPos::DotDot => 1,
             DirPos::Child(i) => (i as c_ulong).wrapping_add(2),
-            DirPos::End => c_ulong::MAX,
+            DirPos::End => i64::MAX as c_ulong,
         }
     }
 
@@ -53,7 +53,7 @@ impl DirPos {
         match cookie {
             0 => DirPos::Dot,
             1 => DirPos::DotDot,
-            c_ulong::MAX => DirPos::End,
+            n if n >= i64::MAX as c_ulong => DirPos::End,
             n => DirPos::Child(n - 2),
         }
     }

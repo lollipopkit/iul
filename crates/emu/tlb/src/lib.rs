@@ -38,9 +38,9 @@
 //! a copy-on-write page does the copy inside the translate and bumps the
 //! generation itself, so the first pass essentially always retries once. The
 //! loop is bounded at eight, because a thread that keeps remapping could
-//! otherwise livelock this one — past the cap it takes the last translation and
-//! stamps the generation that goes with it, and the per-block coherence check
-//! catches anything later.
+//! otherwise livelock this one — past the cap it returns the last translation
+//! stamped with the pre-translate generation, so subsequent TLB lookups see the
+//! mismatch and miss rather than caching an unvalidated pointer as current.
 
 
 use std::ffi::{c_int, c_void};
@@ -56,6 +56,16 @@ pub mod cas128;
 /// symbol-level offload's handler context carries a `struct tlb *`.
 pub use ffi::tlb as ffi_tlb;
 
+/// Result of translating a guest page on a TLB miss.
+#[derive(Clone, Copy, Debug)]
+pub struct Translation {
+    /// Host address of the translated page, or null on fault.
+    pub host: *mut c_void,
+    /// Whether guest stores may write directly through this TLB entry without
+    /// faulting (writable, not COW, not `P_CODE`, not given back).
+    pub writable: bool,
+}
+
 /// What a miss asks of the address space above it, which is
 /// `crates/kernel/pagetable`'s and so cannot be called from here directly.
 ///
@@ -65,13 +75,16 @@ pub use ffi::tlb as ffi_tlb;
 /// would have been dereferenced. A hook installed once says the same thing.
 #[derive(Clone, Copy)]
 pub struct Translator {
-    /// The host address for `page` as `kind` (`MEM_READ` or `MEM_WRITE`),
-    /// resolving a fault -- a stack to grow, a copy-on-write to break. Null if
-    /// the guest may not have it.
+    /// The host address and speculative write permission for `page` as `kind`
+    /// (`MEM_READ` or `MEM_WRITE`), resolving a fault -- a stack to grow, a
+    /// copy-on-write to break. `host` is null if the guest may not have it.
+    ///
+    /// Returning writability alongside the host address keeps a TLB read miss
+    /// to a single page-table walk inside the seqlock window.
     ///
     /// # Safety
     /// `mmu` is live, and this thread holds its address space's read lock.
-    pub translate: unsafe fn(mmu: *mut ffi::mmu, page: u64, kind: c_int) -> *mut c_void,
+    pub translate: unsafe fn(mmu: *mut ffi::mmu, page: u64, kind: c_int) -> Translation,
     /// As `translate` for `MEM_READ`, but null instead of resolving a fault or
     /// upgrading `mem->lock`: the block compiler uses it while holding
     /// `asbestos.cache()` so lock order is never inverted.
@@ -79,12 +92,6 @@ pub struct Translator {
     /// # Safety
     /// As `translate`.
     pub translate_read_nofault: unsafe fn(mmu: *mut ffi::mmu, page: u64) -> *mut c_void,
-    /// As `translate` for `MEM_WRITE`, but null instead of resolving a fault:
-    /// a read miss uses it to fill write permission speculatively.
-    ///
-    /// # Safety
-    /// As `translate`.
-    pub translate_write_nofault: unsafe fn(mmu: *mut ffi::mmu, page: u64) -> *mut c_void,
 }
 
 static TRANSLATOR: std::sync::OnceLock<Translator> = std::sync::OnceLock::new();
@@ -335,7 +342,7 @@ fn host_page_size() -> usize {
 pub unsafe fn give_back(mmu: *const ffi::mmu) -> usize {
     let host_page = host_page_size();
     let from = std::mem::offset_of!(ffi::tlb, entries).next_multiple_of(host_page);
-    let end = std::mem::offset_of!(ffi::tlb, block_cache_gen) / host_page * host_page;
+    let end = std::mem::offset_of!(ffi::tlb, frame) / host_page * host_page;
     if from >= end {
         return 0;
     }
@@ -465,6 +472,40 @@ fn leave_the_space(tlb: &mut ffi::tlb) {
     }
 }
 
+/// Cold seqlock retry loop when `mmu->changes` moved during a miss.
+///
+/// Kept out-of-line so LLVM does not unroll 8 retries into [`tlb_handle_miss`].
+///
+/// # Safety
+/// As [`tlb_handle_miss`].
+#[cold]
+#[inline(never)]
+unsafe fn retry_miss(
+    translate: unsafe fn(*mut ffi::mmu, u64, c_int) -> Translation,
+    tlb: *mut ffi::tlb,
+    mmu: *mut ffi::mmu,
+    page: u64,
+    kind: c_int,
+) -> (u64, Translation) {
+    let mut attempt = 0;
+    loop {
+        let at = unsafe { generation(mmu) };
+        unsafe { (*tlb).mem_changes = at };
+        let tr = unsafe { translate(mmu, page, kind) };
+        if unsafe { generation(mmu) } == at {
+            return (at, tr);
+        }
+        if attempt >= 7 {
+            // Leave `at` at the pre-translate generation (which is already
+            // known to differ from `generation(mmu)`), so the entry stamped by
+            // `tlb_handle_miss` will miss on the next lookup instead of caching
+            // an unvalidated translation under the newer generation.
+            return (at, tr);
+        }
+        attempt += 1;
+    }
+}
+
 /// Translate `addr` and cache the result. Null if the guest may not have it,
 /// with `segfault_addr` left for the caller to report.
 ///
@@ -480,61 +521,34 @@ pub unsafe extern "C" fn tlb_handle_miss(
 ) -> *mut c_void {
     let mmu = unsafe { (*tlb).mmu };
     let page = page_base(addr);
+    let translate = translator().translate;
 
     // The seqlock; see the module comment.
-    // `gen` is a keyword in edition 2024, which is why the local is `at` and
-    // the generated field is `gen_`.
-    let mut at;
-    let mut ptr;
-    let mut attempt = 0;
-    loop {
-        at = unsafe { generation(mmu) };
-        // No flush when the generation has moved: the entry is stamped below
-        // and a stale one is refused by its stamp. See `tlb_refresh`.
-        unsafe { (*tlb).mem_changes = at };
-        ptr = unsafe { (translator().translate)(mmu, page, kind) };
-        if unsafe { generation(mmu) } == at {
-            break;
-        }
-        if attempt >= 8 {
-            // Take the post-translate generation, so the entry stamped below is
-            // at least self-consistent with this last translation.
-            at = unsafe { generation(mmu) };
-            unsafe { (*tlb).mem_changes = at };
-            break;
-        }
-        attempt += 1;
+    let mut at = unsafe { generation(mmu) };
+    // No flush when the generation has moved: the entry is stamped below
+    // and a stale one is refused by its stamp. See `tlb_refresh`.
+    unsafe { (*tlb).mem_changes = at };
+    let mut tr = unsafe { translate(mmu, page, kind) };
+    if unsafe { generation(mmu) } != at {
+        (at, tr) = unsafe { retry_miss(translate, tlb, mmu, page, kind) };
     }
 
-    if ptr.is_null() {
+    if tr.host.is_null() {
         unsafe { (*tlb).segfault_addr = addr };
         return std::ptr::null_mut();
     }
 
-    debug_assert_eq!(ptr as u64 & WITHIN_PAGE, 0, "a guest page starts at a multiple of its size");
+    debug_assert_eq!(tr.host as u64 & WITHIN_PAGE, 0, "a guest page starts at a multiple of its size");
     unsafe {
         let entry = &mut (*tlb).entries[index(addr)];
         entry.page = page;
-        entry.host = ptr as usize;
+        entry.host = tr.host as usize;
         // The generation this host pointer is valid for. A hit is trustworthy
         // only while `mmu->changes` still equals it.
         // bindgen renames `gen` to `gen_`: it is a keyword in edition 2024.
         entry.gen_ = at as usize;
-
-        entry.page_if_writable = if kind == ffi::MEM_WRITE as c_int {
-            page
-        } else {
-            // A read miss asks speculatively whether the page is writable too,
-            // so that the store which usually follows a load does not miss
-            // again. It must not *fault*: this is the no-fault entry point, and
-            // a copy-on-write break here would do the copy for a read.
-            if (translator().translate_write_nofault)(mmu, page).is_null() {
-                not_writable(page)
-            } else {
-                page
-            }
-        };
-        ptr.wrapping_byte_add((addr & WITHIN_PAGE) as usize)
+        entry.page_if_writable = if tr.writable { page } else { not_writable(page) };
+        tr.host.wrapping_byte_add((addr & WITHIN_PAGE) as usize)
     }
 }
 
@@ -760,5 +774,30 @@ mod tests {
         // The entry has `addr & ~0xfff`, not `addr >> 12`, because the gadgets
         // subtract it from the address, and what is left is where in the page.
         assert_eq!(page_base(0x1234_5678), 0x1234_5000);
+    }
+
+    #[test]
+    fn exhausted_seqlock_retries_stamp_pre_translate_generation() {
+        unsafe fn churning_translate(mmu: *mut ffi::mmu, page: u64, _kind: c_int) -> Translation {
+            // Simulate a concurrent remap bumping `mmu->changes` during translation.
+            // SAFETY: test owns `mmu`.
+            space_changed(unsafe { &(*mmu).changes });
+            Translation { host: page as *mut c_void, writable: true }
+        }
+
+        with_tlb(|tlb, _| {
+            // SAFETY: `with_tlb` provides a live TLB and MMU owned by this thread.
+            unsafe {
+                let mmu = (*tlb).mmu;
+                let (stamped, tr) = retry_miss(churning_translate, tlb, mmu, 0x4000, 0);
+                let current = generation(mmu);
+                assert_eq!(tr.host, 0x4000 as *mut c_void);
+                assert_ne!(
+                    stamped, current,
+                    "exhausted retries must not stamp the post-translate generation"
+                );
+                assert_eq!((*tlb).mem_changes, stamped);
+            }
+        });
     }
 }

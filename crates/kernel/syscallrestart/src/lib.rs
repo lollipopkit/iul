@@ -70,11 +70,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-/// The syscall numbers, generated from `crates/kernel/syscalltable`.
-pub mod nr {
-    #![allow(dead_code)]
-    include!(concat!(env!("OUT_DIR"), "/syscall_numbers.rs"));
-}
+/// AArch64 Linux syscall numbers (shared with `crates/kernel/syscalltable`).
+pub mod nr;
 
 /// The size of one `svc` instruction, which is what a rewind steps back over.
 const SVC_LEN: u64 = 4;

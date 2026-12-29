@@ -186,11 +186,7 @@ pub unsafe fn handle_interrupt(interrupt: c_int) {
         ffi::INT_UNDEFINED => unsafe { handle_int_undefined() },
         ffi::INT_BREAKPOINT => unsafe { handle_int_breakpoint() },
         ffi::INT_DEBUG => {
-            let info = ffi::siginfo_ {
-                sig: ffi::SIGTRAP_ as c_int,
-                code: ffi::TRAP_TRACE_ as c_int,
-                ..Default::default()
-            };
+            let info = ffi::siginfo_::new(ffi::SIGTRAP_ as c_int, ffi::TRAP_TRACE_ as c_int);
             signaldeliver::force_deliver_signal(ffi::SIGTRAP_ as c_int, info);
         }
         ffi::INT_TIMER => {
@@ -347,20 +343,12 @@ fn report_continued() {
         if let Some(g) = parent.group() {
             kernel_tgroup::tgroup_notify_child_exit(g);
         }
-        // `mut`: a union member is written below, and a bindgen union field
-        // cannot be named in a struct literal.
-        let mut info = ffi::siginfo_ {
-            sig: ffi::SIGCHLD_ as c_int,
-            code: ffi::CLD_CONTINUED_ as c_int,
-            ..Default::default()
-        };
-        info.__bindgen_anon_1.child.pid = leader_pid;
-        info.__bindgen_anon_1.child.uid = me.creds().uid();
+        let mut info = ffi::siginfo_::new(ffi::SIGCHLD_ as c_int, ffi::CLD_CONTINUED_ as c_int);
         // `SIGCONT`: what Linux's do_notify_parent_cldstop puts in si_status
         // for CLD_CONTINUED, and what a handler reads. This was 0xffff -- the
         // *wait* loop's encoding of a continue, which the handler is not the
         // wait loop and never decodes.
-        info.__bindgen_anon_1.child.status = ffi::SIGCONT_ as c_int;
+        info.set_child(leader_pid, me.creds().uid(), ffi::SIGCONT_ as c_int, 0, 0);
         signaldeliver::send_exit_signal(parent, ffi::SIGCHLD_ as c_int, info);
     }
 }

@@ -400,7 +400,7 @@ pub fn deliver_signal(to: Target<'_>, sig: c_int, info: SigInfo) {
 /// Linux's `send_sig_info(sig, SEND_SIG_PRIV, task)`, whose `si_code` is
 /// `SI_KERNEL` (`ptrace_attach_probe`'s GETSIGINFO after an attach).
 pub fn ptrace_signal(task: kernel_pids::Task<'_>, sig: c_int) {
-    send_signal(Target::Task(task), sig, SigInfo { sig, ..receive::kernel_info() });
+    send_signal(Target::Task(task), sig, SigInfo::new(sig, ffi::SI_KERNEL_ as c_int));
 }
 
 /// `crates/kernel/ptrace`'s wake hook, for `PTRACE_INTERRUPT`: make the task

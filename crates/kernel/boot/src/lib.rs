@@ -209,7 +209,10 @@ pub fn install_run_hooks() {
     // puts in every `lock_t` under `-DLOCK_DEBUG=1` and two `asbestos` crates
     // put in a trace line. All three are below `kernel` and the answer is a
     // `thread_local!` in `crates/kernel/abi`.
-    currentpid::set_hook(|| taskview::current_pid());
+    fn current_pid_hook() -> c_int {
+        taskview::current_pid()
+    }
+    currentpid::set_hook(current_pid_hook);
 }
 
 /// Build the first task and make it `current`.

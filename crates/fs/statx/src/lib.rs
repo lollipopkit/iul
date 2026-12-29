@@ -269,37 +269,6 @@ pub fn encode(out: &mut [u8], info: &FileInfo, requested: u32) -> u32 {
     mask
 }
 
-// ---------------------------------------------------------------------------
-// The C ABI
-// ---------------------------------------------------------------------------
-
-/// The fields the C side has, in the order `fs/stat.c` reads them off a
-/// `struct statbuf`. Mirrored rather than bindgen'd because `struct statbuf`
-/// is the *internal* shape and this is the crate's own input; the C fills it
-/// field by field, which is where the widening of the 32-bit times happens.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CFileInfo {
-    pub blksize: u32,
-    pub nlink: u32,
-    pub uid: u32,
-    pub gid: u32,
-    pub mode: u16,
-    pub ino: u64,
-    pub size: u64,
-    pub blocks: u64,
-    pub atime_sec: i64,
-    pub atime_nsec: u32,
-    pub mtime_sec: i64,
-    pub mtime_nsec: u32,
-    pub ctime_sec: i64,
-    pub ctime_nsec: u32,
-    pub rdev_major: u32,
-    pub rdev_minor: u32,
-    pub dev_major: u32,
-    pub dev_minor: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

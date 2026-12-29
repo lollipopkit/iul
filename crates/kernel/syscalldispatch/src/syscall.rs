@@ -305,8 +305,7 @@ unsafe fn run(f: Syscall, num: u32, regs: *mut [u64; 31]) {
     // guest read back the first argument. A failing sched_setscheduler reported
     // the pid it was given, which for the usual pid of 0 is indistinguishable
     // from success.
-    const NR_RT_SIGRETURN: u32 = 139;
-    if num == NR_RT_SIGRETURN {
+    if num == kernel_syscallrestart::nr::NR_RT_SIGRETURN as u32 {
         return;
     }
 

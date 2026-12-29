@@ -25,7 +25,6 @@ pub struct Fmt {
 pub const HALF: Fmt = Fmt { ebits: 5, mbits: 10 };
 pub const BFLOAT: Fmt = Fmt { ebits: 8, mbits: 7 };
 pub const SINGLE: Fmt = Fmt { ebits: 8, mbits: 23 };
-pub const DOUBLE: Fmt = Fmt { ebits: 11, mbits: 52 };
 
 impl Fmt {
     fn bias(self) -> i32 {

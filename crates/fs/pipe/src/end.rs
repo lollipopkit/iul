@@ -257,6 +257,134 @@ impl End {
         self.writing
     }
 
+    /// Whether both ends belong to the same underlying pipe.
+    pub fn same_pipe(&self, other: &End) -> bool {
+        Arc::ptr_eq(&self.pipe, &other.pipe)
+    }
+
+    /// Moves up to `len` bytes from this pipe into `other` — `splice(2)`
+    /// between two pipes.
+    ///
+    /// Locking both ends together before draining avoids losing bytes from
+    /// `self` when `other` is full (`EAGAIN`) or has no readers (`EPIPE`).
+    pub fn splice(
+        &self,
+        other: &End,
+        len: usize,
+        in_nonblock: bool,
+        out_nonblock: bool,
+    ) -> Written {
+        if !self.reading || !other.writing {
+            return Written::from(EINVAL);
+        }
+        if Arc::ptr_eq(&self.pipe, &other.pipe) {
+            return Written::from(EINVAL);
+        }
+        if len == 0 {
+            return Written::from(0);
+        }
+        let (first, second) = if Arc::as_ptr(&self.pipe) < Arc::as_ptr(&other.pipe) {
+            (&self.pipe, &other.pipe)
+        } else {
+            (&other.pipe, &self.pipe)
+        };
+        let self_is_first = Arc::ptr_eq(first, &self.pipe);
+
+        loop {
+            let mut g1 = first.inner.lock();
+            let mut g2 = second.inner.lock();
+            let (src, dst) = if self_is_first {
+                (&mut *g1, &mut *g2)
+            } else {
+                (&mut *g2, &mut *g1)
+            };
+
+            // Match Linux's `splice_pipe_to_pipe` order: prepare the input pipe
+            // (`ipipe_prep`), then the output pipe (`opipe_prep`), and only
+            // report source EOF once the destination is open and has room.
+            if src.buf.is_empty() && src.writers > 0 {
+                if in_nonblock {
+                    return Written::from(EAGAIN);
+                }
+                drop(g2);
+                drop(g1);
+                let mut sg = self.pipe.inner.lock();
+                if sg.buf.is_empty() && sg.writers > 0
+                    && sg.wait(READABLE, None) == Woke::Interrupted
+                {
+                    return Written::from(EINTR);
+                }
+                continue;
+            }
+            if dst.readers == 0 {
+                return Written { count: EPIPE, broken: true };
+            }
+            if dst.room() == 0 {
+                if out_nonblock {
+                    return Written::from(EAGAIN);
+                }
+                drop(g2);
+                drop(g1);
+                let mut dg = other.pipe.inner.lock();
+                if dg.readers > 0 && dg.room() == 0
+                    && dg.wait(WRITABLE, None) == Woke::Interrupted
+                {
+                    return Written::from(EINTR);
+                }
+                continue;
+            }
+            if src.buf.is_empty() {
+                return Written::from(0);
+            }
+            let n = len.min(src.buf.len()).min(dst.room());
+
+            // Copy directly from `src.buf`'s ring slices into `dst.buf` without
+            // allocating a temporary buffer, then transfer segment boundaries.
+            let (s1, s2) = src.buf.as_slices();
+            let from_s1 = n.min(s1.len());
+            dst.buf.extend(&s1[..from_s1]);
+            if n > from_s1 {
+                dst.buf.extend(&s2[..n - from_s1]);
+            }
+            src.buf.drain(..n);
+            let mut rem = n;
+            while rem > 0 {
+                let (take, packet) = match src.segments.front_mut() {
+                    Some(seg) => {
+                        let take = seg.len.min(rem);
+                        let packet = seg.packet;
+                        seg.len -= take;
+                        if seg.len == 0 {
+                            src.segments.pop_front();
+                        }
+                        (take, packet)
+                    }
+                    None => (rem, false),
+                };
+                match dst.segments.back_mut() {
+                    Some(last) if !last.packet && !packet => last.len += take,
+                    _ => dst.segments.push_back(Segment { len: take, packet }),
+                }
+                rem -= take;
+            }
+            if self_is_first {
+                g1.owner().notify(WRITABLE);
+                g2.owner().notify(READABLE);
+            } else {
+                g2.owner().notify(WRITABLE);
+                g1.owner().notify(READABLE);
+            }
+            drop(g2);
+            drop(g1);
+            self.pipe
+                .notify(&self.pipe.write_watchers, POLL_WRITE as u32);
+            other
+                .pipe
+                .notify(&other.pipe.read_watchers, POLL_READ as u32);
+            return Written::from(n as isize);
+        }
+    }
+
     /// Copies up to `len` bytes from this pipe into `other` **without
     /// consuming them** — `tee(2)`.
     ///

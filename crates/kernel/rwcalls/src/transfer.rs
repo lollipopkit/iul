@@ -107,13 +107,17 @@ fn fd_inode_same(a: &Fd, b: &Fd) -> bool {
 /// (`sendfile_count`, `splice_count`, `copy_file_range_len`), because the two
 /// that refuse a negative length and the one that does not are three measured
 /// answers and not one.
-fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, len: u32) -> i64 {
-    let cursor = |off: i64| {
-        if off < 0 {
-            copyloop::Cursor::Position
-        } else {
-            copyloop::Cursor::Offset(off)
-        }
+fn copy_between(
+    in_fd: &Fd,
+    in_off: &mut Option<i64>,
+    out_fd: &Fd,
+    out_off: &mut Option<i64>,
+    len: u32,
+    nonblock: bool,
+) -> i64 {
+    let cursor = |off: Option<i64>| match off {
+        None => copyloop::Cursor::Position,
+        Some(at) => copyloop::Cursor::Offset(at),
     };
     let mut c = copyloop::Copier::new(cursor(*in_off), cursor(*out_off), len);
     let mut buf = [0u8; 4096];
@@ -135,7 +139,28 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
             Some(at) => pread_untold(in_fd, &mut buf[..chunk], at),
             None => {
                 let ops = in_fd.driver();
-                if in_fd.caps().read {
+                if nonblock {
+                    if let Some(n) = pipecalls::vmsplice_read(in_fd, &mut buf[..chunk], true) {
+                        n as i64
+                    } else if in_fd.flags() & ffi::O_NONBLOCK_ == 0
+                        && ops.poll(in_fd).is_some_and(|ev| {
+                            let mask = (fs_poll::bits::READ | fs_poll::bits::HUP | fs_poll::bits::ERR) as c_int;
+                            ev & mask == 0
+                        })
+                    {
+                        guest_errno::c_int_::EAGAIN as i64
+                    } else if in_fd.caps().read {
+                        ops.read(in_fd, &mut buf[..chunk]) as i64
+                    } else {
+                        debug_assert!(in_fd.caps().read_at, "checked by copy_ends");
+                        let off = in_fd.offset();
+                        let n = ops.pread(in_fd, &mut buf[..chunk], off) as i64;
+                        if n > 0 {
+                            in_fd.set_offset(off + n);
+                        }
+                        n
+                    }
+                } else if in_fd.caps().read {
                     ops.read(in_fd, &mut buf[..chunk]) as i64
                 } else {
                     debug_assert!(in_fd.caps().read_at, "checked by copy_ends");
@@ -158,6 +183,27 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
                     let ops = out_fd.driver();
                     if let Err(e) = remove_privs(out_fd, &buf[..n]) {
                         e
+                    } else if nonblock {
+                        if let Some(w) = pipecalls::vmsplice_write(out_fd, &buf[..n], true) {
+                            w as i64
+                        } else if out_fd.flags() & ffi::O_NONBLOCK_ == 0
+                            && ops.poll(out_fd).is_some_and(|ev| {
+                                let mask = (fs_poll::bits::WRITE | fs_poll::bits::ERR | fs_poll::bits::HUP) as c_int;
+                                ev & mask == 0
+                            })
+                        {
+                            guest_errno::c_int_::EAGAIN as i64
+                        } else if out_fd.caps().write {
+                            ops.write(out_fd, &buf[..n]) as i64
+                        } else {
+                            debug_assert!(out_fd.caps().write_at, "checked by copy_ends");
+                            let off = out_fd.offset();
+                            let w = ops.pwrite(out_fd, &buf[..n], off) as i64;
+                            if w > 0 {
+                                out_fd.set_offset(off + w);
+                            }
+                            w
+                        }
                     } else if out_fd.caps().write {
                         ops.write(out_fd, &buf[..n]) as i64
                     } else {
@@ -199,10 +245,10 @@ fn copy_between(in_fd: &Fd, in_off: &mut i64, out_fd: &Fd, out_off: &mut i64, le
     }
 
     if let Some(off) = c.in_offset() {
-        *in_off = off;
+        *in_off = Some(off);
     }
     if let Some(off) = c.out_offset() {
-        *out_off = off;
+        *out_off = Some(off);
     }
     c.total() as i64
 }
@@ -252,19 +298,22 @@ fn refuse_appending(out_fd: &Fd) -> Result<(), Errno> {
     if out_fd.flags() & ffi::O_APPEND_ != 0 { Err(Errno::EINVAL) } else { Ok(()) }
 }
 
-/// Reads an offset argument, or `-1` when the caller passed NULL.
-fn read_off_arg(addr: u64) -> Result<i64, Errno> {
+/// Reads an explicit offset argument, or `None` when the caller passed NULL.
+fn read_off_arg(addr: u64) -> Result<Option<i64>, Errno> {
     if addr == 0 {
-        return Ok(-1);
+        return Ok(None);
     }
     let mut word = [0u8; 8];
     if GuestMem.read(addr, &mut word) != 0 {
         return Err(Errno::EFAULT);
     }
-    Ok(i64::from_le_bytes(word))
+    Ok(Some(i64::from_le_bytes(word)))
 }
 
-fn write_off_arg(addr: u64, value: i64) -> Result<(), Errno> {
+fn write_off_arg(addr: u64, value: Option<i64>) -> Result<(), Errno> {
+    let Some(value) = value else {
+        return Ok(());
+    };
     if addr == 0 {
         return Ok(());
     }
@@ -302,12 +351,9 @@ fn sendfile64(
         return Err(Errno::EINVAL);
     }
 
-    let mut offset = -1i64;
-    if offset_addr != 0 {
-        offset = read_off_arg(offset_addr)?;
-        if offset < 0 {
-            return Err(Errno::EINVAL);
-        }
+    let mut offset = read_off_arg(offset_addr)?;
+    if offset.is_some_and(|off| off < 0) {
+        return Err(Errno::EINVAL);
     }
 
     // Two rules about the same number, and this only had one. A count above
@@ -317,15 +363,16 @@ fn sendfile64(
     // kernel and copied the whole file here.
     let moved = rwabi::sendfile_count(count).map_err(Errno::from_negative_or_eio)?;
 
-    let mut out_off = -1i64;
+    let mut out_off = None;
     let res = Errno::split(copy_between(
         &in_fd,
         &mut offset,
         &out_fd,
         &mut out_off,
         moved as u32,
+        false,
     ));
-    if offset_addr != 0 && res.is_ok() {
+    if res.is_ok() {
         write_off_arg(offset_addr, offset)?;
     }
     res
@@ -384,10 +431,10 @@ fn copy_file_range(
     //
     // `read_off_arg` gives -1 for an absent offset argument, meaning "use the
     // descriptor's own position"; the checks apply to the ones that are there.
-    let check_in = if in_off_addr != 0 { in_off } else { 0 };
-    let check_out = if out_off_addr != 0 { out_off } else { 0 };
+    let check_in = in_off.unwrap_or(0);
+    let check_out = out_off.unwrap_or(0);
     let same = in_no == out_no || fd_inode_same(&in_fd, &out_fd);
-    let overlapping = same && in_off_addr != 0 && out_off_addr != 0;
+    let overlapping = same && in_off.is_some() && out_off.is_some();
     rwabi::copy_file_range_checks(check_in, check_out, len, overlapping)
         .map_err(Errno::from_negative_or_eio)?;
 
@@ -398,7 +445,7 @@ fn copy_file_range(
     // with the clamp -- measured, `copy_file_range(..., ~0, 0)` copies where
     // `sendfile` with the same count is `EINVAL`.
     let moved = rwabi::copy_file_range_len(len);
-    let total = copy_between(&in_fd, &mut in_off, &out_fd, &mut out_off, moved as u32);
+    let total = copy_between(&in_fd, &mut in_off, &out_fd, &mut out_off, moved as u32, false);
     // Written back whatever the copy answered, and before it is read: an
     // unwritable offset argument is EFAULT even for a transfer that moved
     // bytes, which is the order this had before the Result.
@@ -468,8 +515,9 @@ pub fn sys_splice(
     if (in_fifo && in_off_addr != 0) || (out_fifo && out_off_addr != 0) {
         return Err(Errno::ESPIPE);
     }
-    // Both ends being pipes is what tee() is for; splice refuses it.
-    if in_fifo && out_fifo {
+    // Splicing two ends of the *same* pipe is EINVAL, while two different pipes
+    // are allowed (Linux `splice_pipe_to_pipe`).
+    if in_fifo && out_fifo && (pipecalls::same_pipe(&in_fd, &out_fd) || fd_inode_same(&in_fd, &out_fd)) {
         return Err(Errno::EINVAL);
     }
     if !out_fifo {
@@ -477,6 +525,9 @@ pub fn sys_splice(
     }
 
     let (mut in_off, mut out_off) = (read_off_arg(in_off_addr)?, read_off_arg(out_off_addr)?);
+    if in_off.is_some_and(|off| off < 0) || out_off.is_some_and(|off| off < 0) {
+        return Err(Errno::EINVAL);
+    }
 
     // Two rules about the same number, and this had neither. `count` is a
     // `size_t` and the loop below counts in 32 bits, so `1 << 32` went in as
@@ -489,7 +540,17 @@ pub fn sys_splice(
     // verify happens inside `do_splice_to`, below `fdget` and below the "one
     // end must be a pipe" test.
     let moved = rwabi::splice_count(count).map_err(Errno::from_negative_or_eio)?;
-    let total = copy_between(&in_fd, &mut in_off, &out_fd, &mut out_off, moved as u32);
+    let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+    if in_fifo && out_fifo
+        && let Some(res) = pipecalls::splice_pipes(&in_fd, &out_fd, moved as usize, nonblock)
+    {
+        if res > 0 {
+            was_read(&in_fd, res as i64);
+            wrote(&out_fd, res as i64);
+        }
+        return Errno::split(res as i64);
+    }
+    let total = copy_between(&in_fd, &mut in_off, &out_fd, &mut out_off, moved as u32, nonblock);
     write_off_arg(in_off_addr, in_off)?;
     write_off_arg(out_off_addr, out_off)?;
     Errno::split(total)

@@ -16,15 +16,10 @@ util-logline = { path = "../../util/logline" }
 kernel-pids = { path = "../pids" }
 kernel-sigqueue = { path = "../sigqueue" }
 util-timeabi = { path = "../../util/timeabi" }
-kernel-groupstop = { path = "../groupstop" }
 kernel-exitcalls = { path = "../exitcalls" }
 kernel-grouprusage = { path = "../grouprusage" }
 kernel-taskcalls = { path = "../taskcalls" }
-kernel-signaldeliver = { path = "../signaldeliver" }
 util-waitfor = { path = "../../util/waitfor" }
-kernel-groupexit = { path = "../groupexit" }
-kernel-procattr = { path = "../procattr" }
-kernel-creds = { path = "../creds" }
 kernel-proctree = { path = "../../kernel/proctree" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }

@@ -43,7 +43,7 @@ use std::ffi::{c_int, c_short};
 mod members;
 pub use members::{
     EpollFd, EpollMember, Fd, Set, epoll_copy_ready, epoll_watch_add, epoll_watch_del,
-    epoll_watch_mod, poll_add_fd, poll_create_transient, poll_wakeup,
+    epoll_watch_mod, poll_add_fd, poll_create_transient, poll_probe_fast, poll_wakeup,
     set_epoll_fd_hook,
 };
 
@@ -269,10 +269,20 @@ pub fn poll_wait(
     timeout: Option<&libc::timespec>,
 ) -> Waited {
     // The first thing the wait needs is somewhere for a wakeup to land.
+    // Released on every exit path (including panics) by the RAII guard so a
+    // recycled TLS `PollSet` never retains a leaked waiter claim.
     let err = set.acquire();
     if err < 0 {
         return Waited::Done(err);
     }
+    struct AcquireGuard<'a>(&'a mut Set);
+    impl Drop for AcquireGuard<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let guard = AcquireGuard(set);
+    let set = &mut *guard.0;
 
     // The guest's timeout as a deadline, fixed once. Each pass below waits at
     // most a second so signals and group exit stay responsive, and the C used
@@ -366,12 +376,10 @@ pub fn poll_wait(
             break;
         }
         if should_give_up() {
-            set.release();
             return Waited::GiveUp;
         }
     }
 
-    set.release();
     Waited::Done(res)
 }
 

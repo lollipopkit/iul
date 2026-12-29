@@ -224,6 +224,14 @@ fn logical_imm(g: &mut Gen, insn: u32) -> c_int {
         return r;
     }
 
+    // `TST Xn/Wn, #mask` (`ANDS XZR/WZR, ...`) followed by `B.{eq,ne,mi,pl}`.
+    if opc == 3
+        && rd == 31
+        && let Some(r) = fuse::tst_imm_bcond(g, sf != 0, rn, imm)
+    {
+        return r;
+    }
+
     // Register 31 is `SP` as the destination, but for `ANDS`.
     let dest = if opc == 3 { slot::dest(rd) } else { slot::base(rd) };
     // `ORR Xd, XZR, #imm` is how a constant that is a bitmask is spelled.

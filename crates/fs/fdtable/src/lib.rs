@@ -323,6 +323,22 @@ impl<D: Descriptor> Table<D> {
         state.entries.get(fd as usize)?.fd.clone()
     }
 
+    /// Lookup and retain a batch of descriptor numbers under a single lock
+    /// acquisition. Negative or closed numbers yield `None`.
+    pub fn lookup_retain_many<F>(&self, fds: impl Iterator<Item = c_int>, mut emit: F)
+    where
+        F: FnMut(Option<D>),
+    {
+        let state = lock(self);
+        for fd in fds {
+            let entry = usize::try_from(fd)
+                .ok()
+                .and_then(|i| state.entries.get(i))
+                .and_then(|e| e.fd.clone());
+            emit(entry);
+        }
+    }
+
     /// Install an owned reference at the lowest free number.
     ///
     /// **`Err` gives the reference back**, which is what "on failure the caller

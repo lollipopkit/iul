@@ -9,11 +9,7 @@ const SIGRT1: c_int = SIGRTMIN + 1;
 
 fn info(sig: c_int, code: i32) -> SigInfo {
     // Used here only to tell two entries apart.
-    SigInfo {
-        sig,
-        code,
-        ..Default::default()
-    }
+    SigInfo::new(sig, code)
 }
 
 fn code(info: &SigInfo) -> i32 {

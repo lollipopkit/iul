@@ -1,8 +1,9 @@
 [package]
 name = "kernel-hoststats"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -10,4 +11,4 @@ path = "src/lib.rs"
 [dependencies]
 rustix.workspace = true
 util-timeabi = { path = "../../util/timeabi" }
-libc = "0.2"
+libc.workspace = true

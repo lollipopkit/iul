@@ -22,7 +22,6 @@ fs-bindmount = { path = "../bindmount" }
 fs-xattrabi = { path = "../xattrabi" }
 util-fchdir = { path = "../../util/fchdir" }
 fs-fakechange = { path = "../../fs/fakechange" }
-kernel-sighand = { path = "../../kernel/sighand" }
 fs-adhoc = { path = "../../fs/adhoc" }
 kernel-pagetable = { path = "../../kernel/pagetable" }
 # The descriptor object, called as Rust. `fs/fd.h` is still the C

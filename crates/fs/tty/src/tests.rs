@@ -1152,3 +1152,132 @@ fn hanging_up_an_external_terminal_wakes_a_blocked_large_input() {
     }
     unsafe { super::abi::tty_release(raw) };
 }
+
+#[test]
+fn tcsets_clearing_icanon_wakes_pollers_and_blocked_readers() {
+    let _serial = setup();
+    let (master, slave) = pair();
+    let m = tty::Open::of(&master);
+    let s = tty::Open::of(&slave);
+    let heard = Heard::on(&slave);
+
+    // Partial line buffered in canonical mode: not readable yet.
+    assert_eq!(tty::write(&m, b"abc", true), 3);
+    assert_eq!(tty::poll(&s) & tty::POLL_READ, 0);
+    heard.0.lock().unwrap().clear();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 8];
+        let n = tty::read(&s, &mut buf, false);
+        let _ = done_tx.send((n, buf));
+    });
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let mut t = slave.lock().termios;
+    t.lflags &= !tty::ICANON;
+    t.cc[tty::VMIN] = 1;
+    t.cc[tty::VTIME] = 0;
+    assert_eq!(ioctl::ioctl(&m, ioctl::TCSETS, Arg::Termios(&mut t)), 0);
+
+    let got = done_rx.recv_timeout(std::time::Duration::from_millis(400));
+    if got.is_err() {
+        tty::hangup(&slave);
+    }
+    reader.join().unwrap();
+    let (n, buf) = got.expect("blocked canonical reader must wake on TCSETS clearing ICANON");
+    assert_eq!(n, 3);
+    assert_eq!(&buf[..3], b"abc");
+    assert!(
+        heard.0.lock().unwrap().iter().any(|e| e & tty::POLL_READ as u32 != 0),
+        "poller must be notified when TCSETS makes buffered bytes readable"
+    );
+
+    // Same for TCSETS2.
+    let mut t2 = ldisc::Termios2::of(&slave.lock().termios, 38400, 38400);
+    t2.lflags |= tty::ICANON;
+    assert_eq!(ioctl::ioctl(&m, ioctl::TCSETS2, Arg::Termios2(&mut t2)), 0);
+    assert_eq!(tty::write(&m, b"xy", true), 2);
+    heard.0.lock().unwrap().clear();
+    t2.lflags &= !tty::ICANON;
+    assert_eq!(ioctl::ioctl(&m, ioctl::TCSETS2, Arg::Termios2(&mut t2)), 0);
+    assert!(
+        heard.0.lock().unwrap().iter().any(|e| e & tty::POLL_READ as u32 != 0),
+        "poller must be notified when TCSETS2 makes buffered bytes readable"
+    );
+    tty::release(&master);
+}
+
+#[test]
+fn tiocpkt_read_one_byte_waits_for_data_and_clears_status_flags() {
+    let _serial = setup();
+    let (master, slave) = pair();
+    let m = tty::Open::of(&master);
+    let s = tty::Open::of(&slave);
+
+    let mut on = 1u32;
+    assert_eq!(ioctl::ioctl(&m, pty::TIOCPKT, Arg::Word(&mut on)), 0);
+
+    // Empty master: 1-byte nonblock read must return EAGAIN, not a fake 0x00.
+    let mut one = [0xaa];
+    assert_eq!(tty::read(&m, &mut one, true), tty::EAGAIN as isize);
+
+    // Data queued: 1-byte read returns 1 with 0x00 and leaves the byte queued.
+    assert_eq!(tty::write(&s, b"Z", true), 1);
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert_eq!(one[0], 0x00);
+    let mut four = [0u8; 4];
+    assert_eq!(tty::read(&m, &mut four, true), 2);
+    assert_eq!(&four[..2], &[0x00, b'Z']);
+
+    // Packet status flags are returned once and cleared.
+    master.lock().packet_flags = 0x08;
+    assert_eq!(tty::read(&m, &mut one, true), 1);
+    assert_eq!(one[0], 0x08);
+    assert_eq!(tty::read(&m, &mut one, true), tty::EAGAIN as isize);
+
+    // Non-blocking VMIN=0/VTIME=0 empty read must return 0, not 1.
+    master.lock().termios.cc[tty::VMIN] = 0;
+    master.lock().termios.cc[tty::VTIME] = 0;
+    assert_eq!(tty::read(&m, &mut four, true), 0);
+    master.lock().termios.cc[tty::VMIN] = 1;
+
+    // Slave closed with empty queue: 1-byte read must return EIO.
+    drop(s);
+    assert_eq!(tty::read(&m, &mut one, true), tty::EIO as isize);
+
+    tty::release(&master);
+}
+
+#[test]
+fn canonical_eof_after_newline_is_delivered_on_next_read() {
+    let _serial = setup();
+    let (master, slave) = pair();
+    let m = tty::Open::of(&master);
+    let s = tty::Open::of(&slave);
+    let mut out = [0u8; 16];
+
+    // `abc\n` followed by Ctrl-D: first read returns `abc\n`, second returns 0 (EOF).
+    assert_eq!(tty::write(&m, b"abc\n\x04", true), 5);
+    assert_eq!(tty::read(&s, &mut out, true), 4);
+    assert_eq!(&out[..4], b"abc\n");
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    // `abc` terminated by Ctrl-D, read with a shorter buffer: no extra 0 read.
+    assert_eq!(tty::write(&m, b"abc\x04", true), 4);
+    assert_eq!(tty::read(&s, &mut out[..2], true), 2);
+    assert_eq!(&out[..2], b"ab");
+    assert_eq!(tty::read(&s, &mut out, true), 1);
+    assert_eq!(&out[..1], b"c");
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    // `abc` followed by two Ctrl-Ds: first flushes `abc`, second yields 0 (EOF).
+    assert_eq!(tty::write(&m, b"abc\x04\x04", true), 5);
+    assert_eq!(tty::read(&s, &mut out, true), 3);
+    assert_eq!(&out[..3], b"abc");
+    assert_eq!(tty::read(&s, &mut out, true), 0);
+    assert_eq!(tty::read(&s, &mut out, true), tty::EAGAIN as isize);
+
+    tty::release(&master);
+}

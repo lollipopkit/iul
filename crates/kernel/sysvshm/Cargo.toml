@@ -14,14 +14,12 @@ crate-type = ["rlib"]
 # reference used to be a `usize` released by hand at four sites.
 fs-fdobj = { path = "../../fs/fdobj" }
 util-errno = { path = "../../util/errno" }
-libc.workspace = true
 # A segment is a memfd the kernel made for itself; attaching one is a shared
 # mapping of it.
 kernel-memfdcalls = { path = "../memfdcalls" }
 kernel-mmapcalls = { path = "../mmapcalls" }
 kernel-usercopy = { path = "../usercopy" }
 kernel-taskview = { path = "../taskview" }
-kernel-creds = { path = "../creds" }
 util-strace = { path = "../../util/strace" }
 
 [dev-dependencies]

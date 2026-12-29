@@ -327,6 +327,25 @@ pub fn capacity(fd: &ffi::fd) -> Option<usize> {
     end_of(fd).map(pipe::End::capacity)
 }
 
+/// Whether both descriptors refer to the same underlying pipe.
+pub fn same_pipe(a: &ffi::fd, b: &ffi::fd) -> bool {
+    matches!((end_of(a), end_of(b)), (Some(ea), Some(eb)) if ea.same_pipe(eb))
+}
+
+/// `splice(2)` between two of this kernel's pipes, or `None` when either end
+/// is not one. Honours both `SPLICE_F_NONBLOCK` and either end's `O_NONBLOCK`.
+pub fn splice_pipes(
+    in_fd: &ffi::fd,
+    out_fd: &ffi::fd,
+    len: usize,
+    nonblock: bool,
+) -> Option<isize> {
+    let (ie, oe) = (end_of(in_fd)?, end_of(out_fd)?);
+    let in_nonblock = nonblock || nonblocking(in_fd);
+    let out_nonblock = nonblock || nonblocking(out_fd);
+    Some(written(ie.splice(oe, len, in_nonblock, out_nonblock)))
+}
+
 /// `tee(2)`: copy bytes from one pipe to another without consuming them.
 ///
 /// This was `syscall_stub` — `ENOSYS` — and could not have been anything else

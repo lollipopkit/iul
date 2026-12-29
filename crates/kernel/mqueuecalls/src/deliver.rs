@@ -64,6 +64,6 @@ mod tests {
         // `_rt.si_sigval` sits after pid and uid. The union has no `_rt`
         // member here; `_timer`'s value is at the same offset, which is what
         // a guest's `si_value` reads either way.
-        assert_eq!(unsafe { info.__bindgen_anon_1.timer.value.sv_ptr }, 0x1234_5678_9abc);
+        assert_eq!(info.timer_value_ptr(), 0x1234_5678_9abc);
     }
 }

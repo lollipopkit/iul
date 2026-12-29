@@ -486,9 +486,16 @@ fn an_ordered_access_has_no_barrier_beside_it() {
             "{insn:#010x}"
         );
     }
-    // ldaddal, swpal, casal, caspal: full barriers, which a loop on the host is not.
+    // Inline 32/64-bit `casal` carries its trailing `dmb ish` inside the gadget
+    // itself, so no separate `gadget_dmb` is emitted beside it.
+    let casal = 0xc8e0_fc41u32;
+    let casal_words = words(super::decode, casal);
+    assert_eq!(casal_words[0], at(gadget_cas64_al), "{casal:#010x}");
+    assert!(!casal_words.contains(&barrier), "{casal:#010x}");
+    // ldaddal, swpal, caspal: full barriers through `slow_call`, needing a
+    // trailing `gadget_dmb` when the host target lacks LSE.
     let after = usize::from(cfg!(not(target_feature = "lse")));
-    for insn in [0xf8e0_0041u32, 0xf8e0_8041, 0xc8e0_fc41, 0x4860_fc42] {
+    for insn in [0xf8e0_0041u32, 0xf8e0_8041, 0x4860_fc42] {
         let words = words(super::decode, insn);
         assert_eq!(words.iter().filter(|&&w| w == barrier).count(), after, "{insn:#010x}");
         let place = |w| words.iter().position(|&at| at == w);

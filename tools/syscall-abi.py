@@ -413,7 +413,7 @@ def wired_syscalls(root):
     """
     src = root / "crates" / "kernel" / "syscalltable" / "src"
     table = "".join(p.read_text() for p in sorted(src.glob("*.rs")))
-    return set(re.findall(r"\bat\w*!\(\s*t,\s*[\d.=]+,\s*(sys_\w+)", table))
+    return set(re.findall(r"\bat\w*!\(\s*t,\s*(?:[\d.=]+|NR_\w+),\s*(sys_\w+)", table))
 
 
 def main():
