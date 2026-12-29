@@ -300,6 +300,16 @@ impl ReadHeld {
         unsafe { Space::from_raw(self.0) }
     }
 
+    /// Look up `page` directly in `pgdir` without borrowing `reservations` or
+    /// `image`, keeping the TLB-miss fast path free of `Vec` slice setup.
+    #[inline]
+    pub(crate) fn pt(&self, page: u64) -> Option<&PtEntry> {
+        // SAFETY: `assume`'s contract.
+        let locked = unsafe { &*(*self.0).locked.get() };
+        let root = unsafe { locked.pgdir.cast::<L0>().as_ref() }?;
+        tree::lookup(root, page)
+    }
+
     /// Swap the read lock for the write lock, run `f`, and take the read lock
     /// back -- on the way out **and** on an unwind. See
     /// [`crate::memlock::upgraded`].
