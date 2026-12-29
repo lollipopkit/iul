@@ -15,7 +15,6 @@ fs-perm = { path = "../perm" }
 kernel-fsinfo = { path = "../../kernel/fsinfo" }
 path = { path = "../path" }
 fs-devices = { path = "../../fs/devices" }
-fs-mount = { path = "../../fs/mount" }
 fs-inode = { path = "../../fs/inode" }
 fs-mounttable = { path = "../../fs/mounttable" }
 libc.workspace = true
@@ -37,5 +36,5 @@ inotify = { path = "../inotify" }
 iul = { path = "../../iul" }
 kernel-boot = { path = "../../kernel/boot" }
 realfs = { path = "../realfs" }
-fs-fdobj = { path = "../fdobj" }
+fs-mount = { path = "../mount" }
 asbestos-gadgets = { path = "../../asbestos/gadgets" }
