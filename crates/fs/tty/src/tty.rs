@@ -166,6 +166,21 @@ impl State {
         }
     }
 
+    /// Whether a read would currently find data ready according to `termios`.
+    pub(crate) fn is_readable(&self) -> bool {
+        if self.termios.lflags & ICANON != 0 {
+            self.ldisc.buffer.canon_len().is_some()
+        } else {
+            let min = self.termios.cc[VMIN] as usize;
+            let time = self.termios.cc[VTIME];
+            if time == 0 && min > 0 {
+                self.ldisc.buffer.len() >= min
+            } else {
+                !self.ldisc.buffer.is_empty()
+            }
+        }
+    }
+
     fn new(kind: Kind) -> State {
         State {
             generation: 0,

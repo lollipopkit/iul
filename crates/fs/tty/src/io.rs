@@ -311,10 +311,7 @@ pub(crate) fn is_controlling_terminal(tty: &Arc<Tty>) -> bool {
 pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
     let tty = open.tty();
     // A read from a hung-up description is end of file, not an error.
-    if open.hung_up() {
-        return 0;
-    }
-    if out.is_empty() {
+    if open.hung_up() || out.is_empty() {
         return 0;
     }
 
@@ -327,138 +324,141 @@ pub fn read(open: &Open, out: &mut [u8], nonblock: bool) -> isize {
     let mut state = tty.lock();
     // Asked again under the lock that a hangup takes, so a hangup in the gap
     // above is not missed.
-    if state.generation != open.generation() {
+    let generation = open.generation();
+    if state.generation != generation {
         return 0;
     }
-    let generation = open.generation();
-    let mut prefix = 0usize;
-    let mut want = out.len();
-    if tty.kind == Kind::PtyMaster && state.packet_mode {
-        out[0] = state.packet_flags;
-        prefix = 1;
-        want -= 1;
-        if state.packet_flags != 0 || want == 0 {
-            return prefix as isize;
-        }
-    }
 
-    let taken = if state.termios.lflags & ICANON != 0 {
-        read_canonical(tty, &mut state, &mut out[prefix..prefix + want], nonblock, generation)
-    } else {
-        read_raw(tty, &mut state, &mut out[prefix..prefix + want], nonblock, generation)
-    };
-    let taken = match taken {
-        Ok(n) => n,
-        Err(e) => return e as isize,
-    };
-
-    // A null byte alone on the queue is a typed end of file; take it off so
-    // the next read can succeed.
-    if state.ldisc.buffer.at(0) == Some(0) && state.ldisc.buffer.canon_len() == Some(1) {
-        let mut dummy = [0u8; 1];
-        state.ldisc.buffer.read(&mut dummy);
-    }
-    drop(state);
-    tty.made_room();
-    (prefix + taken) as isize
-}
-
-fn read_canonical(
-    tty: &Arc<Tty>,
-    state: &mut GuestGuard<'_, State>,
-    out: &mut [u8],
-    nonblock: bool,
-    generation: u64,
-) -> Result<usize, c_int> {
-    let mut line = loop {
-        if let Some(line) = state.ldisc.buffer.canon_len() {
-            break line;
-        }
-        if tty.half_closed_master() {
-            return Err(EIO);
-        }
-        if nonblock {
-            return Err(EAGAIN);
-        }
-        match state.wait(PRODUCED, None) {
-            Woke::Interrupted => return Err(EINTR),
-            _ => {
-                if state.generation != generation {
-                    return Ok(0);
-                }
-            }
-        }
-    };
-    // A line ending in a null byte was terminated by end of file, which is not
-    // part of what the reader asked for.
-    if line > 0 && state.ldisc.buffer.at(line - 1) == Some(0) {
-        line -= 1;
-    }
-    let take = out.len().min(line);
-    Ok(state.ldisc.buffer.read(&mut out[..take]))
-}
-
-/// A read of a terminal that is not in canonical mode: `VMIN` and `VTIME`,
-/// termios(3)'s four cases.
-///
-/// `VTIME`, in tenths of a second, is two things. With a minimum it is the most
-/// there may be *between* bytes, and there is no limit on the first. Without
-/// one it is how long to wait for that first byte, which is how an editor polls
-/// for a key: this answered 0 at once, and the editor asked again.
-fn read_raw(
-    tty: &Arc<Tty>,
-    state: &mut GuestGuard<'_, State>,
-    out: &mut [u8],
-    nonblock: bool,
-    generation: u64,
-) -> Result<usize, c_int> {
-    let min = state.termios.cc[VMIN] as usize;
-    let time = state.termios.cc[VTIME] as u64;
-    let time = (time != 0).then(|| Duration::from_millis(time * 100));
-    // Never more than the caller has room for: a read of one byte with a
-    // minimum of five is done when there is one.
-    let enough = min.min(out.len()).max(1);
-
-    // What the time runs from: the last byte to arrive, or the call.
-    let mut since = (state.ldisc.buffer.len(), Instant::now());
-    let ended = loop {
-        let len = state.ldisc.buffer.len();
-        if len >= enough {
-            break None;
-        }
-        if tty.half_closed_master() {
-            break Some(EIO);
-        }
-        if min == 0 && time.is_none() {
-            break None;
-        }
-        if nonblock {
-            break Some(EAGAIN);
-        }
-        if len != since.0 {
-            since = (len, Instant::now());
-        }
-        let left = match time {
-            Some(time) if min == 0 || len > 0 => match time.checked_sub(since.1.elapsed()) {
-                Some(left) if !left.is_zero() => Some(left),
-                _ => break None,
-            },
-            _ => None,
-        };
-        let woke = state.wait(PRODUCED, left);
+    // Unified loop so a `TCSETS` changing `ICANON`, `VMIN` or `VTIME` while a
+    // reader is blocked takes effect on the very next wakeup.
+    let mut raw_since: Option<(usize, Instant)> = None;
+    let (total, consumed) = loop {
         if state.generation != generation {
-            return Ok(0);
+            return 0;
         }
-        if woke == Woke::Interrupted {
-            break Some(EINTR);
+        let packet = tty.kind == Kind::PtyMaster && state.packet_mode;
+        if packet && state.packet_flags != 0 {
+            out[0] = std::mem::replace(&mut state.packet_flags, 0);
+            return 1;
+        }
+        let payload = if packet { &mut out[1..] } else { &mut out[..] };
+
+        if state.termios.lflags & ICANON != 0 {
+            raw_since = None;
+            if let Some(mut line) = state.ldisc.buffer.canon_len() {
+                // A line ending in a null byte was terminated by end of file,
+                // which is not part of what the reader asked for.
+                if line > 0 && state.ldisc.buffer.at(line - 1) == Some(0) {
+                    line -= 1;
+                }
+                let take = payload.len().min(line);
+                let taken = state.ldisc.buffer.read(&mut payload[..take]);
+                let mut consumed = taken > 0;
+                // A null byte alone on the queue is a typed end of file; take
+                // it off so the next read can succeed.
+                if state.ldisc.buffer.at(0) == Some(0) && state.ldisc.buffer.canon_len() == Some(1)
+                {
+                    let mut dummy = [0u8; 1];
+                    state.ldisc.buffer.read(&mut dummy);
+                    consumed = true;
+                }
+                if line == 0 {
+                    break (0, consumed);
+                }
+                let total = if packet {
+                    out[0] = 0;
+                    1 + taken
+                } else {
+                    taken
+                };
+                break (total, consumed);
+            }
+            if tty.half_closed_master() {
+                return EIO as isize;
+            }
+            if nonblock {
+                return EAGAIN as isize;
+            }
+            if state.wait(PRODUCED, None) == Woke::Interrupted {
+                return EINTR as isize;
+            }
+        } else {
+            let min = state.termios.cc[VMIN] as usize;
+            let time = state.termios.cc[VTIME] as u64;
+            let time = (time != 0).then(|| Duration::from_millis(time * 100));
+            // Never more than the caller has room for; for a 1-byte `TIOCPKT`
+            // read (`payload.is_empty()`), wait for at least 1 queued byte.
+            let enough = if payload.is_empty() {
+                1
+            } else {
+                min.min(payload.len()).max(1)
+            };
+
+            let len = state.ldisc.buffer.len();
+            let (finish, wait_left) = if len >= enough {
+                (Some(None), None)
+            } else if tty.half_closed_master() {
+                (Some(Some(EIO)), None)
+            } else if min == 0 && time.is_none() {
+                (Some(None), None)
+            } else if nonblock {
+                (Some(Some(EAGAIN)), None)
+            } else {
+                // What the time runs from: the last byte to arrive, or the call.
+                let since = match raw_since {
+                    Some((prev, t)) if prev == len => (prev, t),
+                    _ => {
+                        let now = (len, Instant::now());
+                        raw_since = Some(now);
+                        now
+                    }
+                };
+                match time {
+                    Some(limit) if min == 0 || len > 0 => match limit.checked_sub(since.1.elapsed())
+                    {
+                        Some(left) if !left.is_zero() => (None, Some(left)),
+                        _ => (Some(None), None),
+                    },
+                    _ => (None, None),
+                }
+            };
+
+            let ended = match finish {
+                Some(e) => e,
+                None => {
+                    if state.wait(PRODUCED, wait_left) == Woke::Interrupted {
+                        Some(EINTR)
+                    } else {
+                        continue;
+                    }
+                }
+            };
+
+            let avail = state.ldisc.buffer.len();
+            if let Some(err) = ended
+                && avail == 0
+            {
+                return err as isize;
+            }
+            if avail == 0 {
+                break (0, false);
+            }
+            let take = payload.len().min(avail);
+            let taken = state.ldisc.buffer.read(&mut payload[..take]);
+            let total = if packet {
+                out[0] = 0;
+                1 + taken
+            } else {
+                taken
+            };
+            break (total, taken > 0);
         }
     };
-    // Whatever ended the wait, bytes that are here are the answer.
-    let take = out.len().min(state.ldisc.buffer.len());
-    match ended {
-        Some(err) if take == 0 => Err(err),
-        _ => Ok(state.ldisc.buffer.read(&mut out[..take])),
+    drop(state);
+    if consumed {
+        tty.made_room();
     }
+    total as isize
 }
 
 // ---------------------------------------------------------------------------
@@ -518,18 +518,7 @@ pub fn poll(open: &Open) -> c_int {
         types |= POLL_HUP;
     }
     let state = tty.lock();
-    let ready = if state.termios.lflags & ICANON != 0 {
-        state.ldisc.buffer.canon_len().is_some()
-    } else {
-        let min = state.termios.cc[VMIN] as usize;
-        let time = state.termios.cc[VTIME];
-        if time == 0 && min > 0 {
-            state.ldisc.buffer.len() >= min
-        } else {
-            !state.ldisc.buffer.is_empty()
-        }
-    };
-    if ready {
+    if state.is_readable() {
         types |= POLL_READ;
     }
     if tty.kind == Kind::PtyMaster && state.packet_flags != 0 {
