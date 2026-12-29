@@ -394,10 +394,6 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
         return Err(Errno::EINVAL);
     }
-    // Linux's `check_mremap_params`: DONTUNMAP is a move of the same length.
-    if flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_MAYMOVE == 0 || old_len != new_len) {
-        return Err(Errno::EINVAL);
-    }
     // `MREMAP_FIXED` answered `EINVAL` until 2026-09-06, under a FIXME saying
     // it was missing -- and the reason it was missing is one line above: this
     // took **four** arguments, so `new_addr` never arrived. `mremap(2)` is
@@ -430,7 +426,15 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     if old_pages == 0 {
         return Err(Errno::EINVAL);
     }
-    if !user_range_ok(addr, old_len) || !user_range_ok(addr, new_len) {
+    // Linux's `check_mremap_params`: DONTUNMAP compares page-aligned lengths.
+    if flags & MREMAP_DONTUNMAP != 0 && (flags & MREMAP_MAYMOVE == 0 || old_pages != new_pages) {
+        return Err(Errno::EINVAL);
+    }
+    // Only require `addr + new_len` to fit in user space when the mapping cannot
+    // move: a mapping near the top of user space may still grow via MAYMOVE or FIXED.
+    if !user_range_ok(addr, old_len)
+        || (flags & (MREMAP_FIXED | MREMAP_MAYMOVE) == 0 && !user_range_ok(addr, new_len))
+    {
         return Err(Errno::EINVAL);
     }
 
@@ -512,8 +516,11 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
         return Ok(new_addr as i64);
     }
 
-    // Shrinking always works.
+    // Shrinking always works once the starting page is mapped.
     if new_pages <= old_pages {
+        if !guard.covered(start, 1) {
+            return Err(Errno::EFAULT);
+        }
         return guard
             .unmap(start + new_pages, old_pages - new_pages)
             .map(|()| addr as i64)
@@ -542,7 +549,7 @@ fn mremap(addr: u64, old_len: u64, new_len: u64, flags: c_uint, new_addr: u64) -
     let extra_start = start + old_pages;
     let extra_pages = new_pages - old_pages;
 
-    if guard.is_hole(extra_start, extra_pages) {
+    if user_range_ok(addr, new_len) && guard.is_hole(extra_start, extra_pages) {
         // Room where it is, so the mapping does not move.
         return extend(&mut guard, extra_start, extra_pages, mapping, &ext).map(|()| addr as i64);
     }

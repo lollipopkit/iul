@@ -271,3 +271,79 @@ fn a_range_grows_by_memory_of_its_own_kind() {
         sys_munmap(p, 400 * MB).unwrap();
     }
 }
+
+#[test]
+fn madv_populate_write_breaks_cow_on_mapped_pages() {
+    const POPULATE_WRITE: u32 = 23;
+    fresh();
+    let p = filled(2);
+    in_a_child(move || {
+        // After fork both pages are mapped and carry P_COW.
+        {
+            let held = ReadGuard::current().unwrap();
+            assert_ne!(held.pt(p / PAGE).unwrap().flags() & ffi::P_COW, 0);
+        }
+        assert_eq!(sys_madvise(p, PAGE, POPULATE_WRITE), Ok(()));
+        let held = ReadGuard::current().unwrap();
+        assert_eq!(
+            held.pt(p / PAGE).unwrap().flags() & ffi::P_COW,
+            0,
+            "MADV_POPULATE_WRITE must break COW on mapped pages"
+        );
+        assert_ne!(
+            held.pt(p / PAGE + 1).unwrap().flags() & ffi::P_COW,
+            0,
+            "untouched sibling page stays COW"
+        );
+    });
+}
+
+#[test]
+fn mremap_edge_cases_match_linux() {
+    const MREMAP_FIXED: u32 = 2;
+    const MREMAP_DONTUNMAP: u32 = 4;
+    const TOP_PAGE: u64 = (ffi::USER_ADDR_MAX_PAGE - 1) << 12;
+    const USER_ADDR_MAX: u64 = (ffi::USER_ADDR_MAX_PAGE + 1) << 12;
+    fresh();
+
+    // 1. MREMAP_DONTUNMAP compares page-aligned lengths (1 and 4096 are both 1 page).
+    let p = filled(1);
+    let moved = sys_mremap(p, 1, PAGE, MAYMOVE | MREMAP_DONTUNMAP, 0)
+        .expect("MREMAP_DONTUNMAP must round old_len and new_len to pages before comparing")
+        as u64;
+    assert_eq!(load(moved), Some(1));
+    assert_eq!(load(p), Some(0));
+    sys_munmap(p, PAGE).unwrap();
+    sys_munmap(moved, PAGE).unwrap();
+
+    // 2. Shrinking / same-size mremap on an unmapped address must fail with EFAULT
+    //    and must not unmap a trailing mapped page.
+    let q = filled(2);
+    sys_munmap(q, PAGE).unwrap();
+    assert_eq!(sys_mremap(q, PAGE, PAGE, 0, 0), Err(guest_errno::Errno::EFAULT));
+    assert_eq!(sys_mremap(q, 2 * PAGE, PAGE, 0, 0), Err(guest_errno::Errno::EFAULT));
+    assert_eq!(load(q + PAGE), Some(2), "failed shrink must leave trailing page mapped");
+    sys_munmap(q + PAGE, PAGE).unwrap();
+
+    // 3. Growing a mapping sitting at the very top of user space with MAYMOVE / FIXED
+    //    must succeed by relocating instead of failing on `addr + new_len > USER_ADDR_MAX`.
+    let top = TOP_PAGE;
+    let mapped_top = map(top, PAGE, RW, PRIVATE | FIXED);
+    assert_eq!(mapped_top, top);
+    assert!(store(top, 0x77));
+    let relocated = sys_mremap(top, PAGE, 4 * PAGE, MAYMOVE, 0)
+        .expect("MREMAP_MAYMOVE from top of user space must relocate") as u64;
+    assert!(relocated + 4 * PAGE <= USER_ADDR_MAX);
+    assert_eq!(load(relocated), Some(0x77));
+    sys_munmap(relocated, 4 * PAGE).unwrap();
+
+    let mapped_top = map(top, PAGE, RW, PRIVATE | FIXED);
+    assert!(store(mapped_top, 0x88));
+    let dest = map(0, 4 * PAGE, RW, PRIVATE);
+    sys_munmap(dest, 4 * PAGE).unwrap();
+    let relocated = sys_mremap(top, PAGE, 4 * PAGE, MAYMOVE | MREMAP_FIXED, dest)
+        .expect("MREMAP_FIXED from top of user space must relocate") as u64;
+    assert_eq!(relocated, dest);
+    assert_eq!(load(dest), Some(0x88));
+    sys_munmap(dest, 4 * PAGE).unwrap();
+}
