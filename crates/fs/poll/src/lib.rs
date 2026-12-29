@@ -43,7 +43,7 @@ use std::ffi::{c_int, c_short};
 mod members;
 pub use members::{
     EpollFd, EpollMember, Fd, Set, epoll_copy_ready, epoll_watch_add, epoll_watch_del,
-    epoll_watch_mod, poll_add_fd, poll_create_transient, poll_wakeup,
+    epoll_watch_mod, poll_add_fd, poll_create_transient, poll_probe_fast, poll_wakeup,
     set_epoll_fd_hook,
 };
 

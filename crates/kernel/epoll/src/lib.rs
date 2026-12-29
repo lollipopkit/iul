@@ -23,7 +23,7 @@
 use kernel_errno::guest::{EINVAL, ELOOP};
 use libc::c_int;
 use pollset::Watchers;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod backend;
@@ -144,6 +144,9 @@ fn unpack(key: u64) -> DescriptionId {
 pub struct Epoll {
     core: Mutex<Core>,
     backend: Backend,
+    /// Mirrors `Core::host_watched_count()`, updated whenever `CoreGuard` drops
+    /// so immediate waits on virtual-only epoll sets skip the host `kevent64`.
+    host_watched: AtomicUsize,
     /// `EPIOCSPARAMS`' three values, packed by [`BusyPoll::pack`]. An atomic
     /// rather than a field of `Core`: nothing else reads them, and a set and a
     /// get race only with each other.
@@ -216,9 +219,36 @@ impl Drop for Epoll {
 
 static LIVE: AtomicI64 = AtomicI64::new(0);
 
-fn lock_core(epoll: &Epoll) -> MutexGuard<'_, Core> {
-    epoll
+struct CoreGuard<'a> {
+    epoll: &'a Epoll,
+    guard: MutexGuard<'a, Core>,
+}
+
+impl std::ops::Deref for CoreGuard<'_> {
+    type Target = Core;
+    fn deref(&self) -> &Core {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for CoreGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Core {
+        &mut self.guard
+    }
+}
+
+impl Drop for CoreGuard<'_> {
+    fn drop(&mut self) {
+        self.epoll
+            .host_watched
+            .store(self.guard.host_watched_count(), Ordering::Release);
+    }
+}
+
+fn lock_core(epoll: &Epoll) -> CoreGuard<'_> {
+    let guard = epoll
         .core
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    CoreGuard { epoll, guard }
 }

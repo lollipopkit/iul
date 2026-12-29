@@ -1,7 +1,6 @@
 //! Unit tests for the epoll core and its reverse-edge integration.
 
 use super::*;
-use crate::core::Delivery;
 
 impl Core {
     fn add(
@@ -349,6 +348,18 @@ mod core_tests {
         assert!(core.notify(new, READ));
     }
 
+    fn take_ready_vec(
+        core: &mut Core,
+        max: usize,
+        readiness: impl FnMut(&crate::core::MemberRef, u32) -> u32,
+    ) -> (Vec<Event>, Vec<DescriptionId>) {
+        let mut out = vec![Event { events: 0, _pad: 0, data: 0 }; max];
+        let mut refreshed = Vec::new();
+        let n = core.take_ready(&mut out, readiness, |d| refreshed.push(d));
+        out.truncate(n);
+        (out, refreshed)
+    }
+
     #[test]
     fn maxevents_does_not_consume_undelivered_edges() {
         let mut core = Core::default();
@@ -357,12 +368,12 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_, _| READ).unwrap();
-        let second = core.take_ready(1, |_, _| READ).unwrap();
+        let (first, _) = take_ready_vec(&mut core, 1, |_, _| READ);
+        let (second, _) = take_ready_vec(&mut core, 1, |_, _| READ);
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1);
-        assert_ne!(first[0].event.data, second[0].event.data);
-        assert!(core.take_ready(1, |_, _| READ).unwrap().is_empty());
+        assert_ne!(first[0].data, second[0].data);
+        assert!(take_ready_vec(&mut core, 1, |_, _| READ).0.is_empty());
     }
 
     /// What fdinfo prints for each item: ERR and HUP added, as `epoll_ctl`
@@ -380,7 +391,7 @@ mod core_tests {
             [(3, WRITE | EDGE | ERR | HUP, 0xb), (7, READ | ONESHOT | ERR | HUP, 0xa)]
         );
         core.notify(a.description, READ);
-        assert_eq!(core.take_ready(4, |_, _| READ).unwrap().len(), 1);
+        assert_eq!(take_ready_vec(&mut core, 4, |_, _| READ).0.len(), 1);
         assert_eq!(shown(&core)[1], (7, ONESHOT, 0xa));
     }
 
@@ -392,12 +403,12 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_, _| READ).unwrap();
-        let second = core.take_ready(1, |_, _| READ).unwrap();
+        let (first, _) = take_ready_vec(&mut core, 1, |_, _| READ);
+        let (second, _) = take_ready_vec(&mut core, 1, |_, _| READ);
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 1);
-        assert_ne!(first[0].event.data, second[0].event.data);
-        assert!(core.take_ready(2, |_, _| READ).unwrap().is_empty());
+        assert_ne!(first[0].data, second[0].data);
+        assert!(take_ready_vec(&mut core, 2, |_, _| READ).0.is_empty());
     }
 
     #[test]
@@ -408,11 +419,11 @@ mod core_tests {
         core.notify(a.description, READ);
         core.notify(b.description, READ);
 
-        let first = core.take_ready(1, |_, _| READ).unwrap();
-        let second = core.take_ready(1, |_, _| READ).unwrap();
-        assert_eq!(first[0].event.data, 1);
-        assert_eq!(second[0].event.data, 2);
-        assert_eq!(core.take_ready(2, |_, _| READ).unwrap().len(), 2);
+        let (first, _) = take_ready_vec(&mut core, 1, |_, _| READ);
+        let (second, _) = take_ready_vec(&mut core, 1, |_, _| READ);
+        assert_eq!(first[0].data, 1);
+        assert_eq!(second[0].data, 2);
+        assert_eq!(take_ready_vec(&mut core, 2, |_, _| READ).0.len(), 2);
     }
 
     #[test]
@@ -420,23 +431,21 @@ mod core_tests {
         let mut core = Core::default();
         let added = core.add(DescriptionKey::of(slot(1)), 1, READ | ONESHOT, 1, false, None).unwrap();
         core.notify(added.description, READ);
-        assert_eq!(core.take_ready(1, |_, _| READ).unwrap().len(), 1);
-        assert!(core.take_ready(1, |_, _| READ).unwrap().is_empty());
+        assert_eq!(take_ready_vec(&mut core, 1, |_, _| READ).0.len(), 1);
+        assert!(take_ready_vec(&mut core, 1, |_, _| READ).0.is_empty());
 
         let (id, _, _) = core.modify(DescriptionKey::of(slot(1)), 1, READ | ONESHOT, 2).unwrap();
         core.queue_registration(id);
+        let (events, refreshed) = take_ready_vec(&mut core, 1, |_, _| READ);
         assert_eq!(
-            core.take_ready(1, |_, _| READ).unwrap(),
-            vec![Delivery {
-                event: Event {
-                    events: READ,
-                    _pad: 0,
-                    data: 2
-                },
-                description: added.description,
-                refresh_backend: true,
+            events,
+            vec![Event {
+                events: READ,
+                _pad: 0,
+                data: 2
             }]
         );
+        assert_eq!(refreshed, vec![added.description]);
     }
 
     #[test]

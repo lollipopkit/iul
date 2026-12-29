@@ -51,11 +51,22 @@ pub struct Event {
     pub data: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Delivery {
-    pub(crate) event: Event,
-    pub(crate) description: DescriptionId,
-    pub(crate) refresh_backend: bool,
+impl Event {
+    /// View `events` as guest little-endian wire bytes (`struct epoll_event`).
+    pub fn slice_as_bytes(events: &[Event]) -> &[u8] {
+        const {
+            assert!(cfg!(target_endian = "little"));
+            assert!(std::mem::size_of::<Event>() == 16);
+            assert!(std::mem::offset_of!(Event, events) == 0);
+            assert!(std::mem::offset_of!(Event, _pad) == 4);
+            assert!(std::mem::offset_of!(Event, data) == 8);
+        }
+        // SAFETY: `Event` is `#[repr(C)]` with explicit initialized `_pad: u32`
+        // and no uninitialized padding bytes.
+        unsafe {
+            std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
+        }
+    }
 }
 
 /// What the host is to say about a description. Nothing, by default.
@@ -143,6 +154,7 @@ pub struct Core {
     ready_tail: Option<RegistrationId>,
     ready_count: usize,
     socket_descriptions: usize,
+    host_watched_descriptions: usize,
 }
 
 impl Core {
@@ -334,6 +346,9 @@ impl Core {
             if removed.is_socket {
                 self.socket_descriptions -= 1;
             }
+            if removed.watched.events != 0 {
+                self.host_watched_descriptions -= 1;
+            }
             removed_target = removed.graph_target;
         }
         Ok((description, graph_target.or(removed_target)))
@@ -373,6 +388,10 @@ impl Core {
 
     pub fn has_socket(&self) -> bool {
         self.socket_descriptions != 0
+    }
+
+    pub(crate) fn host_watched_count(&self) -> usize {
+        self.host_watched_descriptions
     }
 
     pub fn registration_for_pair(
@@ -418,8 +437,15 @@ impl Core {
     pub(crate) fn watch(&mut self, backend: &Backend, host_fd: c_int, description: DescriptionId) -> c_int {
         let want = self.host_interest(description).expect("a watched description must be live");
         let entry = self.descriptions.get_mut(description).expect("just asked");
+        let was_watched = entry.watched.events != 0;
         let error = backend.update(host_fd, entry.watched, want, description);
         entry.watched = if error < 0 { HostInterest::default() } else { want };
+        let now_watched = entry.watched.events != 0;
+        if was_watched && !now_watched {
+            self.host_watched_descriptions -= 1;
+        } else if !was_watched && now_watched {
+            self.host_watched_descriptions += 1;
+        }
         error
     }
 
@@ -482,21 +508,22 @@ impl Core {
         was_empty && self.ready_head.is_some()
     }
 
-    pub(crate) fn take_ready<F>(
+    pub(crate) fn take_ready<F, R>(
         &mut self,
-        max_events: usize,
+        out: &mut [Event],
         mut readiness: F,
-    ) -> Result<Vec<Delivery>, Error>
+        mut on_refresh: R,
+    ) -> usize
     where
         F: FnMut(&MemberRef, u32) -> u32,
+        R: FnMut(DescriptionId),
     {
-        let mut events = Vec::new();
+        let mut count = 0;
         // A level-triggered registration is put back at the tail. Only inspect
         // entries that were queued on entry so one registration is never
         // returned twice by one wait call.
         let mut remaining = self.ready_len();
-        events.try_reserve(max_events.min(remaining))?;
-        while remaining > 0 && events.len() < max_events {
+        while remaining > 0 && count < out.len() {
             remaining -= 1;
             let Some(id) = self.ready_head else {
                 break;
@@ -527,25 +554,22 @@ impl Core {
                 .registrations
                 .get_mut(id)
                 .expect("the registration stayed live during synchronous readiness");
-            let refresh_backend = registration.state.events & ONESHOT != 0;
-            events.push(Delivery {
-                event: Event {
-                    events: ready,
-                    _pad: 0,
-                    data: registration.state.data,
-                },
-                description,
-                refresh_backend,
-            });
+            out[count] = Event {
+                events: ready,
+                _pad: 0,
+                data: registration.state.data,
+            };
+            count += 1;
             if registration.state.events & ONESHOT != 0 {
                 registration.state.oneshot_fired = true;
+                on_refresh(description);
             } else if registration.state.events & EDGE != 0 {
                 registration.state.triggered |= ready;
             } else {
                 self.queue_registration(id);
             }
         }
-        Ok(events)
+        count
     }
 
     pub fn is_ready(&self) -> bool {

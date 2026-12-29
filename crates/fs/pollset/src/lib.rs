@@ -26,6 +26,7 @@ mod urgent;
 pub mod wait;
 mod waiter;
 
+pub use pollnow::poll_now;
 pub use set::{Members, PollSet};
 pub use urgent::urgent_filter;
 pub use waiter::{Waiter, WakeSet, Watcher, Watchers};

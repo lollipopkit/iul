@@ -629,6 +629,29 @@ pub fn f_get(f: c_int) -> Option<FdRef> {
     })
 }
 
+/// Lookup and retain a batch of descriptor numbers under one table lock,
+/// handing each owned reference directly to `emit` without recording it in the
+/// per-syscall ref set.
+///
+/// `emit` runs while the table lock is held, so it must only store the
+/// references (for example into empty slots) and never drop an existing
+/// `Owned`. The caller owns every `Some(Owned)` emitted and drops them after
+/// this call returns.
+pub fn f_get_many_owned(
+    fds: impl ExactSizeIterator<Item = c_int>,
+    mut emit: impl FnMut(Option<Owned>),
+) {
+    let count = fds.len();
+    let looked_up = taskview::with_current_fdtable(|table| {
+        table.lookup_retain_many(fds, &mut emit);
+    });
+    if looked_up.is_none() {
+        for _ in 0..count {
+            emit(None);
+        }
+    }
+}
+
 /// Installs at the lowest free number at or above `start`, consuming `fd`
 /// however it ends.
 ///

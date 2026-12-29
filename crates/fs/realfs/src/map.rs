@@ -183,6 +183,11 @@ const POLL_RDHUP: c_int = 1 << 13;
 /// `unsafe` came off on 2026-09-16, with the caller that stopped having a
 /// pointer to give it.
 pub fn realfs_poll_events(fd: &ffi::fd) -> c_int {
+    // Sockets are always readable and writable at the host descriptor level;
+    // skipping `fcntl(F_GETFL)` avoids a host syscall per socket per poll pass.
+    if file_type(fd) == libc::S_IFSOCK as u32 {
+        return (libc::POLLIN | libc::POLLOUT | libc::POLLPRI) as c_int;
+    }
     let access = fd.host().and_then(|host| rustix::fs::fcntl_getfl(host).ok());
     let access = access.map(|flags| flags & OFlags::RWMODE);
     let mut events = libc::POLLPRI;

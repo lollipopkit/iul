@@ -209,13 +209,7 @@ pub(super) fn epoll_wait(
 
 fn report(events_addr: u64, events: &[kernel_epoll::Event], count: c_int) -> Result<i64, Errno> {
     let n = count as usize;
-    let mut raw = vec![0u8; n * EPOLL_EVENT_SIZE];
-    for (i, e) in events[..n].iter().enumerate() {
-        let at = i * EPOLL_EVENT_SIZE;
-        raw[at..at + 4].copy_from_slice(&e.events.to_le_bytes());
-        raw[at + 8..at + 16].copy_from_slice(&e.data.to_le_bytes());
-    }
-    if GuestMem.write(events_addr, &raw) != 0 {
+    if GuestMem.write(events_addr, kernel_epoll::Event::slice_as_bytes(&events[..n])) != 0 {
         return Err(Errno::EFAULT);
     }
     Ok(count as i64)

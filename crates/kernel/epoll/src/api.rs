@@ -38,6 +38,7 @@ pub fn epoll_state_new() -> Result<Arc<Epoll>, c_int> {
     let epoll = Arc::new(Epoll {
         core: Mutex::new(Core::default()),
         backend,
+        host_watched: AtomicUsize::new(0),
         busy_poll: Default::default(),
     });
     LIVE.fetch_add(1, Ordering::Relaxed);
@@ -51,6 +52,12 @@ pub fn epoll_live_count() -> i64 {
 /// Drain immediately available host transitions and report guest readiness.
 pub fn epoll_probe_ready(state: &Epoll) -> c_int {
     let epoll = state;
+    if epoll.host_watched.load(Ordering::Acquire) == 0 {
+        let core = lock_core(epoll);
+        if core.host_watched_count() == 0 {
+            return core.is_ready() as c_int;
+        }
+    }
     let Ok(transitions) = epoll.backend.drain(std::time::Duration::ZERO) else {
         return 0;
     };
@@ -310,60 +317,126 @@ pub fn epoll_listing<M: Members>(state: &Epoll) -> Vec<Listed<M::Member>> {
         .collect()
 }
 
+struct HeldMembers<T> {
+    inline: [std::mem::MaybeUninit<Arc<T>>; 16],
+    len: usize,
+    overflow: Vec<Arc<T>>,
+}
+
+impl<T> HeldMembers<T> {
+    fn new() -> Self {
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, member: Arc<T>) {
+        if self.len < self.inline.len() {
+            self.inline[self.len].write(member);
+            self.len += 1;
+        } else {
+            self.overflow.push(member);
+        }
+    }
+}
+
+impl<T> Drop for HeldMembers<T> {
+    fn drop(&mut self) {
+        for slot in &mut self.inline[..self.len] {
+            // SAFETY: `inline[..self.len]` were initialized by `push`.
+            unsafe { slot.assume_init_drop() };
+        }
+    }
+}
+
 pub fn epoll_take_ready<M: Members>(
     state: &Epoll,
     out: &mut [Event],
     timeout: std::time::Duration,
 ) -> c_int {
-    let max_events = out.len();
     catch_unwind(AssertUnwindSafe(|| {
         let epoll = state;
-        // Drain before delivery even when Rust already has a candidate. The host
-        // may still hold the transition that caused an ADD-time readiness check;
-        // consuming it first prevents that old transition from being mistaken
-        // for a new edge on the next wait.
-        let transitions = match epoll.backend.drain(timeout) {
-            Ok(transitions) => transitions,
-            Err(error) => return error,
-        };
         // The members asked, kept until the lock is dropped -- which is what
         // declaring this before the guard does, on every way out. A member
         // closed by another thread while it is being asked has its last
         // reference *here*, and giving that up finalizes it: its driver's
         // close runs, and it tells every set watching it to `detach` it, which
         // takes this same lock.
-        let mut asked: Vec<Arc<M::Member>> = Vec::new();
-        let mut core = lock_core(epoll);
+        let mut asked: HeldMembers<M::Member> = HeldMembers::new();
+
+        // When no member has a host watch and the caller asked for an immediate
+        // check, the kqueue can contain only the internal notify pipe, so skip
+        // the host `kevent64` call entirely.
+        let core = if timeout.is_zero() && epoll.host_watched.load(Ordering::Acquire) == 0 {
+            let core = lock_core(epoll);
+            if core.host_watched_count() == 0 {
+                Some(core)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let transitions = if core.is_none() {
+            // Drain before delivery even when Rust already has a candidate. The
+            // host may still hold the transition that caused an ADD-time
+            // readiness check; consuming it first prevents that old transition
+            // from being mistaken for a new edge on the next wait.
+            match epoll.backend.drain(timeout) {
+                Ok(transitions) => Some(transitions),
+                Err(error) => return error,
+            }
+        } else {
+            None
+        };
+
+        let mut core = core.unwrap_or_else(|| lock_core(epoll));
         let was_ready = core.is_ready();
-        for (description, events) in transitions.iter() {
-            core.notify(description, events);
+        if let Some(transitions) = transitions {
+            for (description, events) in transitions.iter() {
+                core.notify(description, events);
+            }
         }
+        let mut refresh_inline = [const { std::mem::MaybeUninit::<DescriptionId>::uninit() }; 8];
+        let mut refresh_len = 0usize;
+        let mut refresh_overflow: Vec<DescriptionId> = Vec::new();
         // A member that cannot be upgraded is closing: not ready, and its
         // `detach` is about to remove it.
-        let events = match core.take_ready(max_events, |member, wanted| {
-            let Some(fd) = upgrade::<M>(member) else {
-                return 0;
-            };
-            let ready = M::poll(&fd, wanted) as u32;
-            asked.push(fd);
-            ready
-        }) {
-            Ok(events) => events,
-            Err(error) => {
-                if !was_ready && core.is_ready() {
-                    epoll.backend.wake();
+        let count = core.take_ready(
+            out,
+            |member, wanted| {
+                let Some(fd) = upgrade::<M>(member) else {
+                    return 0;
+                };
+                let ready = M::poll(&fd, wanted) as u32;
+                asked.push(fd);
+                ready
+            },
+            |description| {
+                if refresh_len < refresh_inline.len() {
+                    refresh_inline[refresh_len].write(description);
+                    refresh_len += 1;
+                } else {
+                    refresh_overflow.push(description);
                 }
-                return error_code(error);
-            }
-        };
-        for delivery in events.iter().filter(|delivery| delivery.refresh_backend) {
-            let Some(fd) = core.description_member(delivery.description).and_then(upgrade::<M>) else {
+            },
+        );
+        for description in refresh_inline[..refresh_len]
+            .iter()
+            // SAFETY: `refresh_inline[..refresh_len]` were initialized above.
+            .map(|slot| unsafe { slot.assume_init() })
+            .chain(refresh_overflow)
+        {
+            let Some(fd) = core.description_member(description).and_then(upgrade::<M>) else {
                 continue;
             };
             let host_fd = M::host_fd(&fd);
             asked.push(fd);
             if host_fd >= 0 {
-                core.watch(&epoll.backend, host_fd, delivery.description);
+                core.watch(&epoll.backend, host_fd, description);
             }
         }
         let is_ready = core.is_ready();
@@ -375,10 +448,7 @@ pub fn epoll_take_ready<M: Members>(
             // so nested epolls and concurrent waiters stay signalled.
             epoll.backend.wake();
         }
-        for (slot, delivery) in out.iter_mut().zip(events.iter()) {
-            *slot = delivery.event;
-        }
-        events.len() as c_int
+        count as c_int
     }))
     .unwrap_or(EINVAL)
 }
