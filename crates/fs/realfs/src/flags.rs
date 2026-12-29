@@ -51,9 +51,18 @@ fn accmode_to_host(flags: u32) -> c_int {
 /// Until 2026-12-26 without `O_CLOEXEC`, so a host program had every file of
 /// every guest process open for as long as it ran.
 pub fn to_host(flags: u32) -> c_int {
-    SHARED.iter().fold(accmode_to_host(flags) | libc::O_CLOEXEC, |acc, &(g, h)| {
+    let mut out = SHARED.iter().fold(accmode_to_host(flags) | libc::O_CLOEXEC, |acc, &(g, h)| {
         if flags & g != 0 { acc | h } else { acc }
-    })
+    });
+    // `O_PATH | O_NOFOLLOW` opens a symlink itself (for Go's `os.Root`,
+    // container runtimes, etc.). On Darwin `O_NOFOLLOW` refuses symlinks while
+    // `O_SYMLINK` opens the link itself so `fstat` reports `S_IFLNK`. Only
+    // together: `O_NOFOLLOW` without `O_PATH` keeps refusing with `ELOOP`.
+    const O_PATH_NOFOLLOW: u32 = ffi::O_PATH_ | ffi::O_NOFOLLOW_;
+    if flags & O_PATH_NOFOLLOW == O_PATH_NOFOLLOW {
+        out = (out & !libc::O_NOFOLLOW) | libc::O_SYMLINK;
+    }
+    out
 }
 
 /// The subset `F_SETFL` is allowed to change.
@@ -74,8 +83,11 @@ pub(crate) fn to_host_settable(flags: u32) -> c_int {
 }
 
 /// True when opening with these flags may modify the file, which is what the
-/// bind-mount change tracker reports on.
-pub(crate) fn may_modify(flags: u32) -> bool {
+/// bind-mount change tracker and read-only bind checks ask.
+pub fn may_modify(flags: u32) -> bool {
+    if flags & ffi::O_PATH_ != 0 {
+        return false;
+    }
     flags & (ffi::O_CREAT_ | ffi::O_TRUNC_ | ffi::O_APPEND_) != 0
         || matches!(flags & ffi::O_ACCMODE_, ffi::O_WRONLY_ | ffi::O_RDWR_)
 }
@@ -144,5 +156,16 @@ mod tests {
         assert!(may_modify(ffi::O_APPEND_));
         assert!(!may_modify(ffi::O_RDONLY_));
         assert!(!may_modify(ffi::O_RDONLY_ | ffi::O_NONBLOCK_));
+        assert!(!may_modify(ffi::O_PATH_ | ffi::O_RDWR_));
+    }
+
+    #[test]
+    fn o_path_with_nofollow_uses_o_symlink() {
+        let h = to_host(ffi::O_PATH_ | ffi::O_NOFOLLOW_);
+        assert_ne!(h & libc::O_SYMLINK, 0);
+        assert_eq!(h & libc::O_NOFOLLOW, 0);
+        let h_alone = to_host(ffi::O_NOFOLLOW_);
+        assert_ne!(h_alone & libc::O_NOFOLLOW, 0);
+        assert_eq!(h_alone & libc::O_SYMLINK, 0);
     }
 }
