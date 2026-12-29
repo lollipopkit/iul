@@ -128,6 +128,13 @@ fn logical_shifted(g: &mut Gen, insn: u32) -> c_int {
     }
 
     let second = second_operand(g, wide, rm, shift, imm6, None);
+    if opc == 3
+        && n == 0
+        && rd == 31
+        && let Some(r) = fuse::tst_reg_bcond(g, wide, slot::source(rn), second)
+    {
+        return r;
+    }
     let gadget = match (opc, n, wide) {
         (0, 0, true) => gadget_and_64,
         (0, 0, false) => gadget_and_32,
@@ -449,9 +456,9 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
         g.op(if sf != 0 { gadget_move_64 } else { gadget_move_32 }, slot::source(rn), 0, slot::dest(rd), 0);
         return DECODED;
     }
-    let gadget = SELECT[((op << 1) | op2) as usize][cond as usize];
+    let table = if sf != 0 { &SELECT_64 } else { &SELECT_32 };
+    let gadget = table[((op << 1) | op2) as usize][cond as usize];
     g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), 0);
-    g.emit(if sf != 0 { u64::MAX } else { 0xffff_ffff });
     DECODED
 }
 
@@ -771,9 +778,8 @@ mod tests {
         let zero = std::mem::offset_of!(crate::ffi::fiber_frame, zero) as u64;
         let x5 = std::mem::offset_of!(crate::ffi::cpu_state, regs) as u64 + 40;
         assert_eq!(cset, [
-            crate::gadgets::gadget_csinc_ne as *const () as usize as u64,
+            crate::gadgets::gadget_csinc_32_ne as *const () as usize as u64,
             crate::slot::ops(zero, zero, x5, 0),
-            0xffff_ffff,
         ]);
         assert!(words(0x9a82_003f).is_empty(), "csel xzr, x1, x2, eq is nothing");
         let ops = slot::ops(zero, 0, slot::dest(0), 0);

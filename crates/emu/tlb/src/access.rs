@@ -727,6 +727,31 @@ macro_rules! slow {
 /// exclusive leaves it, and `CLREX` writes it.
 const EXCL_NONE: u64 = u64::MAX;
 
+/// `CAS`: operand `rs | rt << 8 | size << 16`. `Rs` is the expected value
+/// and takes the value found; `Rt` is the new one.
+///
+/// Exported directly so the inline `cas32`/`cas64` gadgets in `memory.S` can
+/// branch here on TLB miss or unaligned LSE2 accesses.
+///
+/// # Safety
+/// The `slow_call` gadget's: `cpu` and `tlb` are the running frame's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn slow_atomic_cas(
+    cpu: *mut ffi::cpu_state,
+    tlb: *mut ffi::tlb,
+    addr: u64,
+    arg: u64,
+) -> c_int {
+    // SAFETY: the caller's contract.
+    let (cpu, tlb) = unsafe { (Cpu::new(cpu), Tlb::new(tlb)) };
+    let size = (arg >> 16) as u32 & 0x3;
+    let Some((old, _)) = tlb.atomic_cas(addr, cpu.reg(arg), cpu.reg(arg >> 8), size) else {
+        return SLOW_WRITE_FAULT;
+    };
+    cpu.set_reg(arg, old);
+    SLOW_OK
+}
+
 slow! {
     /// `LD<op>` and `SWP`: operand `rs | size << 8 | op << 16 | rt << 24`. The
     /// old value goes to `Rt`.
@@ -736,17 +761,6 @@ slow! {
             return SLOW_WRITE_FAULT;
         };
         cpu.set_reg(arg >> 24, old);
-        SLOW_OK
-    }
-
-    /// `CAS`: operand `rs | rt << 8 | size << 16`. `Rs` is the expected value
-    /// and takes the value found; `Rt` is the new one.
-    fn slow_atomic_cas(cpu, tlb, addr, arg) {
-        let size = (arg >> 16) as u32 & 0x3;
-        let Some((old, _)) = tlb.atomic_cas(addr, cpu.reg(arg), cpu.reg(arg >> 8), size) else {
-            return SLOW_WRITE_FAULT;
-        };
-        cpu.set_reg(arg, old);
         SLOW_OK
     }
 

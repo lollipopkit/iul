@@ -286,6 +286,83 @@ make_lane 16, ldrh, strh, w, 8h
 make_lane 32, ldr,  str,  w, 4s
 make_lane 64, ldr,  str,  x, 2d
 
+/*
+ * Interleaved SIMD loads and stores: LD2/LD3/LD4 and ST2/ST3/ST4.
+ * Code stream: [gadget][ops: base, -, vector(rt)/2, -]
+ *
+ * Only emitted when `rt + regs <= 32` so the `regs` registers are contiguous in
+ * `cpu_state.fp` (wrap-around forms like `{v31, v0}` fall back to `slow_call`).
+ * Uses native ARMv8.0-A AdvSIMD instructions on the fast path and reuses the
+ * standard cross-page `fiber_frame.value` (64B) miss/straddle path.
+ * `_value` (x10) is preserved so a following post-index writeback skips `first`.
+ */
+.macro put_vregs n
+    ubfx x12, _ops, #40, #8
+    add x12, _cpu, x12, lsl #4
+    stp q0, q1, [x12]
+    .if \n == 3
+        str q2, [x12, #32]
+    .elseif \n == 4
+        stp q2, q3, [x12, #32]
+    .endif
+.endm
+.macro take_vregs n
+    ubfx x12, _ops, #40, #8
+    add x12, _cpu, x12, lsl #4
+    ldp q0, q1, [x12]
+    .if \n == 3
+        ldr q2, [x12, #32]
+    .elseif \n == 4
+        ldp q2, q3, [x12, #32]
+    .endif
+.endm
+.macro make_interleaved n, arr, bits
+.gadget ld\n\()_\arr
+    first
+    mov _addr, _value
+    load_prep \bits, ld\n\()_\arr
+    whole_host
+    .if \n == 2
+        ld2 {v0.\arr, v1.\arr}, [_host]
+    .elseif \n == 3
+        ld3 {v0.\arr, v1.\arr, v2.\arr}, [_host]
+    .else
+        ld4 {v0.\arr, v1.\arr, v2.\arr, v3.\arr}, [_host]
+    .endif
+    put_vregs \n
+    gret
+    load_slow \bits, ld\n\()_\arr
+
+.gadget st\n\()_\arr
+    first
+    mov _addr, _value
+    store_prep \bits, st\n\()_\arr
+    take_vregs \n
+    whole_host
+    .if \n == 2
+        st2 {v0.\arr, v1.\arr}, [_host]
+    .elseif \n == 3
+        st3 {v0.\arr, v1.\arr, v2.\arr}, [_host]
+    .else
+        st4 {v0.\arr, v1.\arr, v2.\arr, v3.\arr}, [_host]
+    .endif
+    store_done \bits, st\n\()_\arr
+    gret
+    store_slow \bits, st\n\()_\arr
+.endm
+.macro make_interleaved_group n, bits64, bits128
+    make_interleaved \n, 8b,  \bits64
+    make_interleaved \n, 16b, \bits128
+    make_interleaved \n, 4h,  \bits64
+    make_interleaved \n, 8h,  \bits128
+    make_interleaved \n, 2s,  \bits64
+    make_interleaved \n, 4s,  \bits128
+    make_interleaved \n, 2d,  \bits128
+.endm
+make_interleaved_group 2, 128, 256
+make_interleaved_group 3, 192, 384
+make_interleaved_group 4, 256, 512
+
 /* The upper half of a vector register, for the forms that are of 64 bits. */
 .gadget clear_upper
     add x8, _cpu, _ops
@@ -546,6 +623,64 @@ stlr_misaligned:
     result
 
 /*
+ * Inline ARMv8.0-A LL/SC fast paths for 32/64-bit CAS. Strictly ARMv8.0-A
+ * (`ldaxr`/`stlxr`, no LSE instructions, preserving the Apple A9 ISA floor).
+ * Unaligned LSE2 accesses and TLB misses fall back to `slow_atomic_cas`.
+ */
+.macro make_cas name, bits, reg, sz, al
+.gadget \name
+    first
+    and _addr, _value, #0x00ffffffffffffff
+    tst _addr, #(\bits / 8 - 1)
+    b.ne \name\()_slow
+    tlb_lookup store, \bits, \name
+    whole_host
+    ubfx x12, _ops, #40, #8          // dest(Rs) == source(Rs) since Rs != 31
+    ubfx x13, _ops, #32, #8          // source(Rt)
+    ldr x14, [_cpu, x12, lsl #3]        // expected = Rs
+    ldr x13, [_cpu, x13, lsl #3]        // desired = Rt
+1:  ldaxr \reg\()10, [_host]
+    cmp \reg\()10, \reg\()14
+    b.ne 2f
+    stlxr w15, \reg\()13, [_host]
+    cbnz w15, 1b
+    .if \al
+        dmb ish
+    .endif
+    step
+    str _value, [_cpu, x12, lsl #3]
+    jump x9
+2:  clrex
+    .if \al
+        dmb ish
+    .endif
+    step
+    str _value, [_cpu, x12, lsl #3]
+    jump x9
+miss_\name:
+\name\()_slow:
+    leave_gadgets
+    mov x0, _cpu
+    sub x1, _tlb, #TLB_entries
+    mov x2, _addr
+    lsr x3, _ops, #48
+    orr x3, x3, #(\sz << 16)
+    bl NAME(slow_atomic_cas)
+    enter_gadgets
+    cbnz w0, store_fault
+    .if \al
+        dmb ish
+    .endif
+    ubfx x12, _ops, #40, #8
+    ldr _value, [_cpu, x12, lsl #3]
+    gret
+.endm
+make_cas cas32,    32, w, 2, 0
+make_cas cas64,    64, x, 3, 0
+make_cas cas32_al, 32, w, 2, 1
+make_cas cas64_al, 64, x, 3, 1
+
+/*
  * CLREX -- clear the exclusive monitor.
  *
  * It was decoded as a no-op until 2026-09-02, on the grounds that STXR
@@ -590,7 +725,7 @@ store_rest_\bits:
     mov w8, #(\bits/8)
     b store_straddled
 .endm
-.irp bits, 8, 16, 32, 64, 128, 256
+.irp bits, 8, 16, 32, 64, 128, 192, 256, 384, 512
     make_miss \bits
 .endr
 

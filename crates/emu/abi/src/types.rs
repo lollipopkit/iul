@@ -88,18 +88,18 @@ pub struct tlb {
     /// assembly's calling convention has nowhere else to put it. `emu/tlb.h`
     /// said "yes, this sucks" and it is still true.
     pub segfault_addr: addr_t,
-    /// Nothing: `entries` starts at a multiple of 32, so that an entry is in one
-    /// cache line, the allocation being page-aligned.
-    pub _pad: u64,
+    /// Tracks `asbestos.invalidate_gen`, which is how [`tlb::block_cache`] is
+    /// invalidated. Placed directly before `entries` so `control.S` loads it in
+    /// one `ldur` from `_tlb` without offsetting past the 32 KB block cache.
+    pub block_cache_gen: std::ffi::c_uint,
+    /// Keeps `entries` at offset 32 (multiple of 32 for cache-line alignment).
+    pub _pad: std::ffi::c_uint,
     pub entries: [tlb_entry; 8192usize],
     /// A block cache that survives a syscall, so the dispatch loop does not
     /// look a block up again after every interrupt. Its size must match
     /// `FIBER_CACHE_SIZE`. The indirect branches in `control.S` read it too, by
     /// the same slot; `crates/asbestos/dispatch`'s `cache_slot` is the formula.
     pub block_cache: [*mut fiber_block; 4096usize],
-    /// Tracks `asbestos.invalidate_gen`, which is how [`tlb::block_cache`] is
-    /// invalidated.
-    pub block_cache_gen: std::ffi::c_uint,
     /// A frame that survives a syscall, which is what stops a `malloc`, a
     /// `free` and a 48 KB zeroing of the return cache on every one.
     ///
@@ -112,7 +112,7 @@ pub struct tlb {
     pub space: u64,
 }
 const _: () = {
-    assert!(std::mem::size_of::<tlb>() == 294968, "Size of tlb");
+    assert!(std::mem::size_of::<tlb>() == 294960, "Size of tlb");
     assert!(std::mem::align_of::<tlb>() == 8, "Alignment of tlb");
     assert!(
         std::mem::offset_of!(tlb, mmu) == 0,
@@ -127,6 +127,10 @@ const _: () = {
         "Offset of field: tlb::segfault_addr"
     );
     assert!(
+        std::mem::offset_of!(tlb, block_cache_gen) == 24,
+        "Offset of field: tlb::block_cache_gen"
+    );
+    assert!(
         std::mem::offset_of!(tlb, entries) == 32,
         "Offset of field: tlb::entries"
     );
@@ -135,11 +139,7 @@ const _: () = {
         "Offset of field: tlb::block_cache"
     );
     assert!(
-        std::mem::offset_of!(tlb, block_cache_gen) == 294944,
-        "Offset of field: tlb::block_cache_gen"
-    );
-    assert!(
-        std::mem::offset_of!(tlb, frame) == 294952,
+        std::mem::offset_of!(tlb, frame) == 294944,
         "Offset of field: tlb::frame"
     );
 };
@@ -392,8 +392,6 @@ impl fiber_block {
 #[repr(align(16))]
 pub struct fiber_frame {
     pub cpu: cpu_state,
-    /// An access that straddles two pages goes through here.
-    pub value: [u64; 4usize],
     /// The code of the block that is running, or ran last: every way into a block
     /// stores it. The only record of which one it is -- `cpu.pc` is not kept up
     /// between blocks -- so a fault finds its block here. [`fiber_block::of_code`].
@@ -415,6 +413,9 @@ pub struct fiber_frame {
     /// `temp`, for a vector: a multiple of sixteen bytes into the frame, as the
     /// vector registers are.
     pub vector_temp: [u64; 2usize],
+    /// An access that straddles two pages goes through here (up to 64 bytes for
+    /// `LD4`/`ST4 .16B`).
+    pub value: [u64; 8usize],
     pub ret_cache: [std::ffi::c_long; 4096usize],
     /// Which address space's blocks `ret_cache` points into, [`mmu::space`], and that
     /// space's count of invalidations when they were last known to be there. Zero in a
@@ -436,7 +437,7 @@ impl fiber_frame {
 }
 const _: () = {
     assert!(
-        std::mem::size_of::<fiber_frame>() == 33776,
+        std::mem::size_of::<fiber_frame>() == 33808,
         "Size of fiber_frame"
     );
     assert!(
@@ -448,27 +449,27 @@ const _: () = {
         "Offset of field: fiber_frame::cpu"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, value) == 896,
-        "Offset of field: fiber_frame::value"
-    );
-    assert!(
-        std::mem::offset_of!(fiber_frame, last_code) == 928,
+        std::mem::offset_of!(fiber_frame, last_code) == 896,
         "Offset of field: fiber_frame::last_code"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 936,
+        std::mem::offset_of!(fiber_frame, jit_exit_sp) == 904,
         "Offset of field: fiber_frame::jit_exit_sp"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, zero) == 944,
+        std::mem::offset_of!(fiber_frame, zero) == 912,
         "Offset of field: fiber_frame::zero"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, invalidate_gen) == 968,
+        std::mem::offset_of!(fiber_frame, invalidate_gen) == 936,
         "Offset of field: fiber_frame::invalidate_gen"
     );
     assert!(
-        std::mem::offset_of!(fiber_frame, ret_cache) == 992,
+        std::mem::offset_of!(fiber_frame, value) == 960,
+        "Offset of field: fiber_frame::value"
+    );
+    assert!(
+        std::mem::offset_of!(fiber_frame, ret_cache) == 1024,
         "Offset of field: fiber_frame::ret_cache"
     );
 };

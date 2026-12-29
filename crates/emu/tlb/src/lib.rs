@@ -342,7 +342,7 @@ fn host_page_size() -> usize {
 pub unsafe fn give_back(mmu: *const ffi::mmu) -> usize {
     let host_page = host_page_size();
     let from = std::mem::offset_of!(ffi::tlb, entries).next_multiple_of(host_page);
-    let end = std::mem::offset_of!(ffi::tlb, block_cache_gen) / host_page * host_page;
+    let end = std::mem::offset_of!(ffi::tlb, frame) / host_page * host_page;
     if from >= end {
         return 0;
     }

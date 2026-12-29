@@ -100,6 +100,19 @@ pub(crate) fn and_cmp32_bcond(g: &mut Gen, rd: u32, rn: u32, mask: u64) -> Optio
     )
 }
 
+/// `TST Xn/Wn, #mask` (`ANDS XZR/WZR, Xn/Wn, #mask`) followed by `B.{eq,ne,mi,pl}`.
+pub(crate) fn tst_imm_bcond(g: &mut Gen, wide: bool, rn: u32, mask: u64) -> Option<i32> {
+    let table = if wide { &FUSED_TST_IMM_64_BCOND } else { &FUSED_TST_IMM_32_BCOND };
+    branch(g, g.ip(), |i| table[i], &[slot::ops(slot::source(rn), 0, 0, 0), mask])
+}
+
+/// `TST Xn/Wn, Xm/Wm` (`ANDS XZR/WZR, Xn/Wn, Xm/Wm`) followed by `B.{eq,ne,mi,pl}`.
+pub(crate) fn tst_reg_bcond(g: &mut Gen, wide: bool, first: u64, second: u64) -> Option<i32> {
+    let (first, second) = g.either_first(first, second);
+    let table = if wide { &FUSED_TST_REG_64_BCOND } else { &FUSED_TST_REG_32_BCOND };
+    branch(g, g.ip(), |i| table[i], &[slot::ops(first, second, 0, 0)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +207,21 @@ mod tests {
         for cond in 0..14 {
             let whole = fused(&[0x1200_1c20, 0x7100_0c1f, 0x5400_0040 | cond]).is_some();
             assert_eq!(whole, !(4..8).contains(&cond), "cond {cond}");
+        }
+    }
+
+    #[test]
+    fn tst_imm_and_reg_fuse_with_eq_ne_mi_pl() {
+        // tst x1, #0xff (ands xzr, x1, #0xff); b.<cond>
+        let tst_imm = 0xf240_1c3f;
+        // tst w1, w2 (ands wzr, w1, w2); b.<cond>
+        let tst_reg = 0x6a02_003f;
+        for (insn, name) in [(tst_imm, "imm"), (tst_reg, "reg")] {
+            for cond in 0..14 {
+                let want = matches!(cond, 0 | 1 | 4 | 5);
+                let got = fused(&[insn, 0x5400_0040 | cond]).is_some();
+                assert_eq!(got, want, "{name} cond {cond}");
+            }
         }
     }
 }
