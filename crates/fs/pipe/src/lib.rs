@@ -34,9 +34,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 
-use pollset::Watchers;
+use pollset::{WakeSet, Watchers};
 use util_guestlock::{GuestLock, Woke};
 
 mod end;
@@ -221,8 +221,8 @@ pub struct Pipe {
     /// `/proc/<pid>/fd/<n>`) would have overwritten the first's and its
     /// pollers never woken. A description's list is an `Arc`, so holding it
     /// here needs no promise.
-    read_watchers: RwLock<Vec<Arc<Watchers>>>,
-    write_watchers: RwLock<Vec<Arc<Watchers>>>,
+    read_watchers: WakeSet,
+    write_watchers: WakeSet,
 }
 
 impl Pipe {
@@ -237,10 +237,8 @@ impl Pipe {
     /// A writer and an `epoll_wait` stopped each other for good within a
     /// thousand writes. It is `Watchers::notify`'s rule, and every caller here
     /// broke it until 2026-12-25.
-    fn notify(&self, which: &RwLock<Vec<Arc<Watchers>>>, events: u32) {
-        for w in which.read().unwrap_or_else(PoisonError::into_inner).iter() {
-            w.notify(events);
-        }
+    fn notify(&self, which: &WakeSet, events: u32) {
+        which.notify(events);
     }
 }
 
@@ -286,8 +284,8 @@ pub fn new(packet_mode: bool) -> (Box<End>, Box<End>) {
     let pipe = Arc::new(Pipe {
         inner: GuestLock::new(inner, 2),
         ready_bits: AtomicU8::new(initial_bits),
-        read_watchers: RwLock::new(Vec::new()),
-        write_watchers: RwLock::new(Vec::new()),
+        read_watchers: WakeSet::default(),
+        write_watchers: WakeSet::default(),
     });
     (
         Box::new(End {

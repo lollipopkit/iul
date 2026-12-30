@@ -30,13 +30,11 @@ use std::ffi::c_int;
 const FOLLOW_LIMIT: u32 = 3;
 
 pub fn decode(g: &mut Gen, insn: u32) -> c_int {
-    // `SVC`: the syscall. The gadget records where to resume, because the
-    // syscall returns to the *next* instruction and the interrupt below it
-    // leaves the block.
+    // `SVC`: the syscall. `gadget_svc` stores the resume address (`g.ip()`),
+    // sets `INT_SYSCALL`, and branches straight to `fiber_exit`.
     if insn & 0xffe0_001f == 0xd400_0001 {
         let next = g.ip();
         g.start(gadget_svc, next);
-        g.interrupt(crate::int::SYSCALL);
         return BLOCK_ENDS;
     }
     // `BRK`. The pc is deliberately *not* advanced: the exception is taken

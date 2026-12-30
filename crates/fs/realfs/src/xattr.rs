@@ -201,6 +201,28 @@ pub fn realfs_xattr(mount: &ffi::mount,
     call: ffi::XattrCall,
     follow_links: bool,
 ) -> isize {
+    let dir = match root(mount) {
+        Ok(dir) => dir,
+        Err(e) => return e as isize,
+    };
+    xattr_in(dir, at_path(path), call, follow_links)
+}
+
+/// Extended-attribute operation at an absolute host path (for fakefs bind mounts).
+pub fn realfs_xattr_host(
+    host: &CStr,
+    call: ffi::XattrCall,
+    follow_links: bool,
+) -> isize {
+    xattr_in(host_fs::CWD, host, call, follow_links)
+}
+
+fn xattr_in(
+    dir: BorrowedFd<'_>,
+    path: &CStr,
+    call: ffi::XattrCall,
+    follow_links: bool,
+) -> isize {
     {
         // `user.*` get/remove require file read/write permission, so keep those
         // on the `openat` path; `listxattr` and non-`user.*` lookups (notably
@@ -213,7 +235,7 @@ pub fn realfs_xattr(mount: &ffi::mount,
             }
             ffi::XattrCall::Set { .. } => false,
         };
-        if skip_open && root(mount).is_ok_and(|root| has_none(root, at_path(path), follow_links)) {
+        if skip_open && has_none(dir, path, follow_links) {
             return if matches!(call, ffi::XattrCall::List { .. }) { 0 } else { xattrabi::ENODATA as isize };
         }
         // O_RDONLY: none of the four writes the file's contents, and asking for
@@ -236,9 +258,7 @@ pub fn realfs_xattr(mount: &ffi::mount,
             // Darwin's `O_SYMLINK`, which `rustix` does not name.
             open_flags |= OFlags::from_bits_retain(libc::O_SYMLINK as _);
         }
-        let open = |flags: OFlags| {
-            root(mount).and_then(|root| rx(host_fs::openat(root, at_path(path), flags, Mode::empty())))
-        };
+        let open = |flags: OFlags| rx(host_fs::openat(dir, path, flags, Mode::empty()));
         let mut opened = open(open_flags);
         // A set or a removal asks for write permission on Linux, not read,
         // and the host lets one through a write-only descriptor: a file the

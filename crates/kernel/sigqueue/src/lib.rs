@@ -276,6 +276,7 @@ impl Signals {
     /// thread that unblocks a signal another thread was chosen for, or that
     /// nobody could take, takes it.
     pub fn set_blocked(&mut self, mask: u64) {
+        let mask = kernel_sigdisp::maskable(mask);
         if self.blocked & !mask != 0 {
             self.shared_hint = true;
         }
@@ -467,6 +468,10 @@ impl Signals {
     /// signal taken while the temporary mask was installed was blocked by both.
     pub fn take_saved_mask(&mut self) -> Option<u64> {
         self.saved_mask.take()
+    }
+
+    pub fn saved_mask(&self) -> Option<u64> {
+        self.saved_mask
     }
 
     pub fn has_saved_mask(&self) -> bool {

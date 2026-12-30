@@ -289,7 +289,7 @@ fn fd_magic(entry: &mut ffi::proc_entry) -> Result<Option<fs_fdobj::Owned>, c_in
 
 /// Whether the name a descriptor's link has, for this reader, is a name of the
 /// file it is open on.
-fn leads_to(fd: &fs_fdobj::Owned) -> bool {
+pub(crate) fn leads_to(fd: &fs_fdobj::Owned) -> bool {
     let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
     if path_of(Some(fd.clone()), &mut buf) < 0 {
         return false;

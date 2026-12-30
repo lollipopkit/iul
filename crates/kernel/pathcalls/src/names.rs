@@ -89,10 +89,7 @@ pub fn sys_faccessat(
     let check = || match &target {
         Itself::Named(at) if empty => fs_generic::generic_accessat(at.at(), c".", mode as c_int, follow),
         Itself::Named(at) => fs_generic::generic_accessat(at.at(), path.as_cstr(), mode as c_int, follow),
-        Itself::Nameless(fd) => match fs_fdobj::fd_fstat(fd) {
-            Ok(st) => fs_perm::access_check(&st, mode as c_int).err().unwrap_or(0),
-            Err(e) => e,
-        },
+        Itself::ByFd(fd) => fs_generic::generic_access_fd(fd, mode as c_int),
     };
 
     // AT_EACCESS asks for the ids a real access would use, which is the fs

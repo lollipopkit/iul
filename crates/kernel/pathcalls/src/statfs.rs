@@ -21,7 +21,7 @@ pub fn sys_statfs_arm64(path_addr: u64, buf_addr: u64) -> Result<(), Errno> {
     let resolved = fs_generic::normalize::resolve(
         ffi::At::Pwd,
         raw.as_cstr().to_bytes(),
-        ffi::N_SYMLINK_NOFOLLOW as c_int,
+        ffi::N_SYMLINK_FOLLOW as c_int,
     )
     .map_err(Errno::from_negative_or_eio)?;
     let path = std::ffi::CString::new(resolved.path).map_err(|_| Errno::EINVAL)?;

@@ -40,7 +40,7 @@ pub fn fakefs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int)
         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
         Err(e) => {
             tx.rollback();
-            return Err(Errno::from_negative_or_eio(rx_err(e)));
+            return Err(kernel_errno::raised_errno(e.raw_os_error()));
         }
     }
     let name = hidden_name(inode);
@@ -56,7 +56,7 @@ pub fn fakefs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int)
         Ok(h) => h,
         Err(e) => {
             tx.rollback();
-            return Err(Errno::from_negative_or_eio(rx_err(e)));
+            return Err(kernel_errno::raised_errno(e.raw_os_error()));
         }
     };
     if !tx.commit() {

@@ -198,6 +198,23 @@ fn try_fuse_rotate(
         }
         next_left
     };
+    // Exact half-width lane rotates are single baseline ARMv8.0-A byte/half/word
+    // reverse instructions (`rev16`/`rev32`/`rev64`), avoiding both cross-domain
+    // `dup`s and dual shifts.
+    let rev_word = match (size, left_k) {
+        (1, 8) => Some(0x0e20_1800 | (q << 30)),
+        (2, 16) => Some(0x2e60_0800 | (q << 30)),
+        (3, 32) => Some(0x0ea0_0800 | if scalar { 0 } else { q << 30 }),
+        _ => None,
+    };
+    if let Some(word) = rev_word
+        && let Some(gadget) = VECTORS.index.find(word)
+    {
+        g.consume(1);
+        VECTORS.run(g, gadget, slot::vector(vn), 0, slot::vector(vd), 0);
+        return true;
+    }
+
     let right_shift = -((bits - left_k) as i8);
     let imm = u16::from_le_bytes([left_k as u8, right_shift as u8]);
     let arr = if scalar { 6 } else { (2 * size + q) as usize };

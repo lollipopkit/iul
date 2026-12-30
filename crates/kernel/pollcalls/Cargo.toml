@@ -19,7 +19,6 @@ kernel-rescalls = { path = "../rescalls" }
 fs-pollset = { path = "../../fs/pollset" }
 kernel-exitcalls = { path = "../exitcalls" }
 libc.workspace = true
-pollindex = { path = "../../fs/pollindex" }
 util-timeabi = { path = "../../util/timeabi" }
 util-plain = { path = "../../util/plain" }
 kernel-usercopy = { path = "../usercopy" }

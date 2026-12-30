@@ -57,7 +57,7 @@ fn host_now(c: libc::clockid_t) -> Result<(i64, i64), Errno> {
 
 /// A host errno in hand, as the guest's.
 fn host_errno(host: c_int) -> Errno {
-    Errno::from_negative_or_eio(kernel_errno::raised(host))
+    kernel_errno::raised_errno(host)
 }
 
 /// Which task a CPU-time clock counts, once its pid has been checked.

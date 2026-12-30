@@ -44,7 +44,7 @@ pub fn sys_fchmodat2(at_f: c_int, path_addr: u64, mode: c_uint, flags: c_uint) -
     if flags & ffi::AT_EMPTY_PATH_ != 0 && path.0[0] == 0 {
         return match Itself::of(at_f)? {
             Itself::Named(at) => done(fs_generic::generic_setattrat(at.at(), c".", a, follow)),
-            Itself::Nameless(_) => fdattr::sys_fchmod(at_f, mode),
+            Itself::ByFd(fd) => fdattr::fchmod_fd(&fd, mode),
         };
     }
     let at = at_of(at_f, &path)?;
@@ -84,7 +84,7 @@ pub fn sys_fchownat(
     if flags & ffi::AT_EMPTY_PATH_ as c_int != 0 && path.0[0] == 0 {
         let at = match Itself::of(at_f)? {
             Itself::Named(at) => at,
-            Itself::Nameless(_) => return fdattr::sys_fchown32(at_f, owner, group),
+            Itself::ByFd(fd) => return fdattr::fchown_fd(&fd, owner, group),
         };
         return done(fs_generic::generic_setattrat(at.at(), c".", a, follow));
     }

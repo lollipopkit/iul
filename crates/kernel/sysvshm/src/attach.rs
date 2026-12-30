@@ -19,16 +19,19 @@ pub fn sys_shmat(id: c_int, addr: u64, flags: c_int) -> Result<i64, Errno> {
 
     // The segment's file, with a reference of this call's own, so the
     // registry's lock is not held while the page table's is taken.
+    // Increment `seg.attaching` under the lock so concurrent `IPC_RMID` cannot
+    // delete the slot before `share::map` finishes incrementing `shared_maps`.
     let reg = registry();
     let (fd, size) = {
-        let r = reg.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
         let Some(i) = r.lookup(id) else {
             return Err(Errno::EINVAL);
         };
-        let seg = r.slots[i].as_ref().expect("looked up");
+        let seg = r.slots[i].as_mut().expect("looked up");
         if !permitted(&seg.perm, &who, want.acc) {
             return Err(Errno::EACCES);
         }
+        seg.attaching += 1;
         // **The clone is the retain.** It was a `memfdcalls::retain` and a
         // `memfdcalls::release` eight lines apart with a fallible `map`
         // between them, and the comment above says why the reference exists:
@@ -40,14 +43,33 @@ pub fn sys_shmat(id: c_int, addr: u64, flags: c_int) -> Result<i64, Errno> {
     // convention and is shared with `mmap`; the release runs either way, which
     // is why the answer is read after it.
     let mapped = mmapcalls::share::map(&fd, want.addr, size, want.prot, want.replace);
+    let gone = {
+        let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = r.lookup(id) {
+            let seg = r.slots[i].as_mut().expect("looked up");
+            seg.attaching = seg.attaching.saturating_sub(1);
+            if mapped >= 0 {
+                seg.atime = now();
+                seg.lpid = tgid();
+            }
+            // Check deferred destruction on both success and failure: another
+            // thread may have called `IPC_RMID` and unmapped our new attachment
+            // while `attaching > 0`, deferring removal to this completion.
+            if seg.marked
+                && seg.attaching == 0
+                && memfdcalls::shared_mappings(&seg.fd).unwrap_or(0) == 0
+            {
+                r.remove(i)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
     drop(fd);
+    drop(gone);
     let mapped = Errno::split(mapped)?;
-    let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = r.lookup(id) {
-        let seg = r.slots[i].as_mut().expect("looked up");
-        seg.atime = now();
-        seg.lpid = tgid();
-    }
     Ok(mapped)
 }
 
@@ -74,13 +96,21 @@ pub fn sys_shmdt(addr: u64) -> Result<(), Errno> {
         mmapcalls::share::detach(&fd, addr, owner.pages)?;
         return Ok(());
     };
-    let (id, pages) = {
+    let found = {
         let r = reg.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(i) = r.by_fd(&fd) else {
+        r.by_fd(&fd).map(|i| {
+            let seg = r.slots[i].as_ref().expect("found");
+            (id_of(i, seg.seq), seg.pages)
+        })
+    };
+    let Some((id, pages)) = found else {
+        // The segment was removed from the registry (e.g. IPC_RMID); detach
+        // using the immutable page count stored in the memfd's Owner.
+        let Some(owner) = memfdcalls::internal_owner::<super::Owner>(&fd) else {
             return Err(Errno::EINVAL);
         };
-        let seg = r.slots[i].as_ref().expect("found");
-        (id_of(i, seg.seq), seg.pages)
+        mmapcalls::share::detach(&fd, addr, owner.pages)?;
+        return Ok(());
     };
     mmapcalls::share::detach(&fd, addr, pages)?;
     // The segment may have gone with the unmap, if it was marked.

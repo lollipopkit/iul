@@ -163,7 +163,18 @@ pub fn file_shrunk(dev: u64, ino: u64, size: u64) {
     // Before the TLBs: a miss that follows the bump below must find the
     // bounds stale.
     SHRINKS.fetch_add(1, Ordering::AcqRel);
-    each_space(|mmu| emu_tlb::space_changed(&mmu.changes));
+    each_space(|mmu| {
+        emu_tlb::space_changed(&mmu.changes);
+        // Retire compiled blocks in this address space so truncated executable
+        // file mappings cannot keep running stale cached blocks instead of
+        // taking SIGBUS. Lock order `SPACES -> asbestos.cache()` matches
+        // `give_back()`.
+        // SAFETY: `mmu.asbestos` is created before `space_created` and freed
+        // after `space_destroyed`, both under `SPACES`.
+        if let Some(asbestos) = unsafe { asbestos_blockcache::Asbestos::of(mmu.asbestos) } {
+            asbestos.invalidate_range(0, ffi::MEM_PAGES);
+        }
+    });
 }
 
 /// The file whose size bounds a mapping's pages, and what is known of it.

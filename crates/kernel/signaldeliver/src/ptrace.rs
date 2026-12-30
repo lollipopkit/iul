@@ -43,6 +43,26 @@ pub unsafe fn ptrace_syscall_boundary() {
     taskview::with_current_ptrace(syscall_stop);
 }
 
+/// Flush the calling thread's live hardware `FPSR` into `cpu.fpsr` before a
+/// ptrace stop so `PTRACE_GETREGSET(NT_PRFPREG)` sees up-to-date flags.
+fn sync_fp_before_stop() {
+    let cpu = taskview::current_cpu();
+    if !cpu.is_null() {
+        // SAFETY: `cpu` belongs to the calling thread, between guest instructions.
+        unsafe { taskview::cpu::fp_sync_from_host(cpu) };
+    }
+}
+
+/// Push `cpu.fpcr`/`cpu.fpsr` back to hardware (with readback) when leaving a
+/// ptrace stop so `PTRACE_SETREGSET(NT_PRFPREG)` takes effect immediately.
+fn sync_fp_after_stop() {
+    let cpu = taskview::current_cpu();
+    if !cpu.is_null() {
+        // SAFETY: `cpu` belongs to the calling thread, between guest instructions.
+        unsafe { taskview::cpu::fp_sync_and_readback(cpu) };
+    }
+}
+
 fn syscall_stop(p: &ffi::ptrace_state) {
     // Not traced any more: no stop. The dispatcher asks `stops_at_syscalls`
     // once, at the entry, and takes the exit stop on that answer -- deliberately,
@@ -55,12 +75,14 @@ fn syscall_stop(p: &ffi::ptrace_state) {
     if !p.is_traced() {
         return;
     }
+    sync_fp_before_stop();
     p.enter_syscall_stop();
     notify_tracer_of_stop(p.stop_signal());
     if p.wait_while_stopped(sigkill_is_pending) {
         strace!("{} received a SIGKILL in syscall stop", taskview::current_pid());
         crate::do_exit_group(ffi::SIGKILL_ as c_int);
     }
+    sync_fp_after_stop();
     // `PTRACE_SYSCALL`'s `data` at a syscall stop is a signal the tracer
     // wants sent: Linux's `ptrace_report_syscall` does `send_sig(exit_code,
     // current, 1)` once the stop ends, so it is taken at the next return to
@@ -187,12 +209,14 @@ fn ptrace_event_stop(event: c_int, option: u32, msg: u64) -> bool {
         if !(p.is_traced() && p.arm_event(event, option, msg)) {
             return false;
         }
+        sync_fp_before_stop();
         p.enter_stop(ffi::SIGTRAP_ as c_int, &event_info(event));
         notify_tracer_of_stop(p.stop_signal());
         p.leave_syscall_pairing();
         if p.wait_while_stopped(sigkill_is_pending) {
             strace!("{} received a SIGKILL in an event stop", taskview::current_pid());
         }
+        sync_fp_after_stop();
         // An event stop carries no signal to deliver, for the reason
         // `ptrace_syscall_boundary` gives: `PTRACE_CONT`'s `data` is one the
         // tracer wants injected, and injecting it here would run a handler at
@@ -233,6 +257,7 @@ pub(super) fn trap_stop() -> bool {
         if !p.take_trap() {
             return false;
         }
+        sync_fp_before_stop();
         p.enter_stop(ffi::SIGTRAP_ as c_int | (PTRACE_EVENT_STOP << 8), &event_info(PTRACE_EVENT_STOP));
         notify_tracer_of_stop(p.stop_signal());
         p.leave_syscall_pairing();
@@ -240,6 +265,7 @@ pub(super) fn trap_stop() -> bool {
             strace!("{} received a SIGKILL in a trap stop", taskview::current_pid());
             crate::do_exit_group(ffi::SIGKILL_ as c_int);
         }
+        sync_fp_after_stop();
         // Linux's `do_jobctl_trap` ignores what `ptrace_stop` returns, so a
         // `PTRACE_CONT` signal after a trap is dropped, as after an event
         // stop.
@@ -279,6 +305,7 @@ pub fn ptrace_group_stop() -> GroupStopStep {
         if !p.owes_group_stop(generation) {
             return if p.is_traced() { GroupStopStep::Released } else { GroupStopStep::Untraced };
         }
+        sync_fp_before_stop();
         let seized = p.lock().seized;
         let sig = sig as c_int;
         if seized {
@@ -301,6 +328,7 @@ pub fn ptrace_group_stop() -> GroupStopStep {
             strace!("{} received a SIGKILL in a group stop", taskview::current_pid());
             crate::do_exit_group(ffi::SIGKILL_ as c_int);
         }
+        sync_fp_after_stop();
         // A group stop has no signal to deliver as it ends.
         let _ = p.take_resume_signal();
         if p.is_listening() {
@@ -355,10 +383,11 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     sig: c_int,
     info: &SigInfo,
     allowed: u64,
-) -> QueueGuard<'a> {
+) -> (QueueGuard<'a>, bool) {
     // SAFETY: the caller's contract -- this is `task`'s own thread. `None` is
     // a task on its way out, for which each step below is what the adapters
     // it replaced made it: nothing.
+    sync_fp_before_stop();
     let p = if task.is_null() {
         None
     } else {
@@ -385,6 +414,7 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
         strace!("{} received a SIGKILL in signal delivery stop", taskview::current_pid());
         crate::do_exit_group(ffi::SIGKILL_ as c_int);
     }
+    sync_fp_after_stop();
     let guard = queue.lock();
 
     // What the tracer decided. `PTRACE_CONT` with a signal delivers that
@@ -398,7 +428,7 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     // the tracer substituted another.
     let resume = p.map_or(0, |p| p.take_resume_signal());
     if resume == 0 {
-        return guard;
+        return (guard, false);
     }
     let delivered = if resume == sig {
         *info
@@ -416,17 +446,14 @@ pub(super) unsafe fn signal_delivery_stop<'a>(
     //
     // Blocked by the mask *this delivery* runs under, which is Linux's
     // `current->blocked` at that point: inside `sigsuspend` it is the
-    // temporary mask, which `deliver_pending` has already swapped back out
-    // of the queue to put it in the handler's frame. Judged by the queue's
-    // mask, a `SIGCHLD` a shell's `wait` was suspended for was requeued
-    // instead of handled, the restarted `sigsuspend` took it again, and
-    // `strace -f sh -c '... & wait'` printed that `SIGCHLD` for ever.
+    // temporary mask, which `deliver_pending` keeps active until a handler is
+    // entered or the pass completes without one.
     let mut guard = guard;
     let blocked = allowed & mask_of(resume) == 0;
     if blocked {
         let blockable = resume != ffi::SIGKILL_ as c_int && resume != ffi::SIGSTOP_ as c_int;
         guard.queue_mut().arrive(resume, delivered, blockable);
-        return guard;
+        return (guard, false);
     }
     unsafe { receive_signal(task, guard, &delivered) }
 }

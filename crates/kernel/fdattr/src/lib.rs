@@ -101,14 +101,14 @@ const S_IFIFO: c_uint = 0o10000;
 /// The rules are `crates/kernel/creds`, reached through `setattr_check`, which
 /// reads the caller's ids off the task. There was no check of any kind here
 /// once, which with set-id exec working was a local root.
-fn set_attr(fd: &Fd, a: ffi::Attr) -> Result<(), Errno> {
-    let Some(fs) = fd.fs() else {
+fn set_attr(fd: &ffi::fd, a: ffi::Attr) -> Result<(), Errno> {
+    let Some(fs) = fd.mount().and_then(|m| m.fs) else {
         return Err(Errno::EPERM);
     };
     if fd.mount().is_some_and(ffi::mount::read_only) {
         return Err(Errno::EROFS);
     }
-    let stat = fd.stat();
+    let stat = fs_fdobj::fd_fstat(fd).ok();
     let a = match stat {
         Some(st) => fs_perm::setattr_check(&st, a).map_err(Errno::from_negative_or_eio)?,
         None => a,
@@ -152,17 +152,31 @@ fn done(err: c_int) -> Result<(), Errno> {
     }
 }
 
+pub fn fchmod_fd(fd: &ffi::fd, mode: c_uint) -> Result<(), Errno> {
+    // Truncated to the guest's `mode_t`, as the union's 16-bit arm did.
+    set_attr(fd, ffi::Attr::Mode((mode & !S_IFMT) as ffi::mode_t_))
+}
+
+pub fn fchown_fd(fd: &ffi::fd, owner: c_uint, group: c_uint) -> Result<(), Errno> {
+    set_attr(fd, ffi::Attr::Owner(ffi::Owner::of_call(owner, group)))
+}
+
 pub fn sys_fchmod(num: c_int, mode: c_uint) -> Result<(), Errno> {
     strace!("fchmod({num}, {mode:o})");
     let fd = Fd::get(num)?;
-    // Truncated to the guest's `mode_t`, as the union's 16-bit arm did.
-    set_attr(&fd, ffi::Attr::Mode((mode & !S_IFMT) as ffi::mode_t_))
+    if fd.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    fchmod_fd(&fd, mode)
 }
 
 pub fn sys_fchown32(num: c_int, owner: c_uint, group: c_uint) -> Result<(), Errno> {
     strace!("fchown({num}, {owner}, {group})");
     let fd = Fd::get(num)?;
-    set_attr(&fd, ffi::Attr::Owner(ffi::Owner::of_call(owner, group)))
+    if fd.is_path_only() {
+        return Err(Errno::EBADF);
+    }
+    fchown_fd(&fd, owner, group)
 }
 
 pub fn sys_ftruncate64(num: c_int, size: i64) -> Result<(), Errno> {

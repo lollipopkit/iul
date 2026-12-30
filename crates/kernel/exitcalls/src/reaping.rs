@@ -431,7 +431,7 @@ fn notify_exit(
     info.set_child(
         leader.pid(),
         task.creds().uid(),
-        task.exit_code() as i32,
+        wait_status(leader),
         clock_from_timeval(utime) as i64,
         clock_from_timeval(stime) as i64,
     );

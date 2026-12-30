@@ -280,12 +280,41 @@ pub fn place(
     page_size: u64,
     max_page: u64,
 ) -> Result<Placement, c_int> {
+    let addr = segment.vaddr.checked_add(bias).ok_or(ENOEXEC)?;
+    place_addr(segment, addr, page_size, max_page)
+}
+
+/// Where `segment` goes when the image's lowest `PT_LOAD` page (`min_page`) is
+/// mapped at `base_page` (`base_page == 0 && min_page == 0` for `ET_EXEC`).
+///
+/// Unlike [`place`] with an unsigned `bias`, this handles `ET_DYN` images whose
+/// lowest `PT_LOAD` `p_vaddr` is non-zero (even when higher than `base_page`)
+/// without wrapping `vaddr + bias`.
+pub fn place_at(
+    segment: &Segment,
+    base_page: u64,
+    min_page: u64,
+    page_size: u64,
+    max_page: u64,
+) -> Result<Placement, c_int> {
+    let min_base = min_page.checked_mul(page_size).ok_or(ENOEXEC)?;
+    let rel_vaddr = segment.vaddr.checked_sub(min_base).ok_or(ENOEXEC)?;
+    let base_addr = base_page.checked_mul(page_size).ok_or(ENOEXEC)?;
+    let addr = base_addr.checked_add(rel_vaddr).ok_or(ENOEXEC)?;
+    place_addr(segment, addr, page_size, max_page)
+}
+
+fn place_addr(
+    segment: &Segment,
+    addr: u64,
+    page_size: u64,
+    max_page: u64,
+) -> Result<Placement, c_int> {
     let page_bits = page_size.trailing_zeros() as u64;
     let page_of = |a: u64| a >> page_bits;
     let offset_in = |a: u64| a & (page_size - 1);
     let round_up_pages = |n: u64| (n + page_size - 1) >> page_bits;
 
-    let addr = segment.vaddr.checked_add(bias).ok_or(ENOEXEC)?;
     let end = addr.checked_add(segment.memsize).ok_or(ENOEXEC)?;
     if segment.memsize != 0 && page_of(end - 1) > max_page {
         return Err(ENOEXEC);
@@ -363,18 +392,36 @@ pub fn place(
     })
 }
 
-/// How many pages the whole image spans, from the first `PT_LOAD` to the last.
+/// The lowest `PT_LOAD` page and total page span across all `PT_LOAD` segments,
+/// regardless of program-header ordering.
+///
+/// `None` if there is no `PT_LOAD` segment or any segment end overflows `u64`.
+pub fn load_span(segments: &[Segment], page_size: u64) -> Option<(u64, u64)> {
+    let page_bits = page_size.trailing_zeros() as u64;
+    let mut min_page = u64::MAX;
+    let mut max_page = 0u64;
+    let mut any = false;
+    for seg in segments.iter().filter(|s| s.kind == PT_LOAD) {
+        any = true;
+        let start_page = seg.vaddr >> page_bits;
+        let end = seg.vaddr.checked_add(seg.memsize)?;
+        let top_page = end.checked_add(page_size - 1)? >> page_bits;
+        min_page = min_page.min(start_page);
+        max_page = max_page.max(top_page);
+    }
+    if !any {
+        return None;
+    }
+    Some((min_page, max_page.checked_sub(min_page)?))
+}
+
+/// How many pages the whole image spans across all `PT_LOAD` segments.
 ///
 /// What a position-independent executable needs a hole of. `None` when the
 /// arithmetic leaves the address space — `PAGE_ROUND_UP(vaddr + memsize)` was
 /// computed without checking, and a file chooses both numbers.
 pub fn span_pages(segments: &[Segment], page_size: u64) -> Option<u64> {
-    let page_bits = page_size.trailing_zeros() as u64;
-    let loads: Vec<&Segment> = segments.iter().filter(|s| s.kind == PT_LOAD).collect();
-    let (first, last) = (loads.first()?, loads.last()?);
-    let end = last.vaddr.checked_add(last.memsize)?;
-    let top = (end.checked_add(page_size - 1)?) >> page_bits;
-    top.checked_sub(first.vaddr >> page_bits)
+    load_span(segments, page_size).map(|(_, pages)| pages)
 }
 
 /// The path in a `PT_INTERP` segment's contents.

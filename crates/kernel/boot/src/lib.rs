@@ -45,6 +45,9 @@ use std::ffi::{CStr, CString, c_char, c_int};
 // The shared Rust types and constants are re-exported by kernel-taskview.
 pub use taskview::ffi;
 
+mod mempressure;
+pub use mempressure::installed as mempressure_installed;
+
 #[path = "source.rs"]
 mod source;
 use source::resolved_source;
@@ -188,9 +191,13 @@ pub fn install_run_hooks() {
     kernel_ptrace::set_signal_hook(signaldeliver::ptrace_signal);
     kernel_ptrace::set_wake_hook(signaldeliver::ptrace_wake);
     // The fourth: an interrupt that fires *inside* a prebuilt gadget's callee,
-    // which the outer run loop never sees.
+    // which the outer run loop never sees. Release the outer run loop's
+    // `mem->lock` read hold around `handle_interrupt` so syscalls/faults that
+    // take `mem->lock` for writing never self-deadlock.
     asbestos_dispatch::set_interrupt_hook(|interrupt| unsafe {
-        syscalldispatch::handle_interrupt(interrupt)
+        taskcalls::without_run_loop_mem_read(|| {
+            syscalldispatch::handle_interrupt(interrupt);
+        });
     });
     // And a fifth that is only a diagnostic: `IUL_WX_STATS=1`'s `clears` count
     // lives in `crates/kernel/pagetable`, which `crates/asbestos/diag` cannot
@@ -201,8 +208,8 @@ pub fn install_run_hooks() {
     // untestable: a run with no self-modifying code reports zero whether the
     // install happened or not, so deleting it would be silent.
     asbestos_diag::set_wx_clears_counter(&pagetable::fault::ST_WX_CLEARS);
-    // What the host is given back when it is short: `crates/util/mempressure`.
-    util_mempressure::on_shortage(|| {
+    // What the host is given back when it is short.
+    mempressure::on_shortage(|| {
         pagetable::give_back();
     });
     // And a sixth: the calling thread's guest pid, which `crates/util/locks`

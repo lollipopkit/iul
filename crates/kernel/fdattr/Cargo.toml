@@ -21,6 +21,7 @@ fs-fdobj = { path = "../../fs/fdobj" }
 # The shared Rust types are re-exported by kernel-taskview.
 kernel-taskview = { path = "../../kernel/taskview" }
 libc.workspace = true
+rustix.workspace = true
 fs-locks = { path = "../../fs/locks" }
 kernel-rwcalls = { path = "../rwcalls" }
 kernel-usercopy = { path = "../usercopy" }

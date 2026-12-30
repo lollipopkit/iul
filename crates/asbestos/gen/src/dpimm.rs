@@ -180,6 +180,13 @@ fn add_sub_imm(g: &mut Gen, insn: u32) -> c_int {
     {
         return r;
     }
+    if s != 0
+        && rd == 31
+        && (op == 1 || imm != 0)
+        && fuse::cmp_imm_cset(g, sf != 0, rn, if op == 1 { imm } else { -imm })
+    {
+        return DECODED;
+    }
 
     // What is added, or for `SUBS` subtracted. The flags of an addition are those
     // of subtracting the negative, but for a zero, and then the gadget with the

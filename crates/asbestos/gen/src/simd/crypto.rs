@@ -18,21 +18,19 @@ use emu_tlb::access::SlowFn;
 use std::ffi::c_int;
 
 /// Fixed-pattern crypto instructions run in Rust through `slow_call` (see
-/// `asbestos_crypto::slow`): the four SHA-512 instructions, `SM3PARTW1` and
-/// `SM4E`.
-///
-/// SHA-512, SM3 and `RAX1` share the `011` group, so each needs the full mask
-/// — the three-register SHA-512 instructions differ from `RAX1` only in bits
-/// 11:10. SHA-512 runs in software because `FEAT_SHA512` is ARMv8.2 (Apple
-/// A13+), above the iOS 13 Apple A9 host floor (`armv8-a+crypto`). Two-register
-/// entries (`SHA512SU0`, `SM4E`) ignore the `rm` field in their `slow_call`.
+/// `asbestos_crypto::slow`): `SM3PARTW1` and `SM4E`.
 static SLOW_OPS: &[(u32, u32, SlowFn)] = &[
-    (0xffe0_fc00, 0xce60_8000, slow::slow_sha512h),
-    (0xffe0_fc00, 0xce60_8400, slow::slow_sha512h2),
-    (0xffe0_fc00, 0xce60_8800, slow::slow_sha512su1),
     (0xffe0_fc00, 0xce60_c000, slow::slow_sm3partw1),
-    (0xffff_fc00, 0xcec0_8000, slow::slow_sha512su0),
     (0xffff_fc00, 0xcec0_8400, slow::slow_sm4e),
+];
+
+/// Inline ARMv8.0-A SHA-512 instructions (`SHA512H`, `SHA512H2`, `SHA512SU1`,
+/// `SHA512SU0`), preserving the Apple A9 host ISA floor without `slow_call`.
+static SHA512_OPS: &[(u32, u32, Gadget, bool)] = &[
+    (0xffe0_fc00, 0xce60_8000, gadget_vector_sha512h, true),
+    (0xffe0_fc00, 0xce60_8400, gadget_vector_sha512h2, true),
+    (0xffe0_fc00, 0xce60_8800, gadget_vector_sha512su1, true),
+    (0xffff_fc00, 0xcec0_8000, gadget_vector_sha512su0, false),
 ];
 
 /// Emit inline ARMv8.0-A `XAR` (`ror64(Vn ^ Vm, imm & 63)`). Shared by the
@@ -110,6 +108,12 @@ pub fn decode(g: &mut Gen, insn: u32) -> Option<c_int> {
         return Some(DECODED);
     }
 
+    if let Some(&(_, _, gadget, has_rm)) = SHA512_OPS.iter().find(|(mask, v, _, _)| *v == insn & *mask) {
+        let m = if has_rm { slot::vector(rm) / 2 } else { 0 };
+        g.start(gadget, slot::ops(slot::vector(rn), m, slot::vector(rd) / 2, 0));
+        return Some(DECODED);
+    }
+
     if let Some(&(_, _, f)) = SLOW_OPS.iter().find(|(mask, v, _)| *v == insn & *mask) {
         g.slow_call(f, rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16));
         return Some(DECODED);
@@ -176,6 +180,9 @@ mod tests {
         for (mask, v, _) in SLOW_OPS {
             assert_eq!(v & mask, *v, "{v:#010x}");
         }
+        for (mask, v, _, _) in SHA512_OPS {
+            assert_eq!(v & mask, *v, "{v:#010x}");
+        }
     }
 
     /// `RAX1` shares its eleven top bits with the three SHA-512 instructions
@@ -185,6 +192,7 @@ mod tests {
         let mut group: Vec<u32> = SLOW_OPS
             .iter()
             .map(|(_, v, _)| *v)
+            .chain(SHA512_OPS.iter().map(|(_, v, _, _)| *v))
             .filter(|v| v & 0xffe0_0000 == 0xce60_0000)
             .collect();
         group.push(0xce60_8c00); // RAX1 (inline gadget)

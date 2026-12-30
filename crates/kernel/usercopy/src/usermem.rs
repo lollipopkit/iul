@@ -29,7 +29,7 @@
 //! cached the interior pointer to it. Same one acquire load; `taskview::mem_of`
 //! adds a constant, because `struct mm` embeds its `struct mem` by value.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::ffi::c_int;
 
 use pagetable::memlock::ReadGuard;
@@ -66,8 +66,8 @@ thread_local! {
     /// copies. Kept separate from the interpreter's `ffi::tlb` so memory-pressure
     /// `emu_tlb::give_back` (`MAP_FIXED` over `tlb.entries`) can never race with
     /// an active syscall's usercopy.
-    static USERCOPY_CACHE: RefCell<[CacheEntry; CACHE_SIZE]> =
-        const { RefCell::new([CacheEntry::EMPTY; CACHE_SIZE]) };
+    static USERCOPY_CACHE: [Cell<CacheEntry>; CACHE_SIZE] =
+        const { [const { Cell::new(CacheEntry::EMPTY) }; CACHE_SIZE] };
 }
 
 #[inline]
@@ -84,9 +84,8 @@ fn cache_lookup(space: u64, gen_: u64, addr: u64, access: Access) -> Option<*mut
     let off = (addr & (crate::PAGE_SIZE - 1)) as usize;
     let slot = cache_slot(page);
     USERCOPY_CACHE
-        .try_with(|c| {
-            let cache = c.borrow();
-            let e = cache[slot];
+        .try_with(|cache| {
+            let e = cache[slot].get();
             let match_page = match access {
                 Access::Read => e.page == page,
                 Access::Write => e.page_if_writable == page,
@@ -111,19 +110,18 @@ fn cache_insert(space: u64, gen_: u64, addr: u64, host_ptr: *mut u8, access: Acc
     let off = (addr & (crate::PAGE_SIZE - 1)) as usize;
     let slot = cache_slot(page);
     let host_page = host_ptr.wrapping_sub(off);
-    let _ = USERCOPY_CACHE.try_with(|c| {
-        let mut cache = c.borrow_mut();
-        let prev = cache[slot];
+    let _ = USERCOPY_CACHE.try_with(|cache| {
+        let prev = cache[slot].get();
         let writable = access == Access::Write
             || (prev.space == space && prev.gen_ == gen_ && prev.page_if_writable == page);
         let page_if_writable = if writable { page } else { u64::MAX };
-        cache[slot] = CacheEntry {
+        cache[slot].set(CacheEntry {
             space,
             gen_,
             page,
             page_if_writable,
             host: host_page,
-        };
+        });
     });
 }
 

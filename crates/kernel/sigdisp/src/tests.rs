@@ -298,6 +298,22 @@ fn altstack_handles_high_address_without_overflow_and_validates_flags() {
     assert!(!s.contains(u64::MAX - 100));
 }
 
+#[test]
+fn table_set_strips_sigkill_and_sigstop_from_sa_mask() {
+    let mut t = Table::default();
+    let d = Disposition {
+        handler: 0x1000,
+        flags: 0,
+        mask: u64::MAX,
+        restorer: 0,
+    };
+    assert!(t.set(10, d)); // SIGUSR1
+    let stored = t.get(10).unwrap();
+    assert_eq!(stored.mask & sig_bit(9), 0, "SIGKILL stripped from sa_mask");
+    assert_eq!(stored.mask & sig_bit(19), 0, "SIGSTOP stripped from sa_mask");
+    assert_ne!(stored.mask & sig_bit(2), 0, "maskable signals preserved");
+}
+
 // `a_null_table_answers_rather_than_faulting` was here. It checked that the
 // C ABI's entry points survived a null `struct sigdisp *`, which every one
 // of them could be handed. There is no C ABI any more -- the callers hold a

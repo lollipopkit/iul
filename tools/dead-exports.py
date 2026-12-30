@@ -181,7 +181,11 @@ def cfg_test_spans(text: str) -> list[tuple[int, int]]:
     """
     spans = []
     for m in re.finditer(r"#\[cfg\(test\)\]", text):
+        semi = text.find(";", m.end())
         brace = text.find("{", m.end())
+        # Do not let `#[cfg(test)] mod tests;` swallow the next production block.
+        if semi >= 0 and (brace < 0 or semi < brace):
+            continue
         if brace < 0:
             continue
         # Only a module: a `#[cfg(test)]` on a function has no definitions
@@ -203,7 +207,8 @@ def cfg_test_spans(text: str) -> list[tuple[int, int]]:
 
 
 def test_only_files() -> set[Path]:
-    """Files a `#[cfg(test)] mod name;` names, which contain no `#[cfg(test)]`.
+    """Files a `#[cfg(test)] mod name;` (optionally with `#[path = "..."]`)
+    names, which contain no `#[cfg(test)]`.
 
     `cfg_test_spans` finds a test module written *inline*. A test module in a
     file of its own has the attribute on the `mod` line in its parent, so
@@ -218,13 +223,19 @@ def test_only_files() -> set[Path]:
     code looks like, and that idea covers one of the two ways to write it.
     """
     out: set[Path] = set()
-    pattern = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+(\w+)\s*;")
+    pattern = re.compile(
+        r'#\[cfg\(test\)\]\s*(?:(?:#\[path\s*=\s*"([^"]+)"\]|#\[[^\]]*\])\s*)*(?:pub\s+)?mod\s+(\w+)\s*;'
+    )
     for path in sorted((ROOT / "crates").glob("**/*.rs")):
         if "target" in path.parts:
             continue
         for m in pattern.finditer(path.read_text(errors="replace")):
-            out.add(path.parent / f"{m.group(1)}.rs")
-            out.add(path.parent / m.group(1) / "mod.rs")
+            explicit, name = m.group(1), m.group(2)
+            if explicit:
+                out.add((path.parent / explicit).resolve())
+            else:
+                out.add(path.parent / f"{name}.rs")
+                out.add(path.parent / name / "mod.rs")
     return out
 
 

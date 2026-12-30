@@ -119,17 +119,7 @@ pub struct cpu_state {
     pub regs: [u64; 31],
     pub sp: u64,
     pub pc: u64,
-    /// The condition flags, one byte each so that a gadget can address them.
-    ///
-    /// **Stale in a running guest.** The JIT maintains `nzcv` directly and
-    /// these four are not written on the fast path, so anything reading the
-    /// flags reads `nzcv` — `crates/kernel/signaldeliver`'s `snapshot_regs`
-    /// says so at the one place it matters.
-    pub nf: u8,
-    pub zf: u8,
-    pub cf: u8,
-    pub vf: u8,
-    /// The four flags packed as the CPSR has them, bits 31:28.
+    /// The four condition flags packed as the CPSR has them, bits 31:28.
     pub nzcv: u32,
     pub fp: [arm64_vreg; 32],
     pub fpcr: u32,
@@ -198,10 +188,6 @@ impl Default for cpu_state {
             regs: [0; 31],
             sp: 0,
             pc: 0,
-            nf: 0,
-            zf: 0,
-            cf: 0,
-            vf: 0,
             nzcv: 0,
             fp: [arm64_vreg::default(); 32],
             fpcr: 0,
@@ -267,11 +253,7 @@ const _: () = {
     assert!(offset_of!(cpu_state, regs) == 16, "CPU_x0");
     assert!(offset_of!(cpu_state, sp) == 264);
     assert!(offset_of!(cpu_state, pc) == 272);
-    assert!(offset_of!(cpu_state, nf) == 280);
-    assert!(offset_of!(cpu_state, zf) == 281);
-    assert!(offset_of!(cpu_state, cf) == 282);
-    assert!(offset_of!(cpu_state, vf) == 283);
-    assert!(offset_of!(cpu_state, nzcv) == 284);
+    assert!(offset_of!(cpu_state, nzcv) == 280);
     assert!(offset_of!(cpu_state, fp) == 288);
     assert!(offset_of!(cpu_state, fpcr) == 800);
     assert!(offset_of!(cpu_state, fpsr) == 804);
@@ -321,5 +303,47 @@ mod tests {
         assert!(cpu.poked_ptr.is_null());
         assert!(!cpu._poked.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!cpu.dit);
+    }
+
+    #[test]
+    fn arm64_vreg_bytes_round_trip() {
+        let raw = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let v = arm64_vreg::from_bytes(raw);
+        assert_eq!(v.bytes(), raw);
+        assert_eq!(v.d[0], u64::from_ne_bytes(raw[..8].try_into().unwrap()));
+        assert_eq!(v.d[1], u64::from_ne_bytes(raw[8..].try_into().unwrap()));
+    }
+
+    #[test]
+    fn copy_state_copies_architectural_fields_without_overwriting_poked() {
+        let mut src = cpu_state::default();
+        src.regs[0] = 0x1111;
+        src.regs[30] = 0x2222;
+        src.sp = 0x3333;
+        src.pc = 0x4444;
+        src.nzcv = 0xa000_0000;
+        src.fp[7].d = [0x5555, 0x6666];
+        src.tls_ptr = 0x7777;
+        src.dit = true;
+        src._poked.store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let mut dst = cpu_state::default();
+        dst._poked.store(false, std::sync::atomic::Ordering::Relaxed);
+        unsafe { copy_state(&raw mut dst, &raw const src) };
+        assert_eq!(dst.regs[0], 0x1111);
+        assert_eq!(dst.regs[30], 0x2222);
+        assert_eq!(dst.sp, 0x3333);
+        assert_eq!(dst.pc, 0x4444);
+        assert_eq!(dst.nzcv, 0xa000_0000);
+        assert_eq!(dst.fp[7].d, [0x5555, 0x6666]);
+        assert_eq!(dst.tls_ptr, 0x7777);
+        assert!(dst.dit);
+        assert!(!dst._poked.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Reverse: a pending poke on `dst` must survive a copy from an unpoked `src`.
+        src._poked.store(false, std::sync::atomic::Ordering::Relaxed);
+        dst._poked.store(true, std::sync::atomic::Ordering::Relaxed);
+        unsafe { copy_state(&raw mut dst, &raw const src) };
+        assert!(dst._poked.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

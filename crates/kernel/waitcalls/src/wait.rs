@@ -458,24 +458,23 @@ pub fn do_wait(
                 return ECHILD;
             };
             let parent_ours = task.parent().is_some_and(ours);
-            if task.tracer().is_some_and(ours) && !(parent_ours && task.leads_group()) {
-                // This process's tracee, thread or not, and not its child.
+            let is_eligible_child = parent_ours && eligible(task, mine, P_PID, id, options);
+            if task.tracer().is_some_and(ours) && !is_eligible_child {
+                // This process's tracee (non-child, non-leader thread, or clone
+                // child not matched by `__WCLONE`/`__WALL`).
                 out.set_child(offset::CHILD_PID, id);
                 out.set_child(offset::CHILD_UID, task.uid() as i32);
                 if report_tracee(pids.held(), &deferred, task, &mut out, options) {
                     return 0;
                 }
             } else {
-                if !parent_ours {
+                if !is_eligible_child {
                     return ECHILD;
                 }
-                // SAFETY: a group's leader is live under `pids_lock`.
-                let Some(leader) = task.group().and_then(|g| unsafe { Task::from_raw(pids.held(), g.leader()) }) else {
-                    return ECHILD;
-                };
+                // `eligible` requires `task.leads_group()`, so `task` is the leader.
                 out.set_child(offset::CHILD_PID, id);
-                out.set_child(offset::CHILD_UID, leader.uid() as i32);
-                if reap_if_needed(pids.held(), &deferred, leader, mine, &mut out, options) {
+                out.set_child(offset::CHILD_UID, task.uid() as i32);
+                if reap_if_needed(pids.held(), &deferred, task, mine, &mut out, options) {
                     return 0;
                 }
             }

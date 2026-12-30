@@ -66,7 +66,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 MARKER_LOOKBACK = 6
 
 EXPORT = re.compile(
-    r'#\[unsafe\(no_mangle\)\]\s*(?:pub\s+)?(?:unsafe\s+)?extern "C" fn (\w+)'
+    r'#\[unsafe\(no_mangle\)\](?:\s*(?:#\[[^\]]*\]|///[^\n]*))*\s*(?:pub\s+)?(?:unsafe\s+)?extern "C" fn (\w+)'
 )
 #: A `#[no_mangle] pub static`, which the linker resolves by name exactly as it
 #: resolves a function. Added 2026-09-09: `crates/asbestos/dispatch` declared
@@ -75,7 +75,7 @@ EXPORT = re.compile(
 #: `crates/fs/fdobj`'s `fdtable_ops`. Both were invisible here, because this
 #: read `fn` and nothing else.
 EXPORT_STATIC = re.compile(
-    r'#\[unsafe\(no_mangle\)\]\s*(?:pub\s+)?static (?:mut )?(\w+)'
+    r'#\[unsafe\(no_mangle\)\](?:\s*(?:#\[[^\]]*\]|///[^\n]*))*\s*(?:pub(?:\s*\([^)]*\))?\s+)?static (?:mut )?(\w+)'
 )
 CALL = re.compile(r"\bffi::(\w+)\s*\(")
 #: The opening of a hand-written `extern "C"` block, and a `fn` or a `static`
@@ -91,8 +91,11 @@ EXTERN_STATIC = re.compile(
 )
 
 
-#: `#[cfg(test)] mod name;` — a test module in a *file of its own*.
-TEST_MOD = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+(\w+)\s*;")
+#: `#[cfg(test)] mod name;` (with optional `#[path = "..."]`) — a test module
+#: in a *file of its own*.
+TEST_MOD = re.compile(
+    r'#\[cfg\(test\)\]\s*(?:(?:#\[path\s*=\s*"([^"]+)"\]|#\[[^\]]*\])\s*)*(?:pub\s+)?mod\s+(\w+)\s*;'
+)
 
 
 def test_only_files(files: list[pathlib.Path]) -> set[pathlib.Path]:
@@ -108,9 +111,12 @@ def test_only_files(files: list[pathlib.Path]) -> set[pathlib.Path]:
     for path in files:
         text = path.read_text(errors="replace")
         for m in TEST_MOD.finditer(text):
-            name = m.group(1)
-            out.add(path.parent / f"{name}.rs")
-            out.add(path.parent / name / "mod.rs")
+            explicit, name = m.group(1), m.group(2)
+            if explicit:
+                out.add((path.parent / explicit).resolve())
+            else:
+                out.add(path.parent / f"{name}.rs")
+                out.add(path.parent / name / "mod.rs")
     return out
 
 
@@ -150,7 +156,15 @@ def test_spans(text: str) -> list[tuple[int, int]]:
         i = text.find("#[cfg(test)]", at)
         if i < 0:
             return spans
+        semi = text.find(";", i)
         j = text.find("{", i)
+        # An external module (`#[cfg(test)] mod tests;`) or `use` item ends at
+        # `;` before any `{`; skipping past `;` prevents swallowing the next
+        # production item's `{ ... }` block.
+        if semi >= 0 and (j < 0 or semi < j):
+            spans.append((i, semi))
+            at = semi + 1
+            continue
         if j < 0:
             return spans
         depth, k = 0, j

@@ -29,7 +29,7 @@
 
 #![allow(non_camel_case_types)]
 
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The `meta.db` connection: `crates/fs/fakedb`'s `Db`.
 ///
@@ -333,6 +333,102 @@ pub const MNT_UNIQUE_ID_OFFSET: u64 = 1 << 31;
 /// above the offset, and the two always name the same mount.
 pub fn unique_mount_id(id: u32) -> u64 {
     MNT_UNIQUE_ID_OFFSET + u64::from(id)
+}
+
+/// A counted reference to a [`mount`], released when dropped.
+///
+/// Not an `Arc`: a mounted filesystem rests at `refcount == 0` when no open
+/// description or active path walk references it, and `umount` refuses with
+/// `EBUSY` while `refcount != 0`. Holding a `MountRef` keeps `refcount > 0`,
+/// preventing `umount` from unlinking or freeing the mount while alive.
+#[must_use = "dropping this releases the reference; a mount found and not held \
+              is a lookup whose answer was thrown away"]
+pub struct MountRef(std::ptr::NonNull<mount>);
+
+// SAFETY: `MountRef` holds a reference (`refcount > 0`) that prevents the
+// mount from being unmounted or freed, and every field read through `&mount`
+// is immutable after mount setup or atomic (`refcount`).
+unsafe impl Send for MountRef {}
+// SAFETY: as `Send`.
+unsafe impl Sync for MountRef {}
+
+impl MountRef {
+    fn of(mount: &mount) -> Self {
+        let prev = mount.refcount.fetch_add(1, Ordering::Relaxed);
+        // Prevent refcount wraparound to zero (same invariant as `Arc::clone`),
+        // which would let `umount` free a mount while a live `MountRef` exists.
+        if prev >= u32::MAX / 2 {
+            std::process::abort();
+        }
+        Self(std::ptr::NonNull::from(mount))
+    }
+
+    /// Reference a leaked `'static` mount (e.g. a detached internal mount)
+    /// that can never be unmounted or freed.
+    pub fn from_static(mount: &'static mount) -> Self {
+        Self::of(mount)
+    }
+
+    /// Another reference to a mount that cannot go away while this runs.
+    ///
+    /// # Safety
+    /// `mount` is live and no concurrent umount can unlink it: the caller
+    /// holds the mount table lock or another reference of its own.
+    pub unsafe fn retain(mount: *mut mount) -> Self {
+        // SAFETY: the caller's contract.
+        Self::of(unsafe { &*mount })
+    }
+
+    /// Adopts a reference handed out via [`MountRef::into_raw`].
+    ///
+    /// # Safety
+    /// `mount` came from [`MountRef::into_raw`] and is not used again.
+    pub unsafe fn from_raw(mount: *mut mount) -> Self {
+        Self(std::ptr::NonNull::new(mount).expect("MountRef::from_raw of a null mount"))
+    }
+
+    /// Hands the reference across a raw-pointer boundary; release via
+    /// [`MountRef::from_raw`].
+    pub fn into_raw(self) -> *mut mount {
+        let mount = self.0.as_ptr();
+        std::mem::forget(self);
+        mount
+    }
+
+    /// The mount's raw pointer, live for as long as this reference is held.
+    pub fn as_ptr(&self) -> *mut mount {
+        self.0.as_ptr()
+    }
+}
+
+impl Clone for MountRef {
+    fn clone(&self) -> Self {
+        // `self` already keeps `refcount > 0`, so the mount cannot go away.
+        Self::of(self)
+    }
+}
+
+impl std::ops::Deref for MountRef {
+    type Target = mount;
+
+    fn deref(&self) -> &mount {
+        // SAFETY: `refcount > 0` keeps the mount alive and immutable.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for MountRef {
+    fn drop(&mut self) {
+        // `Release` pairs with `busy()`'s `Acquire` load under the mount table
+        // write lock during unmount.
+        self.refcount.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl std::fmt::Debug for MountRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MountRef({:p})", self.0.as_ptr())
+    }
 }
 
 #[cfg(test)]

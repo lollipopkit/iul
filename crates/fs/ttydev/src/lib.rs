@@ -164,51 +164,8 @@ pub unsafe extern "C" fn pty_open_fake(driver: *mut ffi::tty_driver) -> *mut ffi
     }
 }
 
-/// Bytes typed into the terminal `pty_open_fake` made: what its session reads
-/// on fd 0. The count taken, `_EAGAIN` when the input queue is full and
-/// `blocking` is false, or another negative errno.
-///
-/// # Safety
-/// `tty` came from [`pty_open_fake`] and has not been released; `buf` is
-/// readable for `len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tty_input(
-    tty: *const ffi::tty,
-    buf: *const std::ffi::c_void,
-    len: usize,
-    blocking: bool,
-) -> isize {
-    if len == 0 {
-        return 0;
-    }
-    if buf.is_null() {
-        return EINVAL as isize;
-    }
-    // SAFETY: the caller's contract.
-    let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
-    unsafe { fs_tty::abi::tty_input(tty, bytes, blocking) }
-}
-
-/// Hang up the terminal [`pty_open_fake`] made: wakes any blocked
-/// [`tty_input`], hangs up the descriptions open on it and removes its
-/// `/dev/pts` node. [`tty_release`] only gives the reference back.
-///
-/// # Safety
-/// `tty` is null, or came from [`pty_open_fake`] and has not been released.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tty_hangup(tty: *const ffi::tty) {
-    unsafe { fs_tty::abi::tty_hangup(tty) };
-}
-
-/// Give back the reference [`pty_open_fake`] handed over. The session's own
-/// descriptors hold references of their own, so this is safe while it runs.
-///
-/// # Safety
-/// `tty` came from [`pty_open_fake`], and is not used afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tty_release(tty: *mut ffi::tty) {
-    unsafe { fs_tty::abi::tty_release(tty) };
-}
+// `tty_input`, `tty_hangup`, and `tty_release` are exported directly from
+// `crates/fs/tty/src/abi.rs` (avoiding a double-layer `unsafe` pass-through).
 
 // ------------------------------------------------------------------ vhangup
 

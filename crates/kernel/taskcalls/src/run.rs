@@ -48,6 +48,91 @@ thread_local! {
     /// `const`-initialised non-`Drop` type is the case that has none.
     static ON_EXIT: std::cell::RefCell<Option<OnExit>> =
         const { std::cell::RefCell::new(None) };
+
+    /// Re-entrancy guard set only while `without_run_loop_mem_read` has
+    /// temporarily unlocked the outer `run_loop`'s `mem->lock` read hold.
+    /// Never touched by `run_loop()` itself (zero hot-path overhead).
+    static PREBUILT_MEM_UNLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct UnwindReacquire(*mut ffi::mem);
+
+impl UnwindReacquire {
+    fn disarm(mut self) {
+        self.0 = std::ptr::null_mut();
+    }
+}
+
+impl Drop for UnwindReacquire {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        let _ = PREBUILT_MEM_UNLOCKED.try_with(|flag| flag.set(false));
+        if taskview::current_mem() == self.0 {
+            // SAFETY: `without_run_loop_mem_read` unlocked `self.0`, and the
+            // outer `ReadGuard` on the stack will drop as unwinding proceeds.
+            unsafe { pagetable::memlock::read_lock_raw(self.0) };
+        } else {
+            // The old address space was already replaced or torn down while
+            // unwinding; allowing unwind to reach the outer `Run`/`ReadGuard`
+            // would dereference freed `Asbestos`/`mem`.
+            asbestos_dispatch::release_thread_jetsam_locks();
+            std::process::abort();
+        }
+    }
+}
+
+/// Temporarily release the outer `run_loop`'s `mem->lock` read hold while
+/// servicing an interrupt re-entered from `prebuilt_call`, then reacquire it on
+/// return.
+///
+/// If the interrupt terminates the task (`pthread_exit`) or replaces its
+/// address space (`execve`), outer `jetsam_lock` read holds are released as
+/// well and control either exits the thread or unwinds cleanly back to the
+/// single outer `run_loop()` via `abort_prebuilt_exec` rather than returning
+/// into the defunct prebuilt `spec_fn`.
+///
+/// # Safety
+/// Must be called on a guest thread from the `prebuilt_call` interrupt hook,
+/// while the outer `run_loop` holds `current_mem()`'s read lock.
+pub unsafe fn without_run_loop_mem_read(f: impl FnOnce()) {
+    if !asbestos_dispatch::in_prebuilt_call() {
+        f();
+        return;
+    }
+    let already_unlocked = PREBUILT_MEM_UNLOCKED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true);
+    if already_unlocked {
+        f();
+        return;
+    }
+    let saved_mem = taskview::current_mem();
+    if saved_mem.is_null() {
+        let _ = PREBUILT_MEM_UNLOCKED.try_with(|flag| flag.set(false));
+        f();
+        return;
+    }
+    // SAFETY: `prebuilt_call` runs inside `run_loop`'s `ReadGuard::new(saved_mem)`.
+    unsafe { pagetable::memlock::read_unlock_raw(saved_mem) };
+    let unwind = UnwindReacquire(saved_mem);
+    f();
+    unwind.disarm();
+    let _ = PREBUILT_MEM_UNLOCKED.try_with(|flag| flag.set(false));
+    let now = taskview::current_mem();
+    if now.is_null() {
+        asbestos_dispatch::release_thread_jetsam_locks();
+        unsafe { libc::pthread_exit(std::ptr::null_mut()) };
+    }
+    if now != saved_mem {
+        // `execve` replaced the address space while inside a prebuilt callee;
+        // unwind directly back to the single outer `run_loop()` without
+        // returning into the defunct `spec_fn` or leaking stack frames.
+        unsafe { asbestos_dispatch::abort_prebuilt_exec(taskview::current_frame()) };
+    }
+    // SAFETY: `saved_mem == taskview::current_mem()`, live on this thread.
+    unsafe { pagetable::memlock::read_lock_raw(saved_mem) };
 }
 
 /// What the cleanup frees, and what a stuck thread was handed.
@@ -58,6 +143,11 @@ thread_local! {
 /// # Safety
 /// `cl` is the exiting thread's own cleanup record, and live.
 unsafe fn run_tlb_cleanup(cl: *mut ffi::task_cleanup) {
+    // Release any outer `jetsam_lock` read holds abandoned when exiting through
+    // `pthread_exit` from a nested `prebuilt_call`.
+    // Use `try_with` because TLS destructors run in arbitrary order on Darwin.
+    let _ = PREBUILT_MEM_UNLOCKED.try_with(|flag| flag.set(false));
+    asbestos_dispatch::release_thread_jetsam_locks();
     unsafe { emu_tlb::tlb_free((*cl).tlb) };
 
     // If the group-exit valve orphaned this thread -- stuck in an
@@ -152,10 +242,15 @@ fn run_loop() -> ! {
         if mem.is_null() {
             unsafe { libc::pthread_exit(std::ptr::null_mut()) };
         }
-        let interrupt = unsafe {
-            let _guard = pagetable::memlock::ReadGuard::new(mem);
-            asbestos_dispatch::cpu_run_frame(frame, tlb)
-        };
+        let mut guard =
+            std::mem::ManuallyDrop::new(unsafe { pagetable::memlock::ReadGuard::new(mem) });
+        let interrupt = unsafe { asbestos_dispatch::cpu_run_frame(frame, tlb) };
+        if interrupt == asbestos_dispatch::INT_EXEC_RESTART {
+            // `without_run_loop_mem_read` already unlocked `mem` and `execve`
+            // replaced it; leave `guard` un-dropped without a stack drop flag.
+            continue;
+        }
+        unsafe { std::mem::ManuallyDrop::drop(&mut guard) };
         unsafe { (run_hooks().handle_interrupt)(interrupt) };
     }
 }

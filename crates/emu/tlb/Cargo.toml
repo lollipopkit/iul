@@ -18,3 +18,4 @@ emu-abi = { path = "../../emu/abi" }
 # The types alone: this crate names no accessor, so it depends on the
 # foundation rather than on `taskview`, which sits a layer above it.
 libc.workspace = true
+rustix.workspace = true

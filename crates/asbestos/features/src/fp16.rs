@@ -700,8 +700,11 @@ pub fn execute(i: &Inst, r: &mut Regs, fpcr: u64) -> u8 {
             out[0] = reduce(red, &[lane(vn, 0), lane(vn, 1)], env, rm, &mut flags);
         }
         Op::Across(red) => {
-            let v: Vec<u16> = (0..n).map(|k| lane(vn, k)).collect();
-            out[0] = reduce(red, &v, env, rm, &mut flags);
+            let mut v = [0u16; 8];
+            for (k, slot) in v.iter_mut().enumerate().take(n) {
+                *slot = lane(vn, k);
+            }
+            out[0] = reduce(red, &v[..n], env, rm, &mut flags);
             // The result is a scalar: the rest of the register is zero.
             r.fp[i.rd] = pack(&out, 1);
             return flags;

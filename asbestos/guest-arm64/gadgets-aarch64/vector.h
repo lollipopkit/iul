@@ -199,15 +199,14 @@ make_insert 64, ldr, str, x10
  */
 .macro make_shift_insert arrangement, bytes
 .gadget vector_shift_insert_\arrangement
-    ldr x13, [_pc], #8
+    vector_kept
+    ld1r {v3.2d}, [_pc], #8
     vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     ushl v1.\arrangement, v1.\arrangement, v2.\arrangement
-    dup v2.2d, x13
-    vector_kept
-    bit v0.\bytes, v1.\bytes, v2.\bytes
-    vector_end_kept
+    bit v0.\bytes, v1.\bytes, v3.\bytes
+    vector_end
 .endm
 make_shift_insert 8b, 8b
 make_shift_insert 16b, 16b
@@ -217,15 +216,14 @@ make_shift_insert 2s, 8b
 make_shift_insert 4s, 16b
 make_shift_insert 2d, 16b
 .gadget vector_shift_insert_1d
-    ldr x13, [_pc], #8
+    vector_kept
+    ldr d3, [_pc], #8
     vector_begin_v1
     lsr x11, _ops, #48
     dup v2.16b, w11
     ushl d1, d1, d2
-    fmov d2, x13
-    vector_kept
-    bit v0.8b, v1.8b, v2.8b
-    vector_end_kept
+    bit v0.8b, v1.8b, v3.8b
+    vector_end
 
 /*
  * USRA, SSRA, URSRA and SRSRA: shift right and accumulate into Vd in one gadget.
@@ -396,3 +394,123 @@ make_table 4, v4.16b, v5.16b, v6.16b, v7.16b
     add _pc, _pc, #16
 1:  gret
 .endr
+
+/*
+ * Inline ARMv8.0-A SHA-512 (FEAT_SHA512): pure 64-bit baseline integer ops
+ * preserving the Apple A9 host ISA floor. Placed at the end of vector.h so
+ * existing vector gadget offsets remain untouched.
+ * Code stream: [gadget][slot::ops(v(rn), v(rm)/2, v(rd)/2, 0)]
+ */
+.gadget vector_sha512su0
+    ubfx x12, _ops, #40, #8
+    add  x12, _cpu, x12, lsl #4
+    ldp  x16, x17, [x12]
+    add  x10, _cpu, w22, uxtw
+    ldr  x11, [x10]
+    // sigma0(d[1]) = ror(x,1) ^ ror(x,8) ^ (x>>7)
+    eor  x13, x17, x17, ror #7
+    ror  x13, x13, #1
+    eor  x13, x13, x17, lsr #7
+    add  x16, x16, x13
+    // sigma0(n[0])
+    eor  x14, x11, x11, ror #7
+    ror  x14, x14, #1
+    eor  x14, x14, x11, lsr #7
+    add  x17, x17, x14
+    step
+    stp  x16, x17, [x12]
+    jump x9
+
+.gadget vector_sha512su1
+    ubfx x12, _ops, #40, #8
+    add  x12, _cpu, x12, lsl #4
+    ldp  x16, x17, [x12]
+    add  x13, _cpu, w22, uxtw
+    ldp  x10, x11, [x13]
+    ubfx x13, _ops, #32, #8
+    add  x13, _cpu, x13, lsl #4
+    ldp  x14, x15, [x13]
+    // sigma1(n[0]) = ror(x,19) ^ ror(x,61) ^ (x>>6)
+    eor  x8, x10, x10, ror #42
+    ror  x8, x8, #19
+    eor  x8, x8, x10, lsr #6
+    add  x16, x16, x14
+    add  x16, x16, x8
+    // sigma1(n[1])
+    eor  x8, x11, x11, ror #42
+    ror  x8, x8, #19
+    eor  x8, x8, x11, lsr #6
+    add  x17, x17, x15
+    add  x17, x17, x8
+    step
+    stp  x16, x17, [x12]
+    jump x9
+
+.gadget vector_sha512h
+    ubfx x12, _ops, #40, #8
+    add  x12, _cpu, x12, lsl #4
+    ldp  x16, x17, [x12]
+    add  x13, _cpu, w22, uxtw
+    ldp  x10, x11, [x13]
+    ubfx x13, _ops, #32, #8
+    add  x13, _cpu, x13, lsl #4
+    ldp  x14, x15, [x13]
+    // ch(m[1], n[0], n[1]) = ((n[0] ^ n[1]) & m[1]) ^ n[1]
+    eor  x8, x10, x11
+    and  x8, x8, x15
+    eor  x8, x8, x11
+    // big_sigma1(m[1]) = ror(x,14) ^ ror(x,18) ^ ror(x,41)
+    eor  x13, x15, x15, ror #4
+    eor  x13, x13, x15, ror #27
+    ror  x13, x13, #14
+    add  x17, x17, x8
+    add  x17, x17, x13
+    add  x14, x17, x14
+    // ch(tmp, m[1], n[0])
+    eor  x8, x15, x10
+    and  x8, x8, x14
+    eor  x8, x8, x10
+    // big_sigma1(tmp)
+    eor  x13, x14, x14, ror #4
+    eor  x13, x13, x14, ror #27
+    ror  x13, x13, #14
+    add  x16, x16, x8
+    add  x16, x16, x13
+    step
+    stp  x16, x17, [x12]
+    jump x9
+
+.gadget vector_sha512h2
+    ubfx x12, _ops, #40, #8
+    add  x12, _cpu, x12, lsl #4
+    ldp  x16, x17, [x12]
+    add  x13, _cpu, w22, uxtw
+    ldr  x10, [x13]
+    ubfx x13, _ops, #32, #8
+    add  x13, _cpu, x13, lsl #4
+    ldp  x14, x15, [x13]
+    // maj(m[1], n[0], m[0]) = (m[1] & n[0]) | ((m[1] | n[0]) & m[0])
+    and  x8, x15, x10
+    orr  x11, x15, x10
+    and  x11, x11, x14
+    orr  x8, x8, x11
+    // big_sigma0(m[0]) = ror(x,28) ^ ror(x,34) ^ ror(x,39)
+    eor  x13, x14, x14, ror #6
+    eor  x13, x13, x14, ror #11
+    ror  x13, x13, #28
+    add  x17, x17, x8
+    add  x17, x17, x13
+    // maj(hi, m[0], m[1])
+    and  x8, x17, x14
+    orr  x11, x17, x14
+    and  x11, x11, x15
+    orr  x8, x8, x11
+    // big_sigma0(hi)
+    eor  x13, x17, x17, ror #6
+    eor  x13, x13, x17, ror #11
+    ror  x13, x13, #28
+    add  x16, x16, x8
+    add  x16, x16, x13
+    step
+    stp  x16, x17, [x12]
+    jump x9

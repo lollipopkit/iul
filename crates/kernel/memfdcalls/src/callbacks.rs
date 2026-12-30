@@ -94,6 +94,7 @@ fn pwrite_locked(fd: &ffi::fd, buf: &[u8], off: i64) -> isize {
     if !allows(fd, true) {
         return isize_::EBADF;
     }
+    let _seal = state(fd).map(|m| m.seal_lock.read().unwrap_or_else(|e| e.into_inner()));
     if let Some(m) = state(fd) {
         let seals = m.seals.load(Ordering::Acquire);
         if seals & (seal::WRITE | seal::FUTURE_WRITE | seal::GROW) != 0 {
@@ -175,7 +176,7 @@ pub(super) unsafe fn memfd_mmap(fd: &ffi::fd,
     };
     let shared = flags as u32 & ffi::MMAP_SHARED != 0;
     let writable = prot as u32 & ffi::P_WRITE != 0;
-    let _guard = m.seal_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = m.seal_lock.read().unwrap_or_else(|e| e.into_inner());
     let seals = m.seals.load(Ordering::Acquire);
     if mmap_refused(seals, shared, writable) {
         return EPERM;
@@ -196,16 +197,24 @@ pub(super) fn memfd_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
     let Some(m) = state(fd) else {
         return realfs::realfs_fsetattr(fd, attr);
     };
+    // Size changes take the write side of `seal_lock` so concurrent truncations
+    // cannot check the same stale EOF under `F_SEAL_SHRINK`/`F_SEAL_GROW` and
+    // cannot shrink the file between `pwrite_locked`'s size check and write.
+    if let ffi::Attr::Size(size) = attr {
+        let _seal = m.seal_lock.write().unwrap_or_else(|e| e.into_inner());
+        let seals = m.seals.load(Ordering::Acquire);
+        let Ok(now) = size_of(fd) else {
+            return EIO;
+        };
+        if truncate_refused(seals, size, now) {
+            return EPERM;
+        }
+        return realfs::realfs_fsetattr(fd, attr);
+    }
+    let _seal = m.seal_lock.read().unwrap_or_else(|e| e.into_inner());
     let seals = m.seals.load(Ordering::Acquire);
     match attr {
-        ffi::Attr::Size(size) => {
-            let Ok(now) = size_of(fd) else {
-                return EIO;
-            };
-            if truncate_refused(seals, size, now) {
-                return EPERM;
-            }
-        }
+        ffi::Attr::Size(_) => unreachable!(),
         ffi::Attr::Mode(mode) => {
             let Ok(old) = mode_of(fd) else {
                 return EIO;
@@ -217,6 +226,12 @@ pub(super) fn memfd_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         // The owner is this crate's, not the host file's.
         ffi::Attr::Owner(to) => {
             if let Some(mode) = to.mode {
+                let Ok(old) = mode_of(fd) else {
+                    return EIO;
+                };
+                if chmod_refused(seals, old, u32::from(mode)) {
+                    return EPERM;
+                }
                 let err = realfs::realfs_fsetattr(fd, ffi::Attr::Mode(mode));
                 if err < 0 {
                     return err;

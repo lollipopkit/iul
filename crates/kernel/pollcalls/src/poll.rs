@@ -319,7 +319,7 @@ fn sys_poll(fds: u64, nfds: c_uint, timeout: c_int) -> i64 {
         // Build a transient `PollSet`, merge duplicate descriptions in one
         // pass, and link duplicates via `next_same` so `poll_callback` is
         // O(duplicates).
-        let mut merge = pollindex::Merge::new();
+        let mut merge = crate::merge::Merge::new();
         let mut stack_merged = [0i32; STACK_FDS];
         let mut stack_head = [usize::MAX; STACK_FDS];
         let mut stack_next = [usize::MAX; STACK_FDS];

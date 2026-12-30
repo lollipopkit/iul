@@ -78,7 +78,7 @@ SCALE_VALUES = {
     "NSEC_PER_MSEC": 1_000_000,
     "NSEC_PER_USEC": 1_000,
 }
-SCALE_PAT = r"(?:[\w]+::)*(" + "|".join(SCALE_VALUES) + r")"
+SCALE_PAT = r"(?:[\w]+::)*(" + "|".join(SCALE_VALUES) + r")(?:_?[iu](?:8|16|32|64|128|size))?"
 
 # `<something> * <scale>` and `<scale> * <something>`.
 MUL = re.compile(
@@ -88,13 +88,12 @@ MUL_REV = re.compile(
     r"\b" + SCALE_PAT + r"(?:\s+as\s+\w+)?\s*\*\s*"
     r"((?:i128::from\([^)]*\)|\([^)]*\)|[\w:\.\(\)\[\]]+)(?:\s+as\s+\w+)?)"
 )
-SAFE_CALL = re.compile(r"(saturating|checked|wrapping)_mul")
 FN = re.compile(
     r"^\s*(?:pub(?:\([\w:]+\))?\s+)?(?:const\s+)?(?:unsafe\s+)?"
     r"(?:extern\s+\"C\"\s+)?fn\s+(\w+)")
 CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
-LITERAL = re.compile(r"^\d[\d_]*$")
+LITERAL = re.compile(r"^\d[\d_]*(?:_?[iu](?:8|16|32|64|128|size))?$")
 
 
 def walk(root):
@@ -174,12 +173,17 @@ def main():
                     pending = False
 
             if test_depth is None:
+                # Join a trailing `*` continuation with the next line so
+                # multiline multiplications (`sec *\n 1_000_000_000`) are seen.
+                scan = line
+                if line.rstrip().endswith("*") and i < len(lines):
+                    scan = line.rstrip() + " " + lines[i].lstrip()
                 matches = [
                     (m.group(1), m.group(2), m.start(1), m.end(1), f"{m.group(1)} * {m.group(2)}")
-                    for m in MUL.finditer(line)
+                    for m in MUL.finditer(scan)
                 ]
-                seen_spans = {(m.start(), m.end()) for m in MUL.finditer(line)}
-                for m in MUL_REV.finditer(line):
+                seen_spans = {(m.start(), m.end()) for m in MUL.finditer(scan)}
+                for m in MUL_REV.finditer(scan):
                     if (m.start(), m.end()) in seen_spans:
                         continue
                     matches.append((
@@ -193,13 +197,10 @@ def main():
                     examined += 1
                     scale_val = SCALE_VALUES[scale]
                     if LITERAL.match(operand) or widened_to_i128(
-                        line[:op_start], operand
+                        scan[:op_start], operand
                     ) or bounded_by_modulus(
-                        line[:op_end], scale_val
+                        scan[:op_end], scale_val
                     ):
-                        exempt += 1
-                        continue
-                    if SAFE_CALL.search(line):
                         exempt += 1
                         continue
                     key = (rel, fn)

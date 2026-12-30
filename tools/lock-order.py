@@ -182,12 +182,19 @@ FUNC = re.compile(r"^[A-Za-z_][\w \*]*\s+\**(\w+)\s*\([^;]*\)\s*\{?\s*$")
 #     (a phantom edge). `RUST_ALIASES` fixes the names that matter.
 #   - `drop(guard)`, which ends a hold early. Modelled -- it is one line and it
 #     is how a Rust caller says what the C said with `unlock`.
-RUST_DOT_LOCK = re.compile(r"([A-Za-z_][\w:\.\(\)\[\]]*?)\s*\.\s*(lock|write|read)\s*\(\s*\)")
+RUST_DOT_LOCK = re.compile(r"([A-Za-z_][\w:\.\[\]]*?)\s*\.\s*(lock|write|read)\s*\(\s*\)")
 RUST_GUARD = re.compile(
-    r"\b([A-Z]\w*Guard)\s*::\s*(?:new|take|try_take|acquire|of|current|lock)\s*\("
+    r"\b([A-Z]\w*Guard|Pids)\s*::\s*(?:new|take|try_take|acquire|of|current|lock)\s*\("
 )
 RUST_LOCKS_MACRO = re.compile(
     r"\b(?:locks::)?(guard|try_guard|locked|try_locked|write_tryguard)\s*!\s*\(\s*&?\s*([A-Za-z_][\w:\.\[\]]*)"
+)
+RUST_MANUAL_LOCK = re.compile(
+    r"\b(?:locks::(?:mutex::|wrlock::)?(?:lock|trylock|write_wrlock|write_trywrlock)\s*!"
+    r"|(?:locks::)?wrlock::(?:read_lock|write_lock))\s*\(\s*&?\s*([A-Za-z_][\w:\.\[\]]*)"
+)
+RUST_MANUAL_UNLOCK = re.compile(
+    r"\b(?:locks::)?(?:mutex::unlock|wrlock::(?:read_unlock|write_unlock))\s*\(\s*&?\s*([A-Za-z_][\w:\.\[\]]*)"
 )
 RUST_SYNC = re.compile(
     r"\bsync_(?:lock|read_wrlock|write_wrlock)\s*\(\s*&raw mut\s*\(?\*?\(?([\w\.]+)\)?\)?\.(\w+)")
@@ -203,6 +210,7 @@ CFG_TEST = re.compile(r"#\[cfg\(test\)\]")
 # The guard types that name a lock the C half also knows, so the two halves
 # share a vocabulary and a cycle that crosses the boundary can be seen at all.
 RUST_ALIASES = {
+    "Pids": "pids_lock",
     "PidsGuard": "pids_lock",
     "InodeGuard": "inode->lock",
     "SigHandGuard": "sighand->lock",
@@ -394,6 +402,15 @@ def add_rust_edges(root, edges):
                         # A temporary in a `match`/`if let` scrutinee: held for
                         # the block that line opens.
                         held.append((name, depth + opened, None))
+                for m in RUST_MANUAL_LOCK.finditer(line):
+                    name = rust_lock_name(m.group(1), "lock", crate, impl_ty)
+                    for h, _, _ in held:
+                        if h != name:
+                            edges[h].setdefault(name, f"{p}:{i} {fn}")
+                    held.append((name, depth, None))
+                for m in RUST_MANUAL_UNLOCK.finditer(line):
+                    name = rust_lock_name(m.group(1), "lock", crate, impl_ty)
+                    held = [h for h in held if h[0] != name]
                 for m in RUST_DROP.finditer(line):
                     held = [h for h in held if h[2] != m.group(1)]
 

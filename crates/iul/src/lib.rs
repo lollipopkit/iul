@@ -123,7 +123,6 @@ extern crate pathcalls;
 extern crate pidfdcalls;
 extern crate pipecalls;
 extern crate pollcalls;
-extern crate pollindex;
 extern crate pollset;
 extern crate proc;
 extern crate proctree;

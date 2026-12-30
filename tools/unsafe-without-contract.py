@@ -77,21 +77,135 @@ def params_after(src, open_paren):
     return src[open_paren + 1 :], n
 
 
+def strip_comments_and_strings(text):
+    """Replace Rust comments, string literals (normal, byte, C, and raw), and
+    char literals with spaces while preserving lifetimes and newlines so prose
+    mentioning `unsafe` or `{`/`}` cannot confuse scanning."""
+    out = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            out.append(" ")
+            if nl < 0:
+                break
+            out.append("\n")
+            i = nl + 1
+            continue
+        # Block comment (Rust supports nesting)
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            out.append(" ")
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            continue
+        # Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+        is_raw_start = False
+        r_pos = i
+        if ch in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+            if i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"):
+                r_pos = i + 1
+                is_raw_start = True
+        elif ch == "r" and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            is_raw_start = True
+        if is_raw_start:
+            j = r_pos + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = j - (r_pos + 1)
+                end_seq = '"' + "#" * hashes
+                end = text.find(end_seq, j + 1)
+                out.append(" ")
+                if end < 0:
+                    break
+                out.append("\n" * text[i:end].count("\n"))
+                i = end + len(end_seq)
+                continue
+        # Normal / byte / C string literal: "...", b"...", c"..."
+        q_pos = -1
+        if ch == '"':
+            q_pos = i
+        elif (
+            ch in ("b", "c")
+            and i + 1 < n
+            and text[i + 1] == '"'
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            q_pos = i + 1
+        if q_pos >= 0:
+            out.append(" ")
+            i = q_pos + 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                if c == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        # Char / byte-char literal: 'x', '\n', '\x7f', '\u{1234}', b'x'
+        c_pos = -1
+        if ch == "'":
+            c_pos = i
+        elif (
+            ch == "b"
+            and i + 1 < n
+            and text[i + 1] == "'"
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+        ):
+            c_pos = i + 1
+        if c_pos >= 0 and c_pos + 2 < n:
+            if text[c_pos + 1] == "\\":
+                end = text.find("'", c_pos + 2)
+                if end != -1 and end - c_pos <= 12 and "\n" not in text[c_pos:end]:
+                    out.append(" ")
+                    i = end + 1
+                    continue
+            elif text[c_pos + 1] != "'" and text[c_pos + 2] == "'":
+                out.append(" ")
+                i = c_pos + 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def body_after(src, at):
-    """The function body starting at the `{` that follows `at`, brace-matched."""
+    """The function body starting at the `{` that follows `at`, brace-matched
+    over comment/string-stripped text so braces inside literals do not skew depth."""
     i = src.find("{", at)
     if i < 0:
         return ""
-    depth, j = 0, i
-    while j < len(src):
-        if src[j] == "{":
+    clean = strip_comments_and_strings(src[i:])
+    depth, j = 0, 0
+    while j < len(clean):
+        if clean[j] == "{":
             depth += 1
-        elif src[j] == "}":
+        elif clean[j] == "}":
             depth -= 1
             if depth == 0:
-                return src[i : j + 1]
+                return clean[: j + 1]
         j += 1
-    return src[i:]
+    return clean
 
 
 def main():

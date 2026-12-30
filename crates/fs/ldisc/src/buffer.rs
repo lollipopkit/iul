@@ -29,6 +29,10 @@ pub struct LineBuffer {
     data: [u8; SIZE],
     /// One bit per slot, indexed the same way as `data`.
     flags: [u64; SIZE / 64],
+    /// Whether any bit in `flags` may be set. When `false`, every word of
+    /// `flags` is guaranteed zero so raw-mode bulk writes skip per-slot flag
+    /// clearing and canonical scans finish in O(1).
+    has_flags: bool,
     /// Index of the oldest byte.
     head: usize,
     len: usize,
@@ -45,6 +49,7 @@ impl LineBuffer {
         LineBuffer {
             data: [0; SIZE],
             flags: [0; SIZE / 64],
+            has_flags: false,
             head: 0,
             len: 0,
         }
@@ -85,6 +90,34 @@ impl LineBuffer {
         }
     }
 
+    /// Clear `n` flag bits starting at ring index `start`, wrapping at `SIZE`.
+    fn clear_flags_range(&mut self, start: usize, n: usize) {
+        if !self.has_flags || n == 0 {
+            return;
+        }
+        let first = n.min(SIZE - start);
+        self.clear_flags_contiguous(start, first);
+        if n > first {
+            self.clear_flags_contiguous(0, n - first);
+        }
+    }
+
+    fn clear_flags_contiguous(&mut self, mut pos: usize, mut rem: usize) {
+        while rem > 0 {
+            let word = pos / 64;
+            let bit = pos % 64;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << take) - 1) << bit
+            };
+            self.flags[word] &= !mask;
+            pos += take;
+            rem -= take;
+        }
+    }
+
     /// Append one character. Returns false when the buffer is full.
     pub fn push(&mut self, ch: u8, flag: bool) -> bool {
         if self.is_full() {
@@ -92,9 +125,34 @@ impl LineBuffer {
         }
         let slot = self.slot(self.len);
         self.data[slot] = ch;
-        self.set_flag(slot, flag);
+        if flag {
+            self.set_flag(slot, true);
+            self.has_flags = true;
+        } else if self.has_flags {
+            self.set_flag(slot, false);
+        }
         self.len += 1;
         true
+    }
+
+    /// Append as many raw (unflagged) bytes from `bytes` as fit, returning how
+    /// many were copied.
+    pub fn push_raw_slice(&mut self, bytes: &[u8]) -> usize {
+        let n = bytes.len().min(self.room());
+        if n == 0 {
+            return 0;
+        }
+        let tail = self.slot(self.len);
+        let first = n.min(SIZE - tail);
+        self.data[tail..tail + first].copy_from_slice(&bytes[..first]);
+        if n > first {
+            self.data[..n - first].copy_from_slice(&bytes[first..n]);
+        }
+        if self.has_flags {
+            self.clear_flags_range(tail, n);
+        }
+        self.len += n;
+        n
     }
 
     /// The character `i` positions from the read end.
@@ -112,7 +170,7 @@ impl LineBuffer {
             return None;
         }
         let slot = self.slot(self.len - 1);
-        if self.get_flag(slot) {
+        if self.has_flags && self.get_flag(slot) {
             return None;
         }
         self.len -= 1;
@@ -122,6 +180,9 @@ impl LineBuffer {
     /// Length of the first complete line, including its terminator, or `None`
     /// when no line has been terminated yet.
     pub fn canon_len(&self) -> Option<usize> {
+        if !self.has_flags {
+            return None;
+        }
         (0..self.len)
             .find(|&i| self.get_flag(self.slot(i)))
             .map(|i| i + 1)
@@ -131,6 +192,9 @@ impl LineBuffer {
     /// by end of file has a zero where the others have a terminator, and that
     /// is nobody's input.
     pub fn lines_len(&self) -> usize {
+        if !self.has_flags {
+            return 0;
+        }
         let (mut done, mut seen) = (0, 0);
         for slot in (0..self.len).map(|i| self.slot(i)) {
             let ends = self.get_flag(slot);
@@ -145,17 +209,30 @@ impl LineBuffer {
     /// Copy out up to `out.len()` bytes and drop them from the buffer.
     pub fn read(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len);
-        for (i, slot) in out.iter_mut().enumerate().take(n) {
-            *slot = self.data[self.slot(i)];
+        if n == 0 {
+            return 0;
+        }
+        let first = n.min(SIZE - self.head);
+        out[..first].copy_from_slice(&self.data[self.head..self.head + first]);
+        if n > first {
+            out[first..n].copy_from_slice(&self.data[..n - first]);
         }
         self.head = (self.head + n) & MASK;
         self.len -= n;
+        if self.len == 0 && self.has_flags {
+            self.flags.fill(0);
+            self.has_flags = false;
+        }
         n
     }
 
     pub fn clear(&mut self) {
         self.head = 0;
         self.len = 0;
+        if self.has_flags {
+            self.flags.fill(0);
+            self.has_flags = false;
+        }
     }
 }
 
@@ -319,5 +396,32 @@ mod tests {
         b.clear();
         assert!(b.is_empty());
         assert_eq!(b.canon_len(), None);
+    }
+
+    #[test]
+    fn push_raw_slice_wraps_and_clears_stale_flags() {
+        let mut b = LineBuffer::new();
+        // Leave a flag near the end of the ring and keep one byte queued so
+        // `has_flags` stays true across wraparound.
+        for _ in 0..SIZE - 4 {
+            assert!(b.push(b'a', false));
+        }
+        assert!(b.push(b'\n', true));
+        assert!(b.push(b'b', false));
+        let mut drain = vec![0u8; SIZE - 3];
+        assert_eq!(b.read(&mut drain), SIZE - 3);
+        assert_eq!(b.len(), 1);
+
+        // Bulk push wrapping past SIZE and overwriting the old flag slot.
+        let payload: Vec<u8> = (0..128u8).collect();
+        assert_eq!(b.push_raw_slice(&payload), 128);
+        assert_eq!(b.len(), 129);
+        assert_eq!(b.canon_len(), None);
+
+        let mut out = vec![0u8; 129];
+        assert_eq!(b.read(&mut out), 129);
+        assert_eq!(out[0], b'b');
+        assert_eq!(&out[1..], &payload[..]);
+        assert!(!b.has_flags);
     }
 }

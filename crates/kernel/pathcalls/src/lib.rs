@@ -103,13 +103,15 @@ fn at_of(at_f: c_int, path: &Path) -> Result<fs_fdobj::AtRef, Errno> {
 /// What `AT_EMPTY_PATH` with an empty path names: the `*at` descriptor's own
 /// file, or for `AT_FDCWD` the working directory.
 enum Itself {
-    /// By path, as `"."` against this base -- which the walk answers with the
-    /// base's own path and does not follow. That is Linux's `LOOKUP_EMPTY`:
-    /// the descriptor may be `O_PATH`, and one onto a symlink names the link.
+    /// By path, as `"."` against this base -- used for `AT_FDCWD` and `O_PATH`
+    /// descriptors (which may point at a symlink and cannot use regular fd ops).
     Named(fs_fdobj::AtRef),
-    /// A file with no name -- a pipe, a socket -- which only its descriptor
-    /// reaches.
-    Nameless(fs_fdobj::FdRef),
+    /// Directly by descriptor: every non-`O_PATH` open descriptor (including
+    /// regular files, unlinked files, `O_TMPFILE`, `memfd`, pipes, and sockets)
+    /// as well as nameless `O_PATH` descriptors. Operating on the fd directly
+    /// avoids `ENOENT` on unlinked/memfd files and prevents mutating a newly
+    /// created file at the old path.
+    ByFd(fs_fdobj::FdRef),
 }
 
 impl Itself {
@@ -118,11 +120,14 @@ impl Itself {
             return Ok(Itself::Named(fs_fdobj::AtRef::Pwd));
         }
         let fd = fs_fdobj::f_get(at_f).ok_or(Errno::EBADF)?;
+        if !fd.is_path_only() || fd.unnamed.is_some() {
+            return Ok(Itself::ByFd(fd));
+        }
         let mut buf = [0u8; MAX_PATH + 1];
         Ok(if fs_generic::generic_getpath(&fd, &mut buf) >= 0 && buf[0] == b'/' {
             Itself::Named(fs_fdobj::AtRef::Fd(fd))
         } else {
-            Itself::Nameless(fd)
+            Itself::ByFd(fd)
         })
     }
 }

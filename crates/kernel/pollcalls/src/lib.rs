@@ -89,6 +89,7 @@ impl Remaining {
     }
 }
 
+mod merge;
 #[path = "poll.rs"]
 mod poll;
 #[path = "select.rs"]

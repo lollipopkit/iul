@@ -48,7 +48,7 @@ use taskview::ffi;
 #[path = "lifecycle.rs"]
 mod lifecycle;
 mod run;
-pub use run::{task_cleanup_live_count, task_run_current};
+pub use run::{task_cleanup_live_count, task_run_current, without_run_loop_mem_read};
 mod pids;
 #[cfg(test)]
 pub(crate) use lifecycle::DEFERRED_MAX;
@@ -419,6 +419,10 @@ pub use mmapcalls::mm::GeneralGuard;
 /// did that inside `general_lock` until 2026-10-16 -- an order (general, then
 /// mem) that `crates/fs/proc` is written to avoid creating.
 pub fn replace_current_mm(new: std::sync::Arc<ffi::mm>) -> Option<std::sync::Arc<ffi::mm>> {
+    // If `execve` was invoked from inside a nested `prebuilt_call`, release
+    // outer `jetsam_lock` read holds before the caller drops the old `mm` (and
+    // destroys its `Asbestos`). No-op outside nested prebuilt calls.
+    asbestos_dispatch::release_thread_jetsam_locks();
     taskview::with_current_task(|t| {
         // `general_lock` excludes the group-exit valve, the slot's other
         // writer.
@@ -435,6 +439,10 @@ pub fn replace_current_mm(new: std::sync::Arc<ffi::mm>) -> Option<std::sync::Arc
 /// when the group-exit valve already has. As [`replace_current_mm`], the
 /// caller drops it outside the lock.
 pub fn take_current_mm() -> Option<std::sync::Arc<ffi::mm>> {
+    // Release any outer `jetsam_lock` read holds from a nested `prebuilt_call`
+    // before the caller drops the `mm` (which destroys `Asbestos` and checks
+    // `wrlock_t::drop`). No-op outside nested prebuilt calls.
+    asbestos_dispatch::release_thread_jetsam_locks();
     taskview::with_current_task(|t| {
         let _held = GeneralGuard::of(t);
         t.mm.take()

@@ -32,7 +32,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod prebuilt;
 mod run;
-pub use prebuilt::{interrupt_hook_installed, prebuilt_call, set_interrupt_hook};
+pub use prebuilt::{
+    abort_prebuilt_exec, in_prebuilt_call, interrupt_hook_installed, prebuilt_call,
+    release_thread_jetsam_locks, set_interrupt_hook,
+};
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 use emu_abi as ffi;
@@ -66,12 +69,18 @@ const INT_GPF: c_int = ffi::INT_GPF as c_int;
 const INT_TIMER: c_int = ffi::INT_TIMER as c_int;
 const INT_JIT_CRASH: c_int = ffi::INT_JIT_CRASH as c_int;
 const INT_PREBUILT_RET: c_int = ffi::INT_PREBUILT_RET as c_int;
+/// Returned from [`cpu_run_frame`] when a nested `prebuilt_call` callee executed
+/// `execve` and unwound back to the outer run loop via `fiber_abort_exec`.
+pub const INT_EXEC_RESTART: c_int = 0x201;
 
 use run::{cpu_step_in_frame, cpu_step_to_interrupt};
 
 unsafe extern "C" {
     /// Enter the gadget program. `asbestos/guest-arm64/gadgets-aarch64/entry.S`.
     fn fiber_enter(block: *mut Block, frame: *mut Frame, tlb: *mut Tlb) -> c_int;
+    /// Non-local exit back to the depth-0 `fiber_enter` caller after `execve`
+    /// inside a nested `prebuilt_call`.
+    fn fiber_abort_exec(frame: *mut Frame, code: c_int) -> !;
 }
 
 // The counters `crates/asbestos/diag` owns and this increments. Named through
@@ -132,6 +141,11 @@ unsafe fn cpu_run_inner(cpu: *mut Cpu, tlb: *mut Tlb, direct_frame: Option<*mut 
     let asbestos = unsafe { Asbestos::of((*(*cpu).mmu).asbestos) }.expect("a running address space has a JIT");
     unsafe { emu_tlb::tlb_refresh(tlb, (*cpu).mmu) };
     let interrupt = unsafe { cpu_step_in_frame(cpu, tlb, direct_frame) };
+    if interrupt == INT_EXEC_RESTART {
+        // The old `Asbestos` was already freed by `execve`; return directly to
+        // `run_loop` without touching `asbestos` or overwriting `cpu.trapno`.
+        return INT_EXEC_RESTART;
+    }
     unsafe { (*cpu).trapno = interrupt as u32 };
 
     asbestos.collect_jetsam();

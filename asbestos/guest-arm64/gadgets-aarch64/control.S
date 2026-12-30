@@ -36,12 +36,19 @@
  *   within BLOCKS_PER_ENTRY blocks, which is some tens of microseconds, by the
  *   dispatch loop, which has to look at it anyway.
  */
-.macro chain
-    tbnz _pc, #63, unchained
+/*
+ * Enter a known-live block whose code pointer is already in `_pc` (bit 63 clear).
+ */
+.macro chain_live
     subs _left, _left, #1
     b.eq out_of_blocks
     str _pc, [_cpu, #LOCAL_last_code]
     gret
+.endm
+
+.macro chain
+    tbnz _pc, #63, unchained
+    chain_live
 .endm
 
 /*
@@ -304,7 +311,7 @@ make_cbz cbz_32, w
     cmp _bcgen, w12
     b.ne to_address
     add _pc, x9, #FIBER_BLOCK_code
-    chain
+    chain_live
 .endm
 
 /* The dispatch loop has to find the block at x10. */
@@ -358,10 +365,7 @@ to_address:
     b.ne ret_elsewhere
     mov _pc, x11
     tbnz _pc, #63, ret_unchained
-    subs _left, _left, #1
-    b.eq out_of_blocks
-    str _pc, [_cpu, #LOCAL_last_code]
-    gret
+    chain_live
 ret_unchained:
     // The slot is the calling block's, so that is the one to chain it from.
     ldr x8, [x14, #-8]
@@ -401,6 +405,54 @@ ret_elsewhere:
 .endr
 
 /*
+ * CSET (CSINC Rd, XZR, XZR, inv(cond)) and CINC (CSINC Rd, Rn, Rn, inv(cond)):
+ * skip the dummy source loads (two for CSET, one for CINC). CSET writes 0 or 1
+ * zero-extended to 64 bits for both 32- and 64-bit forms, so one 14-entry table
+ * serves both widths.
+ */
+.irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
+.gadget cset_\cond
+    load_flags
+    cset x10, \cond
+    result
+.gadget cinc_64_\cond
+    first
+    load_flags
+    csinc x10, x10, x10, \cond
+    result
+.gadget cinc_32_\cond
+    first
+    load_flags
+    csinc w10, w10, w10, \cond
+    result
+.endr
+
+/*
+ * Fused CMP + CSET: avoids a second dispatch and the `msr nzcv` round-trip
+ * while still recording architectural NZCV via `store_flags` for any later
+ * flag consumer.
+ */
+.macro make_cmp_cset name, kind, w
+.irp cond, eq, ne, cs, cc, mi, pl, vs, vc, hi, ls, ge, lt, gt, le
+.gadget \name\()_cset_\cond
+    first
+    .ifc \kind,imm
+        asr x11, _ops, #48
+    .else
+        second x11
+    .endif
+    subs \w\()zr, \w\()10, \w\()11
+    cset x10, \cond
+    store_flags
+    result
+.endr
+.endm
+make_cmp_cset fused_cmp_imm,   imm, x
+make_cmp_cset fused_cmp32_imm, imm, w
+make_cmp_cset fused_cmp_reg,   reg, x
+make_cmp_cset fused_cmp32_reg, reg, w
+
+/*
  * gadget_prebuilt_entry — entry point for a "prebuilt gadget" (specialized block).
  *
  * A registered guest function's whole block is replaced by ONE giant gadget:
@@ -421,9 +473,22 @@ ret_elsewhere:
  */
 .gadget prebuilt_entry
     leave_gadgets
+    // Save AAPCS64 callee-saved FP regs (d8-d15) immediately below fiber_enter's
+    // saved SP so `fiber_abort_exec` can unwind across `spec_fn` on `execve`
+    // without corrupting the caller's FP state.
+    sub sp, sp, #0x40
+    stp d8, d9, [sp]
+    stp d10, d11, [sp, #0x10]
+    stp d12, d13, [sp, #0x20]
+    stp d14, d15, [sp, #0x30]
     mov x0, _cpu                // arg0 = cpu_state*
     sub x1, _tlb, #TLB_entries  // arg1 = original tlb* (undo the +TLB_entries)
     blr _ops                    // spec_fn(cpu, tlb)
+    ldp d8, d9, [sp]
+    ldp d10, d11, [sp, #0x10]
+    ldp d12, d13, [sp, #0x20]
+    ldp d14, d15, [sp, #0x30]
+    add sp, sp, #0x40
     enter_gadgets
     ldr x8, [_cpu, #(CPU_x0 + 30*8)]  // guest x30 (LR) = return address
     str x8, [_cpu, #CPU_pc]     // guest PC = LR (emulate ret)

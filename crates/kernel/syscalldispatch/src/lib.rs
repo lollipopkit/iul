@@ -237,57 +237,81 @@ unsafe fn after_interrupt(cpu: *mut ffi::cpu_state) {
 /// As [`after_interrupt`].
 #[inline(never)]
 unsafe fn receive_and_stop(cpu: *mut ffi::cpu_state) {
-    let traced_stop = signaldeliver::receive::receive_signals();
-
-    // What `/proc/<pid>/syscall` reports while this thread sits out a stop:
-    // `-1`, with where it stopped.
-    // SAFETY: this thread's registers, between guest instructions.
-    let (sp, pc) = unsafe { ((*cpu).sp, (*cpu).pc) };
-    let note = |asleep: bool| {
-        taskview::with_current_task(|t| if asleep { t.syscall.stopped(sp, pc) } else { t.syscall.leave() });
+    use signaldeliver::receive::{
+        GroupStopStep, ptrace_group_stop, ptrace_leaves_group_stop, ptrace_listen_ended,
     };
-    // Sleeps while the group is stopped, then claims the right to report the
-    // continue: every thread wakes and exactly one of them tells the parent.
-    // The claim happens whether or not the sleep did, which is the case where
-    // the SIGCONT overtook the stop. See crates/kernel/groupstop.
-    // The calling task's group, which it was dereferencing with no null test.
-    // A traced thread's group stop is a ptrace stop, which its tracer ends --
-    // and may end by letting it run while the group stays stopped, by
-    // `PTRACE_LISTEN`, or (seized) not at all until the group continues. A
-    // thread asleep in the stop leaves it when a tracer attaches, to take
-    // the ptrace stop instead. See `signaldeliver::receive::ptrace_group_stop`.
-    use signaldeliver::receive::{GroupStopStep, ptrace_group_stop, ptrace_leaves_group_stop, ptrace_listen_ended};
-    let mut traced_stop = traced_stop;
+    let mut traced_stop = false;
     let mut slept = false;
-    let stop_wait = loop {
-        let step = ptrace_group_stop();
-        traced_stop |= step != GroupStopStep::Untraced;
-        let leave: fn(u64) -> bool = match step {
-            GroupStopStep::Again => continue,
-            GroupStopStep::Released => |_| true,
-            GroupStopStep::Listening => |_| taskview::current_ptrace_trap_pending(),
-            GroupStopStep::Untraced => ptrace_leaves_group_stop,
+    loop {
+        let pass = signaldeliver::receive::receive_signals();
+        traced_stop |= pass.traced_stop;
+
+        // What `/proc/<pid>/syscall` reports while this thread sits out a stop:
+        // `-1`, with where it stopped.
+        // SAFETY: this thread's registers, between guest instructions.
+        let (sp, pc) = unsafe { ((*cpu).sp, (*cpu).pc) };
+        let note = |asleep: bool| {
+            taskview::with_current_task(|t| {
+                if asleep {
+                    t.syscall.stopped(sp, pc)
+                } else {
+                    t.syscall.leave()
+                }
+            });
         };
-        let Some(wait) = taskview::with_current_group(|g| g.stop.wait_while_stopped_until(&note, leave)) else {
-            return;
+        // Sleeps while the group is stopped, then claims the right to report the
+        // continue: every thread wakes and exactly one of them tells the parent.
+        // The claim happens whether or not the sleep did, which is the case where
+        // the SIGCONT overtook the stop. See crates/kernel/groupstop.
+        let mut group_slept = false;
+        let stop_wait = loop {
+            let step = ptrace_group_stop();
+            traced_stop |= step != GroupStopStep::Untraced;
+            let leave: fn(u64) -> bool = match step {
+                GroupStopStep::Again => continue,
+                GroupStopStep::Released => |_| true,
+                GroupStopStep::Listening => |_| taskview::current_ptrace_trap_pending(),
+                GroupStopStep::Untraced => ptrace_leaves_group_stop,
+            };
+            let Some(wait) =
+                taskview::with_current_group(|g| g.stop.wait_while_stopped_until(&note, leave))
+            else {
+                return;
+            };
+            group_slept |= wait.was_stopped;
+            if step == GroupStopStep::Listening {
+                // The group continued, or the tracer interrupted: the trap.
+                ptrace_listen_ended();
+                continue;
+            }
+            if step == GroupStopStep::Untraced
+                && taskview::with_current_group(|g| g.stop.is_stopped()) == Some(true)
+            {
+                // Left early for a tracer that attached.
+                continue;
+            }
+            break wait;
         };
-        slept |= wait.was_stopped;
-        if step == GroupStopStep::Listening {
-            // The group continued, or the tracer interrupted: the trap.
-            ptrace_listen_ended();
-            continue;
+        slept |= group_slept;
+        if stop_wait.report_continue {
+            report_continued();
         }
-        if step == GroupStopStep::Untraced && taskview::with_current_group(|g| g.stop.is_stopped()) == Some(true) {
-            // Left early for a tracer that attached.
-            continue;
+        // If this pass entered a group stop (breaking out of `deliver_pending`
+        // early) or resumed from one, run another pass so signals left queued
+        // behind the stop (or a saved temporary mask) are handled before
+        // returning or restarting a syscall.
+        if !(pass.stopped || group_slept || stop_wait.report_continue) {
+            break;
         }
-        break wait;
-    };
+        if signaldeliver::receive::nothing_to_receive() {
+            break;
+        }
+    }
     // A ptrace stop is the same case: the tracer suppressed the signal, or
     // the stop was a trap with no signal at all, and no handler ran. A
     // handler that did run moved the pc, and the rewind below then finds
     // nothing at the svc to rewind (`take_rewind` is given the pc).
-    let was_stopped = slept || stop_wait.was_stopped || traced_stop;
+    let was_stopped = slept || traced_stop;
 
     // The stop is over and no handler ran for it -- a stop is not a handler.
     // Linux restarts the syscall the stop interrupted, so `^Z` then `fg` on a
@@ -319,10 +343,6 @@ unsafe fn receive_and_stop(cpu: *mut ffi::cpu_state) {
                 }
             }
         }
-    }
-
-    if stop_wait.report_continue {
-        report_continued();
     }
 }
 

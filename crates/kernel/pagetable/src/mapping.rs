@@ -373,7 +373,9 @@ impl SpaceMut<'_> {
 
         let mut charge: i64 = 0;
         let mut reached = start;
-        let mut result = self.change_protection(start, pages, prot, &mut charge, &mut reached);
+        let mut reduced = false;
+        let mut result =
+            self.change_protection(start, pages, prot, &mut charge, &mut reached, &mut reduced);
         // And what is reserved, for all of it at once: a guard page in a writable
         // reservation nothing had touched was left writable until 2026-12-25.
         if reached > start && self.space().has_reservation(start, reached) {
@@ -382,13 +384,17 @@ impl SpaceMut<'_> {
         // Whatever was changed before a refusal stays changed, so the budget
         // and the TLB hear about it on every exit. A host failure returned
         // before both until 2026-11-11, leaving other threads' TLBs with the
-        // permissions the pages had before.
+        // permissions the pages had before. Pure permission widening needs no
+        // global TLB invalidation: cached read-only entries stay valid for
+        // reads and miss on writes to pick up the new permissions.
         if charge > 0 {
             anonbudget::anon_pages_add(charge as u64);
         } else if charge < 0 {
             anonbudget::anon_pages_sub(-charge as u64);
         }
-        self.changed();
+        if reduced {
+            self.changed();
+        }
         result
     }
 
@@ -402,6 +408,7 @@ impl SpaceMut<'_> {
         flags: u32,
         charge: &mut i64,
         reached: &mut u64,
+        reduced: &mut bool,
     ) -> Result<(), Errno> {
         let host_error = || Err(Errno::from_negative_or_eio(kernel_errno::errno_map()));
         let end = start + pages;
@@ -425,6 +432,9 @@ impl SpaceMut<'_> {
                 if new & ffi::P_NOACCESS != 0 {
                     self.invalidate(at, old);
                     new &= !ffi::P_CODE;
+                }
+                if (old & !new) & ffi::P_RWX != 0 || (new & !old) & ffi::P_NOACCESS != 0 {
+                    *reduced = true;
                 }
                 entry.set_flags(new);
                 // An mprotect that makes an anonymous page reachable charges for it and
@@ -543,7 +553,9 @@ impl SpaceMut<'_> {
         }
         // `mapped` skips a whole absent subtree, which is what makes
         // `mlockall`'s sweep of the entire address space cheap.
+        let mut touched_mapped = false;
         for (at, entry) in self.space().mapped(start, pages) {
+            touched_mapped = true;
             let old = entry.flags();
             let mut new = (old | set) & !clear;
             if set & ffi::P_GUARD != 0 {
@@ -552,9 +564,12 @@ impl SpaceMut<'_> {
             }
             entry.set_flags(new);
         }
-        // A guard changes what an access may do, so every cached translation
-        // of these pages has to go.
-        self.changed();
+        // Guard, copy-on-write, or code-page bits can invalidate cached
+        // translations; mlock/mseal/madvise dispositions do not change what
+        // an access may do.
+        if touched_mapped && set & (ffi::P_GUARD | ffi::P_COW | ffi::P_CODE) != 0 {
+            self.changed();
+        }
         Ok(())
     }
 

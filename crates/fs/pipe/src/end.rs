@@ -519,13 +519,22 @@ impl End {
     }
 
     /// Wake `watchers` -- a description's poll list -- for this end's events
-    /// until [`End::unwatch`].
-    pub fn watch(&self, watchers: &Arc<Watchers>) {
-        for (on, list) in self.lists() {
-            if on {
-                list.write().unwrap_or_else(PoisonError::into_inner).push(watchers.clone());
+    /// until [`End::unwatch`]. Returns `false` if allocation failed (rolling
+    /// back any partial registration).
+    #[must_use]
+    pub fn watch(&self, watchers: &Arc<Watchers>) -> bool {
+        let lists = self.lists();
+        for (idx, &(on, list)) in lists.iter().enumerate() {
+            if on && !list.add(watchers) {
+                for &(prev_on, prev_list) in &lists[..idx] {
+                    if prev_on {
+                        prev_list.remove(watchers);
+                    }
+                }
+                return false;
             }
         }
+        true
     }
 
     /// Stop waking `watchers`. Called before the description that owns the
@@ -533,12 +542,12 @@ impl End {
     pub fn unwatch(&self, watchers: &Arc<Watchers>) {
         for (on, list) in self.lists() {
             if on {
-                list.write().unwrap_or_else(PoisonError::into_inner).retain(|w| !Arc::ptr_eq(w, watchers));
+                list.remove(watchers);
             }
         }
     }
 
-    fn lists(&self) -> [(bool, &RwLock<Vec<Arc<Watchers>>>); 2] {
+    fn lists(&self) -> [(bool, &WakeSet); 2] {
         [(self.reading, &self.pipe.read_watchers), (self.writing, &self.pipe.write_watchers)]
     }
 

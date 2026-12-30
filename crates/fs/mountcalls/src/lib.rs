@@ -308,7 +308,7 @@ fn resolved(raw: &[u8], follow: u32) -> Result<Vec<u8>, Errno> {
         .map_err(Errno::from_negative_or_eio)?
         .path;
     path.push(0);
-    Ok(path)
+    Ok(path.into())
 }
 
 /* `mod stub_filesystems` was here: four `#[no_mangle] pub static` doubles of

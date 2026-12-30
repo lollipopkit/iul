@@ -148,7 +148,7 @@ enum Desc<'a> {
 /// A host errno `rustix` handed back, as the guest's -- with the `SIGPIPE`
 /// that goes with `EPIPE`.
 fn rx_err(e: rustix::io::Errno) -> Errno {
-    Errno::from_negative_or_eio(kernel_errno::raised(e.raw_os_error()))
+    kernel_errno::raised_errno(e.raw_os_error())
 }
 
 /// The host socket, or `EBADF` for a description with none -- which is what

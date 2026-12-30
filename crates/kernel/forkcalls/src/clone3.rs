@@ -171,17 +171,23 @@ impl CloneArgs {
 /// This clamped `size` to its own struct and read that much, so a longer struct
 /// with anything set past the end was accepted and the tail thrown away, and a
 /// `size` of a megabyte was accepted rather than refused.
-pub fn sys_clone3(args_addr: u64, size: u32) -> Result<i64, Errno> {
-    strace!("clone3({args_addr:#x}, {size})");
+fn validate_size(size: u64) -> Result<usize, Errno> {
     // Above a page is E2BIG, answered before the contents are looked at.
-    if size as u64 > ffi::PAGE_SIZE as u64 {
+    if size > ffi::PAGE_SIZE as u64 {
         return Err(Errno::E2BIG);
     }
-    if (size as usize) < CLONE_ARGS_SIZE_VER0 {
+    let size = size as usize;
+    if size < CLONE_ARGS_SIZE_VER0 {
         return Err(Errno::EINVAL);
     }
+    Ok(size)
+}
 
-    let mut bytes = vec![0u8; size as usize];
+pub fn sys_clone3(args_addr: u64, size: u64) -> Result<i64, Errno> {
+    strace!("clone3({args_addr:#x}, {size})");
+    let size = validate_size(size)?;
+
+    let mut bytes = vec![0u8; size];
     if usercopy::GuestMem.read(args_addr, &mut bytes) != 0 {
         return Err(Errno::EFAULT);
     }
@@ -196,7 +202,7 @@ pub fn sys_clone3(args_addr: u64, size: u32) -> Result<i64, Errno> {
     // The descriptor must fit an `int`, and the field must be inside the
     // caller's struct: a struct that ends before it cannot have meant it.
     if args.flags & clone::INTO_CGROUP != 0
-        && (args.cgroup > i32::MAX as u64 || (size as usize) < CLONE_ARGS_SIZE)
+        && (args.cgroup > i32::MAX as u64 || size < CLONE_ARGS_SIZE)
     {
         return Err(Errno::EINVAL);
     }
@@ -256,6 +262,17 @@ mod tests {
         assert_eq!(a.tls, 0x1234);
         assert_eq!(a.set_tid, 0);
         assert_eq!(a.cgroup, 0);
+    }
+
+    #[test]
+    fn clone3_rejects_64bit_size_exceeding_page_without_truncation() {
+        // Upper 32 bits non-zero with valid low 32 bits (`CLONE_ARGS_SIZE`) must
+        // return E2BIG rather than truncating to u32 and accepting.
+        let wide_size = (1u64 << 32) | (CLONE_ARGS_SIZE as u64);
+        assert_eq!(validate_size(wide_size), Err(Errno::E2BIG));
+        assert_eq!(validate_size(u64::MAX), Err(Errno::E2BIG));
+        assert_eq!(validate_size((CLONE_ARGS_SIZE_VER0 - 1) as u64), Err(Errno::EINVAL));
+        assert_eq!(validate_size(CLONE_ARGS_SIZE as u64), Ok(CLONE_ARGS_SIZE));
     }
 
     #[test]

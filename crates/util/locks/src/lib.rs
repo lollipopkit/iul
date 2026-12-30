@@ -343,4 +343,49 @@ mod tests {
         assert_eq!(final_val.0, final_val.1);
         assert!(final_val.0 >= 500);
     }
+
+    #[test]
+    fn mutex_guard_trylock_and_owner_tracking() {
+        let l = crate::mutex::lock_t::new();
+        assert!(!crate::mutex::held_by_this_thread(&l));
+        {
+            let _g = crate::guard!(&l);
+            assert!(crate::mutex::held_by_this_thread(&l));
+            assert!(crate::try_guard!(&l).is_none());
+        }
+        assert!(!crate::mutex::held_by_this_thread(&l));
+        assert!(crate::try_guard!(&l).is_some());
+    }
+
+    #[test]
+    fn mutex_serializes_concurrent_increments() {
+        use std::cell::UnsafeCell;
+        use std::sync::Arc;
+
+        struct Shared {
+            lock: crate::mutex::lock_t,
+            count: UnsafeCell<u64>,
+        }
+        unsafe impl Sync for Shared {}
+
+        let shared = Arc::new(Shared {
+            lock: crate::mutex::lock_t::new(),
+            count: UnsafeCell::new(0),
+        });
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let s = shared.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5_000 {
+                        let _g = crate::guard!(&s.lock);
+                        unsafe { *s.count.get() += 1 };
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(unsafe { *shared.count.get() }, 20_000);
+    }
 }

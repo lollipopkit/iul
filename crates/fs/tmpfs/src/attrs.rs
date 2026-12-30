@@ -114,3 +114,29 @@ pub(crate) fn tmpfs_utime(mount: &ffi::mount,
             Ok(())
         })
 }
+
+pub(crate) fn tmpfs_futime(
+    fd: &ffi::fd,
+    atime: Option<ffi::timespec>,
+    mtime: Option<ffi::timespec>,
+) -> Option<c_int> {
+    let state = fd_state(fd)?;
+    let mut body = lock(&state.dirent.inode.body);
+    let now = Timespec::now();
+    if let Some(ts) = atime {
+        body.atime = match ts.tv_nsec {
+            UTIME_OMIT => body.atime,
+            UTIME_NOW => now,
+            nsec => Timespec { sec: ts.tv_sec, nsec },
+        };
+    }
+    if let Some(ts) = mtime {
+        body.mtime = match ts.tv_nsec {
+            UTIME_OMIT => body.mtime,
+            UTIME_NOW => now,
+            nsec => Timespec { sec: ts.tv_sec, nsec },
+        };
+    }
+    body.ctime = now;
+    Some(0)
+}

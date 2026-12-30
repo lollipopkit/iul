@@ -73,6 +73,9 @@ pub(super) fn construct_task(parent: *mut ffi::task) -> Result<taskcalls::Unstar
         let group = kernel_tgroup::tgroup_new(None, ptr).as_ptr();
         t.group.store(group, Ordering::Release);
         t.tgid.store(t.pid(), Ordering::Relaxed);
+        // A new process reports its exit to its parent (init) with SIGCHLD so
+        // normal `waitpid`/`wait4` calls (without `__WCLONE`/`__WALL`) can reap it.
+        t.exit_signal.store(ffi::SIGCHLD_ as c_int, Ordering::Relaxed);
 
         // The address space and the pointer the gadgets reach the page table
         // through, both or neither. `cpu.mmu` is a cached interior pointer

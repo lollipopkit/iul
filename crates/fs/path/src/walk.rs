@@ -157,8 +157,72 @@ pub enum AtLast {
 /// `O_CREAT` has just made must not then be permission-checked. Returning it
 /// costs nothing and saves that caller a second `stat` of a name the walk has
 /// already looked at.
+/// Thread-local recycled byte buffer holding a resolved path.
+///
+/// Derefs to `[u8]` and returns its capacity to `PATH_SCRATCH` on drop so
+/// steady-state path syscalls avoid a heap allocation and free per call.
+pub struct PathScratch(Vec<u8>);
+
+impl PathScratch {
+    fn take(hint: usize) -> Self {
+        let mut buf = PATH_SCRATCH.try_with(|c| c.take()).unwrap_or_default();
+        buf.clear();
+        if buf.capacity() < hint {
+            buf.reserve(hint - buf.len());
+        }
+        Self(buf)
+    }
+
+    /// Append a byte (for callers adding a NUL terminator in place).
+    pub fn push(&mut self, b: u8) {
+        self.0.push(b);
+    }
+}
+
+impl std::ops::Deref for PathScratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PathScratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl AsRef<[u8]> for PathScratch {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<PathScratch> for Vec<u8> {
+    fn from(mut s: PathScratch) -> Vec<u8> {
+        std::mem::take(&mut s.0)
+    }
+}
+
+impl Drop for PathScratch {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() > 0 && buf.capacity() <= MAX_PATH {
+            buf.clear();
+            let _ = PATH_SCRATCH.try_with(|c| {
+                let prev = c.take();
+                if prev.capacity() >= buf.capacity() {
+                    c.set(prev);
+                } else {
+                    c.set(buf);
+                }
+            });
+        }
+    }
+}
+
 pub struct Resolved {
-    pub path: Vec<u8>,
+    pub path: PathScratch,
     pub last_existed: Option<bool>,
     /// The open file the last component's link stands for, when it has no
     /// name to follow (see `FsOps::magic_link`): `open` reopens it and `stat`
@@ -259,7 +323,7 @@ pub fn resolve<'a>(
 
 enum Pass {
     Done(
-        Vec<u8>,
+        PathScratch,
         Option<ffi::FdOwned>,
         Option<std::result::Result<(ffi::statbuf, bool), c_int>>,
     ),
@@ -269,6 +333,46 @@ enum Pass {
         restart_at: Option<Vec<u8>>,
         expanded: Vec<u8>,
     },
+}
+
+/// Mount held across consecutive descending components of one [`Walk::pass`].
+///
+/// Valid for any path extending the prefix of length `prefix_len` as long as
+/// `cacheable` is true and the global mount generation has not changed.
+struct CachedMount {
+    mount: fs_mounttable::MountRef,
+    trim: usize,
+    prefix_len: usize,
+    gen_: u64,
+    cacheable: bool,
+}
+
+impl CachedMount {
+    #[inline]
+    fn covers(&self, path_len: usize) -> bool {
+        self.cacheable
+            && path_len >= self.prefix_len
+            && fs_mounttable::mount_generation() == self.gen_
+    }
+
+    fn lookup<'a>(slot: &'a mut Option<Self>, path: &[u8]) -> (&'a ffi::mount, usize) {
+        let hit = slot.as_ref().is_some_and(|c| c.covers(path.len()));
+        if !hit {
+            // Release any old mount reference before taking the next one.
+            *slot = None;
+            let (mount, trim, cacheable, gen_) =
+                fs_mounttable::find_mount_for_bytes_cached(path);
+            *slot = Some(Self {
+                mount,
+                trim,
+                prefix_len: path.len(),
+                gen_,
+                cacheable,
+            });
+        }
+        let c = slot.as_ref().expect("populated above");
+        (&c.mount, c.trim)
+    }
 }
 
 /// The state one resolution carries across its passes.
@@ -299,11 +403,14 @@ impl Walk<'_> {
     }
 
     /// `RESOLVE_NO_XDEV`: the position `path` has to be on the starting mount.
-    fn same_mount(&self, path: &[u8]) -> Result<()> {
-        match self.start_mount {
-            Some(start) if mount_id_of(path) != start => Err(self.refuse(EXDEV)),
-            _ => Ok(()),
+    fn same_mount(&self, path: &[u8], cached: &mut Option<CachedMount>) -> Result<()> {
+        if let Some(start) = self.start_mount {
+            let (mount, _) = CachedMount::lookup(cached, path);
+            if mount.id != start {
+                return Err(self.refuse(EXDEV));
+            }
         }
+        Ok(())
     }
 
     /// An absolute symlink restarts at the root: Linux's `nd_jump_root`.
@@ -363,7 +470,8 @@ impl Walk<'_> {
         if base_len + 2 > MAX_PATH {
             return Err(ENAMETOOLONG);
         }
-        let mut out = Vec::with_capacity((base_len + input.len() + 1).min(MAX_PATH));
+        let mut out_buf = PathScratch::take((base_len + input.len() + 1).min(MAX_PATH));
+        let out = &mut out_buf.0;
         if let Some(b) = base {
             out.extend_from_slice(b);
         }
@@ -383,6 +491,7 @@ impl Walk<'_> {
         }
 
         let mut last_stat: Option<std::result::Result<(ffi::statbuf, bool), c_int>> = None;
+        let mut cached_mount: Option<CachedMount> = None;
 
         while !rest.is_empty() {
             let (component, tail) = split_component(rest);
@@ -400,14 +509,17 @@ impl Walk<'_> {
                     // directory rather than comparing byte lengths (so a
                     // sibling like `/jailed` or an ancestor like `/etc` outside
                     // `/jail` still climbs cleanly, while `/jail` itself stops).
-                    if !step_dotdot(&mut out, floor, self.scope.beneath) {
+                    if !step_dotdot(out, floor, self.scope.beneath) {
                         // At or outside the starting directory: `RESOLVE_BENEATH`
                         // is refused here rather than absorbed, even when a later
                         // component would come back in.
                         return Err(self.refuse(EXDEV));
                     }
+                    if cached_mount.as_ref().is_some_and(|c| out.len() < c.prefix_len) {
+                        cached_mount = None;
+                    }
                     // Out of a mount's root is onto the one it is mounted on.
-                    self.same_mount(&out)?;
+                    self.same_mount(out, &mut cached_mount)?;
                     continue;
                 }
                 _ => {}
@@ -425,7 +537,7 @@ impl Walk<'_> {
             // Stepping onto a mount point is a crossing whether or not the
             // name is then followed: `openat2("/", "proc", O_PATH, NO_XDEV)`
             // is `EXDEV`.
-            self.same_mount(&out)?;
+            self.same_mount(out, &mut cached_mount)?;
 
             // The last component is only followed when asked; everything before
             // it always is, because a path continues through it. A trailing
@@ -454,7 +566,7 @@ impl Walk<'_> {
             // A mount that cannot answer — no `stat` operation, or a name that
             // is not there — falls through to what this did before, so nothing
             // that depended on the old order changes.
-            let comp = inspect_component(&out)?;
+            let comp = inspect_component(out, &mut cached_mount)?;
             let answer = comp.answer;
             let link = comp.link;
             let component_stat = answer.as_ref().and_then(|a| a.as_ref().ok()).copied();
@@ -475,7 +587,7 @@ impl Walk<'_> {
                     if !is_last || trailing_slash {
                         return Err(ENOTDIR);
                     }
-                    return Ok(Pass::Done(out, Some(file), None));
+                    return Ok(Pass::Done(out_buf, Some(file), None));
                 }
                 Some(Link::Text { target, magic, in_memory }) => {
                     let absolute = target.first() == Some(&b'/');
@@ -577,7 +689,7 @@ impl Walk<'_> {
                                 if st.mode & S_IFMT != S_IFDIR {
                                     return Err(ENOTDIR);
                                 }
-                                access(&out, &st, ffi::AC_X as c_int)?;
+                                access(out, &st, ffi::AC_X as c_int)?;
                             }
                             // **A name the path continues through has to be
                             // there.** This carried on, and the `..` after it
@@ -590,14 +702,14 @@ impl Walk<'_> {
                             // not exist is not an error here — the caller may
                             // be creating it — and check_traversable says so
                             // too.
-                            (None, _) => check_traversable(&out)?,
+                            (None, _) => check_traversable(out)?,
                         }
                     }
                 }
             }
         }
 
-        Ok(Pass::Done(out, None, last_stat))
+        Ok(Pass::Done(out_buf, None, last_stat))
     }
 }
 
@@ -631,9 +743,11 @@ struct ComponentInfo {
 }
 
 /// Stat `path` (without following symlinks) and, if it is a symlink or `stat`
-/// could not decide, read the link target — all within a single mount lookup.
-fn inspect_component(path: &[u8]) -> Result<ComponentInfo> {
-    with_mount(path, |mount, trimmed| {
+/// could not decide, read the link target — reusing `cached` when the path
+/// stays on the same mount with no deeper submounts.
+fn inspect_component(path: &[u8], cached: &mut Option<CachedMount>) -> Result<ComponentInfo> {
+    let (mount, trim) = CachedMount::lookup(cached, path);
+    with_trimmed(&path[trim..], |trimmed| {
         let Some(fs) = mount.fs else {
             return Ok(ComponentInfo { answer: None, link: None, full: false, is_mount_root: false });
         };
@@ -831,28 +945,33 @@ thread_local! {
     /// allocation and zeroing on every symlink lookup.
     static READLINK_SCRATCH: std::cell::Cell<Option<Box<[u8; MAX_PATH]>>> =
         const { std::cell::Cell::new(None) };
+    /// Reusable per-thread output buffer for [`Walk::pass`] / [`Resolved::path`].
+    static PATH_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-/// Find the mount `path` falls in, run `f` against it and the path trimmed to
-/// be relative to it, and release the mount however `f` ends.
-fn with_mount<T>(path: &[u8], f: impl FnOnce(&ffi::mount, &CStr) -> Result<T>) -> Result<T> {
-    let (mount, trim) = fs_mounttable::find_mount_for_bytes(path);
-    let rel = &path[trim..];
-    // Most mount-relative paths fit in 256 bytes, avoiding a heap allocation
-    // and memmove on every path component.
+/// Build a NUL-terminated `CStr` for `rel` on the stack when it fits in 256
+/// bytes, falling back to the heap for deeper paths.
+fn with_trimmed<T>(rel: &[u8], f: impl FnOnce(&CStr) -> Result<T>) -> Result<T> {
     let mut stack = [0u8; 256];
     if rel.len() < stack.len() {
         stack[..rel.len()].copy_from_slice(rel);
         stack[rel.len()] = 0;
         let trimmed =
             CStr::from_bytes_until_nul(&stack[..=rel.len()]).expect("NUL written at rel.len()");
-        return f(&mount, trimmed);
+        return f(trimmed);
     }
     let mut heap = Vec::with_capacity(rel.len() + 1);
     heap.extend_from_slice(rel);
     heap.push(0);
     let trimmed = CStr::from_bytes_until_nul(&heap).expect("NUL written at end");
-    f(&mount, trimmed)
+    f(trimmed)
+}
+
+/// Find the mount `path` falls in, run `f` against it and the path trimmed to
+/// be relative to it, and release the mount however `f` ends.
+fn with_mount<T>(path: &[u8], f: impl FnOnce(&ffi::mount, &CStr) -> Result<T>) -> Result<T> {
+    let (mount, trim) = fs_mounttable::find_mount_for_bytes(path);
+    with_trimmed(&path[trim..], |trimmed| f(&mount, trimmed))
 }
 
 /// Apply one `..` component to `out` with floor prefix `floor`. Returns `false`

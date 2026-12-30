@@ -255,6 +255,9 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
     let set = find(id, want)?;
     let (caller, euid, _) = creds();
     let mut s = set.state.lock();
+    if s.removed {
+        return Err(Errno::EIDRM);
+    }
     let nsems = s.sems.len();
 
     match cmd {
@@ -278,6 +281,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
         }
         GETALL => {
             let bytes: Vec<u8> = s.sems.iter().flat_map(|x| x.value.to_le_bytes()).collect();
+            drop(s);
             if GuestMem.write(arg, &bytes) != 0 {
                 Err(Errno::EFAULT)
             } else {
@@ -285,6 +289,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
             }
         }
         SETALL => {
+            drop(s);
             let mut bytes = vec![0u8; nsems * 2];
             if GuestMem.read(arg, &mut bytes) != 0 {
                 return Err(Errno::EFAULT);
@@ -296,6 +301,10 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
             for &c in bytes.as_chunks::<2>().0 {
                 vals.push(plan::check_value(u16::from_le_bytes(c) as i64)?);
             }
+            let mut s = set.state.lock();
+            if s.removed {
+                return Err(Errno::EIDRM);
+            }
             let pid = taskview::current_tgid();
             for (sem, v) in s.sems.iter_mut().zip(vals) {
                 sem.value = v;
@@ -303,11 +312,13 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
             }
             undo::forget_undos_of(id, None);
             s.ctime = now();
+            drop(s);
             set.state.notify(CHANGED);
             Ok(0)
         }
         sysvipc::IPC_STAT => {
             let buf = semid_ds(&s);
+            drop(s);
             if GuestMem.write(arg, &buf) != 0 {
                 Err(Errno::EFAULT)
             } else {
@@ -316,6 +327,7 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
         }
         sysvipc::IPC_SET => {
             may_control(&s.perm, caller.sys_admin, euid)?;
+            drop(s);
             let mut buf = [0u8; SEMID_DS_LEN];
             if GuestMem.read(arg, &mut buf) != 0 {
                 return Err(Errno::EFAULT);
@@ -323,6 +335,11 @@ pub fn sys_semctl(id: i32, num: c_int, cmd: c_int, arg: u64) -> Result<i64, Errn
             let Some((uid, gid, mode)) = sysvipc::read_perm_update(&buf) else {
                 return Err(Errno::EFAULT);
             };
+            let mut s = set.state.lock();
+            if s.removed {
+                return Err(Errno::EIDRM);
+            }
+            may_control(&s.perm, caller.sys_admin, euid)?;
             s.perm.uid = uid;
             s.perm.gid = gid;
             s.perm.mode = mode;

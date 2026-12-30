@@ -132,33 +132,42 @@ slow! {
     }
 }
 
-/// `CRC32{B,H,W,X}` and `CRC32C{B,H,W,X}`.
-///
-/// Operand word: `rd | rn << 8 | rm << 16 | size_log2 << 24 | castagnoli << 26`,
-/// where `size_log2` is 0..=3 (1, 2, 4 or 8 bytes). Register 31 reads as zero
-/// (`WZR`/`XZR`) and drops writes.
-///
-/// # Safety
-/// The `slow_call` gadget's: `cpu` is the running frame's, and nothing else
-/// holds a reference to its general-purpose registers.
-pub unsafe extern "C" fn slow_crc32(
-    cpu: *mut cpu_state,
-    _tlb: *mut tlb,
-    _addr: u64,
-    arg: u64,
-) -> c_int {
-    // SAFETY: the caller's contract. Only `regs` is borrowed.
-    let regs = unsafe { &mut (*cpu).regs };
-    let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
-    let bytes = 1usize << ((arg >> 24) & 3);
-    let castagnoli = (arg >> 26) & 1 != 0;
-    let acc = if n == 31 { 0 } else { regs[n] as u32 };
-    let val = if m == 31 { 0 } else { regs[m] };
-    let out = crc32::update(acc, val, bytes, castagnoli);
-    if d != 31 {
-        regs[d] = u64::from(out);
-    }
-    SLOW_OK
+/// Specialized `CRC32{B,H,W,X}` and `CRC32C{B,H,W,X}` handlers: avoid runtime
+/// width/polynomial dispatch on every CRC instruction.
+macro_rules! slow_crc {
+    ($($name:ident => ($bytes:expr, $castagnoli:expr);)*) => {$(
+        /// # Safety
+        /// The `slow_call` gadget's: `cpu` is the running frame's, and nothing
+        /// else holds a reference to its general-purpose registers.
+        pub unsafe extern "C" fn $name(
+            cpu: *mut cpu_state,
+            _tlb: *mut tlb,
+            _addr: u64,
+            arg: u64,
+        ) -> c_int {
+            // SAFETY: the caller's contract. Only `regs` is borrowed.
+            let regs = unsafe { &mut (*cpu).regs };
+            let (d, n, m) = (field(arg, 0), field(arg, 8), field(arg, 16));
+            let acc = if n == 31 { 0 } else { regs[n] as u32 };
+            let val = if m == 31 { 0 } else { regs[m] };
+            let out = crc32::update(acc, val, $bytes, $castagnoli);
+            if d != 31 {
+                regs[d] = u64::from(out);
+            }
+            SLOW_OK
+        }
+    )*};
+}
+
+slow_crc! {
+    slow_crc32b  => (1, false);
+    slow_crc32h  => (2, false);
+    slow_crc32w  => (4, false);
+    slow_crc32x  => (8, false);
+    slow_crc32cb => (1, true);
+    slow_crc32ch => (2, true);
+    slow_crc32cw => (4, true);
+    slow_crc32cx => (8, true);
 }
 
 /// The table lookups: operand `rd | rn << 8 | rm << 16 | len << 24 | q << 28`.

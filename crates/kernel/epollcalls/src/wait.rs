@@ -135,12 +135,9 @@ pub(super) fn epoll_wait(
     let max_events = max_events.min(EPOLL_MAX_EVENTS);
     let mut events = Ready::new(max_events as usize)?;
 
-    let deadline_ns = timeout.map(|t| {
-        now_ns().saturating_add(u64::try_from(t.as_nanos()).unwrap_or(u64::MAX))
-    });
-
-    // Asked once without waiting first, so a set that is already ready costs
-    // no host round trip and no blocking flag.
+    // Asked once without waiting first, so a set that is already ready or a
+    // zero-timeout poll costs no host clock read, no wait round trip, and no
+    // blocking flag.
     let res = fs_poll::epoll_copy_ready(state, events.slots(), Duration::ZERO);
     if res < 0 {
         return Err(Errno::from_negative_or_eio(res));
@@ -148,6 +145,13 @@ pub(super) fn epoll_wait(
     if res > 0 {
         return report(events_addr, &events, res);
     }
+    if timeout == Some(Duration::ZERO) {
+        return Ok(0);
+    }
+
+    let deadline_ns = timeout.map(|t| {
+        now_ns().saturating_add(u64::try_from(t.as_nanos()).unwrap_or(u64::MAX))
+    });
 
     loop {
         // The deadline **before** the signal, which is Linux's `ep_poll` order:

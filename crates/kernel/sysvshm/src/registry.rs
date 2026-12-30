@@ -29,6 +29,10 @@ pub(super) struct Segment {
     pub(super) ctime: i64,
     /// `IPC_RMID` while attached: destroyed when the last attach goes.
     pub(super) marked: bool,
+    /// In-flight `shmat` calls between permission check and `share::map`
+    /// completion; prevents concurrent `IPC_RMID` from removing the slot while
+    /// an attach is being mapped.
+    pub(super) attaching: u32,
 }
 
 #[derive(Default)]
@@ -151,7 +155,7 @@ pub(super) fn segment_unmapped(fd: &taskview::ffi::fd) {
         let mut r = reg.lock().unwrap_or_else(|e| e.into_inner());
         match r.by_fd(fd) {
             Some(i)
-                if r.slots[i].as_ref().is_some_and(|s| s.marked)
+                if r.slots[i].as_ref().is_some_and(|s| s.marked && s.attaching == 0)
                     && memfdcalls::shared_mappings(fd) == Some(0) =>
             {
                 r.remove(i)

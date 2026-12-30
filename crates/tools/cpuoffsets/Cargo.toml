@@ -14,5 +14,6 @@ name = "cpuoffsets"
 path = "src/main.rs"
 
 [dependencies]
-# `struct cpu_state`, whose layout this publishes. Rust's since 2026-09-08.
-kernel-taskview = { path = "../../kernel/taskview" }
+# `struct cpu_state`, `tlb`, `mmu`, and `fiber_block` live in layer-1 `emu-abi`,
+# so `asbestos-gadgets`'s build script never waits on kernel crates or rusqlite.
+emu-abi = { path = "../../emu/abi" }

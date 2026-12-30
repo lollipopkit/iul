@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::ffi::c_int;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 /// The wake channel for one transient poll set.
 ///
@@ -278,7 +278,7 @@ impl Watchers {
     }
 
     /// Remove one registration of `waiter`. A descriptor named twice in one
-    /// `poll()` is registered once — `crates/fs/pollindex` merges those — but a
+    /// `poll()` is registered once — `crates/kernel/pollcalls`'s `merge` folds those — but a
     /// descriptor may legitimately appear in two sets on two threads, so this
     /// removes one entry rather than all of them.
     pub fn remove_waiter(&self, waiter: &Arc<Waiter>) {
@@ -345,6 +345,10 @@ impl Watchers {
         if self.active.load(Ordering::Relaxed) == 0 {
             return;
         }
+        self.notify_locked(events);
+    }
+
+    fn notify_locked(&self, events: u32) {
         let inner = self.lock();
         for waiter in inner.waiters.iter() {
             waiter.notify();
@@ -458,27 +462,38 @@ impl Locked<'_> {
 
 /// A set of descriptions that are woken together.
 ///
-/// A terminal has one: every descriptor open on it becomes readable at the same
-/// moment, and until this existed the terminal kept a list of `struct fd *` and
-/// a lock of its own to walk it. Holding the descriptions' reverse edges
-/// instead means the walk needs no descriptor pointers and no descriptor lock,
-/// and a description that closes while the walk is running is not a problem —
-/// each entry is a strong reference to a list that outlives its description.
+/// A terminal has one and a pipe has one per direction: holding the
+/// descriptions' reverse edges means the walk needs no descriptor pointers and
+/// no descriptor lock, and a description that closes while the walk is running
+/// is not a problem — each entry is a strong reference to a list that outlives
+/// its description.
+///
+/// Uses an [`RwLock`] so concurrent notifications never serialize, and notifies
+/// active members directly under the read guard with zero `Arc` clones or
+/// allocations (strict leaf order: `WakeSet -> Watchers::inner`; neither
+/// [`WakeSet::add`] nor [`WakeSet::remove`] is ever called from a watcher
+/// callback).
 #[derive(Default)]
 pub struct WakeSet {
-    members: Mutex<Vec<Arc<Watchers>>>,
+    members: RwLock<Vec<Arc<Watchers>>>,
 }
 
 impl WakeSet {
-    fn lock(&self) -> MutexGuard<'_, Vec<Arc<Watchers>>> {
+    fn read(&self) -> RwLockReadGuard<'_, Vec<Arc<Watchers>>> {
         self.members
-            .lock()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Vec<Arc<Watchers>>> {
+        self.members
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// False only if the set could not grow.
     pub fn add(&self, watchers: &Arc<Watchers>) -> bool {
-        let mut members = self.lock();
+        let mut members = self.write();
         if members.try_reserve(1).is_err() {
             return false;
         }
@@ -489,7 +504,7 @@ impl WakeSet {
     /// Remove one membership. One description may be in the set once per open,
     /// so this removes one entry rather than all of them.
     pub fn remove(&self, watchers: &Arc<Watchers>) {
-        let mut members = self.lock();
+        let mut members = self.write();
         if let Some(index) = members
             .iter()
             .position(|other| Arc::ptr_eq(other, watchers))
@@ -498,21 +513,28 @@ impl WakeSet {
         }
     }
 
-    /// Wake every description in the set.
+    /// Wake every active description in the set.
     ///
-    /// The members are taken out from under this set's mutex before any of
-    /// them is notified: notifying reaches a watcher's own state, and holding
-    /// two locks here would put this set into an order it does not otherwise
-    /// appear in. The clones are the point of the `Arc`s.
+    /// Unpolled descriptions (`active == 0`) are skipped without touching their
+    /// watcher mutexes; active descriptions are notified directly under the
+    /// read guard with zero `Arc` clones or heap allocations.
     pub fn notify(&self, events: u32) {
-        let members: Vec<Arc<Watchers>> = self.lock().clone();
-        for watchers in members {
-            watchers.notify(events);
+        let members = self.read();
+        if members.is_empty() {
+            return;
+        }
+        // One SeqCst fence covers every member's `active` load, pairing
+        // with `add_waiter`/`watchers_locked`/`commit`.
+        fence(Ordering::SeqCst);
+        for watchers in members.iter() {
+            if watchers.active.load(Ordering::Relaxed) != 0 {
+                watchers.notify_locked(events);
+            }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.read().len()
     }
 
     pub fn is_empty(&self) -> bool {

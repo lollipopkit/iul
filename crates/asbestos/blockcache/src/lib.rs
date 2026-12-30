@@ -118,6 +118,9 @@ pub struct Asbestos {
     /// enough: a compile holds the cache lock from before it reads the first
     /// instruction until the block is indexed. Written by [`Asbestos::compiling`].
     compiling: AtomicU64,
+    /// Last `offloadsym::bind_generation()` observed by this address space, so
+    /// late symbol bindings invalidate previously chained blocks.
+    pub offload_bind_gen: AtomicU32,
 }
 
 /// No page: a page number is an address without its low twelve bits.
@@ -157,6 +160,7 @@ impl Asbestos {
             has_jetsam,
             occupied,
             compiling: AtomicU64::new(NOT_COMPILING),
+            offload_bind_gen: AtomicU32::new(0),
         }))
         .cast()
     }

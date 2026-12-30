@@ -113,6 +113,42 @@ pub(crate) fn tst_reg_bcond(g: &mut Gen, wide: bool, first: u64, second: u64) ->
     branch(g, g.ip(), |i| table[i], &[slot::ops(first, second, 0, 0)])
 }
 
+/// Decode `CSET Rd, <cond>` (`CSINC Rd, XZR, XZR, inv(cond)`), returning
+/// `(rd, cset_cond)` where `cset_cond < 14` and `rd != 31`.
+fn decode_cset(insn: u32) -> Option<(u32, u32)> {
+    if insn & 0x7fff_0fe0 != 0x1a9f_07e0 {
+        return None;
+    }
+    let cond = (insn >> 12) & 0xf;
+    let rd = insn & 0x1f;
+    (cond < 14 && rd != 31).then_some((rd, cond ^ 1))
+}
+
+/// `CMP Xn/Wn, #imm` (or `CMN` with non-zero immediate) followed by `CSET Rd, <cond>`.
+pub(crate) fn cmp_imm_cset(g: &mut Gen, wide: bool, rn: u32, imm: i64) -> bool {
+    let Ok(imm) = i16::try_from(imm) else {
+        return false;
+    };
+    let Some((rd, cset_cond)) = g.peek().and_then(decode_cset) else {
+        return false;
+    };
+    let table = if wide { &FUSED_CMP_IMM_CSET } else { &FUSED_CMP32_IMM_CSET };
+    g.op(table[cset_cond as usize], slot::base(rn), 0, slot::dest(rd), imm as u16);
+    g.consume(1);
+    true
+}
+
+/// `CMP Xn/Wn, Xm/Wm` followed by `CSET Rd, <cond>`.
+pub(crate) fn cmp_reg_cset(g: &mut Gen, wide: bool, first: u64, second: u64) -> bool {
+    let Some((rd, cset_cond)) = g.peek().and_then(decode_cset) else {
+        return false;
+    };
+    let table = if wide { &FUSED_CMP_REG_CSET } else { &FUSED_CMP32_REG_CSET };
+    g.op(table[cset_cond as usize], first, second, slot::dest(rd), 0);
+    g.consume(1);
+    true
+}
+
 /// `ADD`/`SUB Xd/Wd, Xn/Wn, #imm` (`S=0`, `Rd != 31`) followed by `CBZ`/`CBNZ Xd/Wd`.
 pub(crate) fn add_imm_cbz(g: &mut Gen, wide: bool, rd: u32, rn: u32, imm: i64) -> Option<i32> {
     let imm = i16::try_from(imm).ok()? as u16;
@@ -281,6 +317,33 @@ mod tests {
         assert_eq!(ip, 0x1004);
         // Non-complementary shifts (#12 + #19 != 32) must NOT fuse.
         let (ip, _) = decode_two(&[0x4f2c_5420, 0x6f2d_4420]);
+        assert_eq!(ip, 0x1004);
+    }
+
+    #[test]
+    fn cmp_imm_and_reg_fuse_with_cset() {
+        let decode_step = |insns: &[u32]| {
+            let page = crate::harness::page(0x1000, insns);
+            let mut b = crate::Builder::start(0x1000, &page);
+            assert_eq!(crate::step::gen_step(&mut b), crate::DECODED);
+            (b.ip(), b.code().to_vec())
+        };
+        // cmp x1, #5 (0xf100_143f) + cset w0, eq (csinc w0, wzr, wzr, ne = 0x1a9f_17e0)
+        let (ip, code) = decode_step(&[0xf100_143f, 0x1a9f_17e0]);
+        assert_eq!(ip, 0x1008);
+        assert_eq!(code[0], gadget_fused_cmp_imm_cset_eq as *const () as usize as u64);
+
+        // cmp w1, w2 (0x6b02_003f) + cset x3, lt (csinc x3, xzr, xzr, ge = 0x9a9f_a7e3)
+        let (ip, code) = decode_step(&[0x6b02_003f, 0x9a9f_a7e3]);
+        assert_eq!(ip, 0x1008);
+        assert_eq!(code[0], gadget_fused_cmp32_reg_cset_lt as *const () as usize as u64);
+
+        // cmn x1, #0 (0xb100_003f) must NOT fuse.
+        let (ip, _) = decode_step(&[0xb100_003f, 0x1a9f_17e0]);
+        assert_eq!(ip, 0x1004);
+
+        // subs x4, x1, #5 (rd != 31) must NOT fuse.
+        let (ip, _) = decode_step(&[0xf100_1424, 0x1a9f_17e0]);
         assert_eq!(ip, 0x1004);
     }
 }

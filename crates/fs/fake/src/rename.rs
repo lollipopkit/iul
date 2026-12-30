@@ -149,8 +149,45 @@ pub fn fakefs_rs_rename(mount: &ffi::mount,
         }
         return 0;
     }
+    // Two table-bind names can be hard links to the same host file while only
+    // `dst` has a metadata row (`inode == 0`, `over != 0`). Host `rename` is a
+    // no-op for hard links, so preserve `dst`'s metadata row instead of
+    // deleting it.
+    if via_bind
+        && !exchange
+        && inode == 0
+        && over != 0
+        && let (Some(a), Some(b)) = (src_info.host_path.as_deref(), dst_info.host_path.as_deref())
+        && let (Ok(sa), Ok(sb)) = (rustix::fs::lstat(a), rustix::fs::lstat(b))
+        && (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+        && (a == b || (sa.st_mode as u32 & libc::S_IFMT as u32 != libc::S_IFDIR as u32 && sa.st_nlink > 1))
+    {
+        tx.rollback();
+        if flags & ffi::RENAME_NOREPLACE_ != 0 {
+            return guest_errno::c_int_::EEXIST;
+        }
+        return 0;
+    }
     let written = if exchange {
         tx.exchange(src_c.to_bytes(), dst_c.to_bytes())
+    } else if via_bind && inode == 0 {
+        // `src` is a bind-mounted host file without a meta.db row yet. If `dst`
+        // has a row (`over != 0`), remove it so `dst` does not keep stale
+        // metadata from the overwritten entry and `inode_check_orphaned` can
+        // reclaim `over`.
+        if over != 0 {
+            let is_dir = tx
+                .path_stat(dst_c.to_bytes())
+                .is_some_and(|(row, _)| row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32);
+            if is_dir {
+                tx.delete_tree(dst_c.to_bytes());
+            } else {
+                tx.unlink(dst_c.to_bytes());
+            }
+            tx.sound()
+        } else {
+            true
+        }
     } else {
         tx.rename(src_c.to_bytes(), dst_c.to_bytes())
     };

@@ -32,7 +32,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 use std::ffi::c_int;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -219,22 +219,18 @@ fn next_byte_until(
         }
         if let Some(wake) = wake_read {
             let mut pfds = [
-                libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                rustix::event::PollFd::new(&input, rustix::event::PollFlags::IN),
+                rustix::event::PollFd::new(&wake, rustix::event::PollFlags::IN),
             ];
-            // SAFETY: two live `pollfd` entries on the stack.
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error().raw_os_error();
-                if err == Some(libc::EINTR) {
-                    continue;
-                }
+            match rustix::event::poll(&mut pfds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return None,
+            }
+            if !pfds[1].revents().is_empty() || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 return None;
             }
-            if pfds[1].revents != 0 || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                return None;
-            }
-            if pfds[0].revents == 0 {
+            if pfds[0].revents().is_empty() {
                 continue;
             }
         }
@@ -244,9 +240,8 @@ fn next_byte_until(
             // Whoever started the emulator has it non-blocking.
             Err(rustix::io::Errno::AGAIN) => {
                 if wake_read.is_none() {
-                    let mut ready = libc::pollfd { fd: input.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    // SAFETY: one `pollfd`, which is live for the call.
-                    unsafe { libc::poll(&mut ready, 1, -1) };
+                    let mut ready = [rustix::event::PollFd::new(&input, rustix::event::PollFlags::IN)];
+                    let _ = rustix::event::poll(&mut ready, None);
                 }
             }
             end => {

@@ -69,6 +69,11 @@ pub fn raised(host: c_int) -> c_int {
     err_map(host)
 }
 
+/// [`raised`], returning a typed [`guest_errno::Errno`].
+pub fn raised_errno(host: c_int) -> guest_errno::Errno {
+    guest_errno::Errno::from_negative_or_eio(raised(host))
+}
+
 /// The `SIGPIPE` a write that answered `EPIPE` owes the calling thread, unless
 /// the call asked for none (a [`NoSigpipe`] is alive on this thread).
 ///

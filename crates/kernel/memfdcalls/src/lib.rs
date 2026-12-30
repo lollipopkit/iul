@@ -121,11 +121,12 @@ struct Memfd {
     /// concurrent appenders never observe the same EOF offset and overwrite
     /// each other. Lock order: `Open::turn` -> `Memfd::append_lock`.
     append_lock: Mutex<()>,
-    /// Serialises `memfd_mmap` (checking seals + mapping + updating
-    /// `writable_maps`) against `memfd_add_seals`, preventing a concurrent
-    /// `F_SEAL_WRITE` from racing with an in-flight writable shared mapping.
-    /// Leaf lock: acquired only around in-memory checks and host `mmap`.
-    seal_lock: Mutex<()>,
+    /// Serialises `memfd_add_seals` and size-changing `memfd_fsetattr` (write
+    /// lock) against `memfd_mmap`, `memfd_write`/`memfd_pwrite`, and
+    /// mode/owner `memfd_fsetattr` (read lock), matching Linux's `inode_lock`
+    /// serialization of sealing and size mutations.
+    /// Leaf lock: acquired only around in-memory checks and host file/mmap calls.
+    seal_lock: std::sync::RwLock<()>,
     /// The owner: the creator's fs ids, or what `fchown` set since. Kept
     /// here rather than on the host file, whose owner a host user cannot
     /// change and which is the host's user anyway.
@@ -258,6 +259,15 @@ impl ffi::FsOps for MemfdFs {
     fn fsetattr(&self, fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         callbacks::memfd_fsetattr(fd, attr)
     }
+    fn futime(
+        &self,
+        fd: &ffi::fd,
+        atime: Option<ffi::timespec>,
+        mtime: Option<ffi::timespec>,
+        _touch: bool,
+    ) -> Option<c_int> {
+        realfs::realfs_futime(fd, atime, mtime)
+    }
     fn getpath(&self, fd: &ffi::fd, buf: &mut [u8]) -> c_int {
         callbacks::memfd_getpath(fd, buf)
     }
@@ -342,7 +352,7 @@ fn make(
         on_unmapped,
         owner,
         append_lock: Mutex::new(()),
-        seal_lock: Mutex::new(()),
+        seal_lock: std::sync::RwLock::new(()),
         uid: AtomicU32::new(uid),
         gid: AtomicU32::new(gid),
         shared_maps: AtomicU32::new(0),
@@ -458,10 +468,10 @@ pub fn memfd_add_seals(fd: &ffi::fd, seals: c_uint) -> Result<(), Errno> {
     if fd.flags() & ffi::O_ACCMODE_ == 0 {
         return Err(Errno::EPERM);
     }
+    let _guard = m.seal_lock.write().unwrap_or_else(|e| e.into_inner());
     let executable = callbacks::mode_of(fd)
         .map(|m| m & 0o111 != 0)
         .unwrap_or(false);
-    let _guard = m.seal_lock.lock().unwrap_or_else(|e| e.into_inner());
     let cur = m.seals.load(Ordering::Acquire);
     let new = add_seals(cur, seals, executable, m.writable_maps.load(Ordering::Acquire))?;
     m.seals.store(new, Ordering::Release);

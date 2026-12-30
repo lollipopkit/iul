@@ -43,8 +43,9 @@ fn map_readlink(entry: &mut ffi::proc_entry, buf: &mut [u8]) -> c_int {
     crate::pidentry::path_of(mapped(entry), buf)
 }
 
-/// `proc_map_files_get_link`. A file with a path is followed by it, as
-/// `fd/<n>` is; one without (a `memfd`) is the mapping's own.
+/// `proc_map_files_get_link`. A file with a live reachable path is followed by
+/// it, as `fd/<n>` is; nameless or unlinked mappings (such as `memfd`,
+/// `O_TMPFILE`, or unlinked `tmpfs` files) reopen the mapped descriptor directly.
 fn map_magic(entry: &mut ffi::proc_entry) -> Result<Option<ffi::FdOwned>, c_int> {
     if !(taskview::capable(taskview::caps::CAP_SYS_ADMIN) || taskview::capable(taskview::caps::CAP_CHECKPOINT_RESTORE)) {
         return Err(EPERM);
@@ -52,8 +53,16 @@ fn map_magic(entry: &mut ffi::proc_entry) -> Result<Option<ffi::FdOwned>, c_int>
     let Some(fd) = mapped(entry) else {
         return Ok(None);
     };
-    let mut buf = vec![0u8; ffi::MAX_PATH as usize];
-    Ok((fs_generic::generic_getpath(&fd, &mut buf) >= 0 && buf[0] != b'/').then_some(fd))
+    if fd.unnamed.is_some() {
+        return Ok(Some(fd));
+    }
+    let mut buf = vec![0u8; ffi::MAX_PATH as usize + 1];
+    if fs_generic::generic_getpath(&fd, &mut buf) < 0 {
+        return Ok(None);
+    }
+    let itself = buf[0] != b'/'
+        || (fd.ops.is_some_and(|ops| ops.reopens_nameless()) && !crate::pidentry::leads_to(&fd));
+    Ok(itself.then_some(fd))
 }
 
 const fn link(mode: u32) -> ffi::proc_dir_entry {

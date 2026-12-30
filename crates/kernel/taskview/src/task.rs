@@ -666,4 +666,13 @@ impl task {
         crate::task_types::current::refresh_current_nsproxy(ns);
         drop(old);
     }
+
+    /// Replace this task's `nsproxy` with [`NsProxy::left`] and return the old
+    /// handle so the caller can drop it outside `pids_lock`.
+    pub fn detach_nsproxy(&self) -> std::sync::Arc<kernel_nsproxy::NsProxy> {
+        std::mem::replace(
+            &mut *locks::locked!(&self.nsproxy),
+            kernel_nsproxy::NsProxy::left(),
+        )
+    }
 }

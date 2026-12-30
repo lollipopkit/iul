@@ -196,6 +196,7 @@ pub fn sys_shmget(key: c_int, size: u64, flags: c_int) -> Result<c_int, Errno> {
         dtime: 0,
         ctime: t,
         marked: false,
+        attaching: 0,
     });
     if key != ipc::PRIVATE {
         r.by_key.insert(key, index);

@@ -41,6 +41,31 @@ unsafe fn mem_read_unlock(mem: &ffi::mem) {
     unsafe { locks::wrlock::read_unlock(&mem.lock) };
 }
 
+/// Take the read lock over `mem` without a scoped guard.
+///
+/// Used only by `taskcalls::without_run_loop_mem_read` to restore an outer
+/// `ReadGuard`'s lock after temporarily releasing it for a re-entrant
+/// `prebuilt_call` interrupt.
+///
+/// # Safety
+/// `mem` is live and non-null, and this thread does not currently hold `mem`'s lock.
+pub unsafe fn read_lock_raw(mem: *mut ffi::mem) {
+    // SAFETY: the caller's contract.
+    mem_read_lock(unsafe { &*mem });
+}
+
+/// Release the read lock over `mem` without dropping a guard.
+///
+/// Used only by `taskcalls::without_run_loop_mem_read` to temporarily suspend
+/// an outer `ReadGuard`'s lock around a re-entrant `prebuilt_call` interrupt.
+///
+/// # Safety
+/// `mem` is live and non-null, and this thread currently holds `mem`'s read lock.
+pub unsafe fn read_unlock_raw(mem: *mut ffi::mem) {
+    // SAFETY: the caller's contract.
+    unsafe { mem_read_unlock(&*mem) };
+}
+
 /// Take the address space's write lock.
 fn mem_write_lock(mem: &ffi::mem) {
     locks::write_wrlock!(&mem.lock);

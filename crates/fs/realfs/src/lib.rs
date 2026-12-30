@@ -41,7 +41,8 @@ mod ops;
 pub use ops::{
     host_ftruncate, host_truncate_path, rename_flags, unlinked_host_file, realfs_flock, realfs_fsetattr, realfs_fsync, realfs_link, realfs_mkdir,
     realfs_mknod, realfs_mount, realfs_rename, realfs_rmdir, realfs_setattr, realfs_setflags,
-    realfs_symlink, realfs_unlink, realfs_utime,
+    realfs_futime, realfs_mknod_host, realfs_symlink, realfs_unlink, realfs_utime,
+    realfs_utime_host,
 };
 mod mountpath;
 pub mod stat;
@@ -357,6 +358,15 @@ impl ffi::FsOps for Realfs {
         follow_links: bool,
     ) -> c_int {
         realfs_utime(mount, path, atime, mtime, follow_links)
+    }
+    fn futime(
+        &self,
+        fd: &ffi::fd,
+        atime: Option<ffi::timespec>,
+        mtime: Option<ffi::timespec>,
+        _touch: bool,
+    ) -> Option<c_int> {
+        realfs_futime(fd, atime, mtime)
     }
     fn getpath(&self, fd: &ffi::fd, buf: &mut [u8]) -> c_int {
         realfs_getpath(fd, buf)

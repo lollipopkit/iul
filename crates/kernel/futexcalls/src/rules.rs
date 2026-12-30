@@ -33,6 +33,11 @@ pub(super) fn decode_wake_op(val3: u32) -> Result<WakeOp, i64> {
 
     let shift = op & guestmem::op::OPARG_SHIFT != 0;
     op &= !guestmem::op::OPARG_SHIFT;
+    // Linux rejects invalid `op > XOR` before touching `*uaddr2`, while an
+    // invalid `cmp` is rejected in `wake_op_compare` after the atomic op.
+    if op > guestmem::op::XOR {
+        return Err(ENOSYS);
+    }
     let oparg = if shift {
         // **Masked to five bits, not refused.** This answered `EINVAL` above 31
         // on the reasoning that a shift an `int` cannot take is not a shift;
