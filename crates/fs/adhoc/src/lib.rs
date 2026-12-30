@@ -134,9 +134,10 @@ impl Kind {
     /// descriptor on any other filesystem, and a separate `is_adhoc_fd`
     /// existed to ask the question this one now answers.
     pub fn of(fd: &ffi::fd) -> Option<Kind> {
+        let mount = fd.mount()?;
         [Kind::Anon, Kind::Pipe, Kind::Socket, Kind::Ns]
             .into_iter()
-            .find(|k| std::ptr::eq(fd.mount, k.filesystem().as_ptr()))
+            .find(|k| std::ptr::eq(mount, k.filesystem().as_ptr()))
     }
 }
 

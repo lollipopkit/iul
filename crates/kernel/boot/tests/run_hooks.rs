@@ -50,5 +50,5 @@ fn becoming_the_first_process_installs_the_hooks_no_cargo_edge_can_carry() {
         "IUL_WX_STATS clears"
     );
     // And what a host that is short of memory is given, which it is not in a test.
-    assert!(util_mempressure::installed());
+    assert!(kernel_boot::mempressure_installed());
 }

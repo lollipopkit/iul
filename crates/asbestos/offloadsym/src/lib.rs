@@ -48,7 +48,7 @@
 
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use util_appendonly::AppendOnly;
 
 #[allow(non_upper_case_globals, non_camel_case_types, dead_code)]
@@ -106,6 +106,11 @@ struct Target {
 /// `util_appendonly`, which replaced a `static mut` array, a published count
 /// and a registration `Mutex` written out here by hand.
 static TABLE: AppendOnly<Target, MAX> = AppendOnly::new();
+
+/// Incremented whenever a symbol target receives a non-zero guest address
+/// (either via `addr_hint` or `native_offload_bind_symbol`), so the dispatch
+/// loop can unchain previously compiled blocks covering late-bound symbols.
+static BIND_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// A C string as a `&str`, returning `None` if null or not valid UTF-8.
 ///
@@ -302,7 +307,11 @@ fn add(
         addr: AtomicU64::new(addr),
         hits: AtomicU64::new(0),
     };
-    TABLE.push(target).map_or(-1, |id| id as c_int)
+    let id = TABLE.push(target).map_or(-1, |id| id as c_int);
+    if id >= 0 && addr != 0 {
+        BIND_GEN.fetch_add(1, Ordering::Release);
+    }
+    id
 }
 
 /// Bind every unbound registration of `symbol` to `addr`, and answer how many
@@ -345,6 +354,9 @@ pub unsafe extern "C" fn native_offload_bind_symbol(
             bound += 1;
         }
     }
+    if bound > 0 {
+        BIND_GEN.fetch_add(1, Ordering::Release);
+    }
     bound
 }
 
@@ -367,6 +379,23 @@ pub unsafe extern "C" fn native_offload_bind_symbol(
 /// on every block the JIT dispatches.
 pub fn native_offload_sym_active() -> bool {
     !TABLE.is_empty()
+}
+
+/// Monotonic generation bumped whenever a symbol offload address is bound.
+pub fn bind_generation() -> u32 {
+    BIND_GEN.load(Ordering::Acquire)
+}
+
+/// Whether `pc` currently matches any bound symbol offload entry.
+///
+/// The dispatch loop checks this so blocks at offloaded entry points are never
+/// chained directly or cached in `tlb.block_cache` (which would bypass future
+/// offload dispatch after a `DECLINED` return).
+pub fn is_registered_pc(pc: u64) -> bool {
+    if pc == 0 {
+        return false;
+    }
+    TABLE.iter().any(|t| t.addr.load(Ordering::Acquire) == pc)
 }
 
 /// Run a handler if one is registered at `pc`. True when the guest state has
@@ -472,9 +501,16 @@ mod tests {
         };
         assert_eq!(bind(Some(c"libm.so"), c"memcpy", 0x4000), 0, "another binary's");
         assert_eq!(bind(None, c"memset", 0x4000), 0, "another symbol");
+        assert!(!is_registered_pc(0x4000));
+        let gen_before = bind_generation();
         assert_eq!(dispatch(0x4000), None);
         assert_eq!(bind(Some(c"libc.so"), c"memcpy", 0x4000), 1);
+        assert!(is_registered_pc(0x4000));
+        assert!(bind_generation() > gen_before, "bind bumps bind_generation");
+        let gen_after = bind_generation();
         assert_eq!(bind(None, c"memcpy", 0x5000), 0, "it has an address");
+        assert_eq!(bind_generation(), gen_after, "no-op bind does not bump generation");
+        assert!(!is_registered_pc(0x5000));
 
         assert_eq!(dispatch(0x4000), Some((42, 0x9000)), "and goes back to the link register");
         assert_eq!(dispatch(0x5000), None);

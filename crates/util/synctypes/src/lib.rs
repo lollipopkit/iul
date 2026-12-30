@@ -608,3 +608,46 @@ impl Drop for wrlock_t {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_and_cond_defaults_and_owner_tracking() {
+        let l = lock_t::new();
+        assert_eq!(l.owner(), 0);
+        assert_eq!(format!("{l:?}"), "lock_t(free)");
+        l.set_owner(0x1234);
+        assert_eq!(l.owner(), 0x1234);
+        assert_eq!(format!("{l:?}"), "lock_t(held by 0x1234)");
+        l.set_owner(0);
+
+        let c = cond_t::new();
+        assert!(!c.cond().is_null());
+        assert_eq!(format!("{c:?}"), "cond_t");
+    }
+
+    #[test]
+    fn wrlock_defaults_writer_site_and_stripe_stride() {
+        let w = wrlock_t::new();
+        assert_eq!(w.reader_count(), 0);
+        assert_eq!(w.mode().load(Ordering::Relaxed), WRLOCK_MODE_UNSHARDED);
+        assert!(w.writer().is_none());
+
+        let file = c"test.rs".as_ptr();
+        w.set_writer(Some((file, 42, 7)));
+        assert_eq!(w.writer(), Some((file, 42, 7)));
+        w.set_writer(None);
+        assert!(w.writer().is_none());
+
+        // Every reader stripe sits on its own 128-byte Apple Silicon cache line.
+        for i in 1..WRLOCK_STRIPES {
+            let prev = std::ptr::from_ref(w.stripe(i - 1)).addr();
+            let curr = std::ptr::from_ref(w.stripe(i)).addr();
+            assert_eq!(curr - prev, 128, "stripe {i} stride must be 128 bytes");
+        }
+        // Index wrapping stays in bounds.
+        assert!(std::ptr::eq(w.stripe(0), w.stripe(WRLOCK_STRIPES)));
+    }
+}

@@ -289,3 +289,48 @@ impl std::ops::DerefMut for Bounce {
 pub(crate) fn bounce(want: usize) -> Result<Bounce, Errno> {
     Bounce::new(want)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounce_uses_stack_for_small_and_reuses_bounded_heap_scratch() {
+        // Small transfers stay on the stack without allocating.
+        let small = bounce(64).unwrap();
+        assert!(matches!(small, Bounce::Stack { want: 64, .. }));
+        assert_eq!(small.len(), 64);
+
+        // Medium transfers allocate once and return the buffer to thread-local scratch.
+        let ptr_first = {
+            let mut b = bounce(4096).unwrap();
+            assert!(matches!(b, Bounce::Heap { want: 4096, .. }));
+            b[0] = 0xab;
+            b.as_ptr()
+        };
+        {
+            let b = bounce(2048).unwrap();
+            assert_eq!(b.len(), 2048);
+            assert_eq!(b.as_ptr(), ptr_first, "thread-local scratch reused");
+        }
+
+        // Transfers larger than SCRATCH_RETAIN are dropped instead of pinned in TLS.
+        {
+            let big = bounce(SCRATCH_RETAIN + 4096).unwrap();
+            assert_eq!(big.len(), SCRATCH_RETAIN + 4096);
+        }
+        let retained_cap = SCRATCH.with(|s| {
+            let v = s.take();
+            let cap = v.capacity();
+            s.set(v);
+            cap
+        });
+        assert_eq!(retained_cap, 0, "oversized bounce buffer is not retained in TLS");
+    }
+
+    #[test]
+    fn unbound_driver_has_no_capabilities() {
+        let fd = ffi::fd::with_ops(None);
+        assert_eq!(driver(&fd).caps(), ffi::Caps::NONE);
+    }
+}

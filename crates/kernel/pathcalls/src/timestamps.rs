@@ -87,12 +87,14 @@ fn utime_common(
     done(fs_generic::generic_utime(at.at(), path.as_cstr(), atime, mtime, follows(flags)))
 }
 
-/// `utimensat(fd, NULL, ...)` on a descriptor whose filesystem answers it
-/// itself -- see `FsOps::futime`. `None` to go the path way, which is every
-/// other case and which then answers `EBADF` for a bad descriptor as before.
+/// `utimensat(fd, NULL, ...)` or `utimensat(fd, "", ..., AT_EMPTY_PATH)` on a
+/// descriptor whose filesystem answers it itself -- see `FsOps::futime`.
+/// `None` to go the path way, which is every other case and which then answers
+/// `EBADF` for a bad descriptor as before.
 fn by_descriptor(
     at_f: c_int,
     path_addr: u64,
+    is_futimens: bool,
     atime: Option<HostTimespec>,
     mtime: Option<HostTimespec>,
     touch: bool,
@@ -101,17 +103,28 @@ fn by_descriptor(
         return None;
     }
     let fd = fs_fdobj::f_get(at_f)?;
-    let fs = fd.mount()?.fs?;
-    fs.futime(&fd, atime, mtime, touch).map(done)
+    if is_futimens && fd.is_path_only() {
+        return Some(Err(Errno::EBADF));
+    }
+    fs_generic::generic_futime(&fd, atime, mtime, touch).map(done)
 }
 
 /// Who may set a file's times: `setattr_prepare` and `notify_change`. An
 /// explicit time needs the owner or `CAP_FOWNER` (`EPERM`); "now" -- no times,
 /// or both `UTIME_NOW` -- lets a caller who may write the file too (`EACCES`). Nothing asked until 2026-11-13: any process could set any
 /// file's times (`caps_probe`).
-fn may_set_times(at_f: c_int, path_addr: u64, flags: c_int, touch: bool) -> Result<(), Errno> {
+fn may_set_times(
+    at_f: c_int,
+    path_addr: u64,
+    is_futimens: bool,
+    flags: c_int,
+    touch: bool,
+) -> Result<(), Errno> {
     let st = if path_addr == 0 {
         let fd = fs_fdobj::f_get(at_f).ok_or(Errno::EBADF)?;
+        if is_futimens && fd.is_path_only() {
+            return Err(Errno::EBADF);
+        }
         fs_fdobj::fd_fstat(&fd).map_err(Errno::from_negative_or_eio)?
     } else {
         let path = utime_path(path_addr, flags)?;
@@ -146,21 +159,23 @@ pub fn sys_utimensat(
     if flags & !((ffi::AT_SYMLINK_NOFOLLOW_ | ffi::AT_EMPTY_PATH_) as c_int) != 0 {
         return Err(Errno::EINVAL);
     }
-    // An empty path naming a file with no name has only its descriptor to go
-    // by, which is `futimens`'s route.
+    let is_futimens = path_addr == 0;
+    // An empty path naming a non-`O_PATH` (or nameless) descriptor operates
+    // directly on the descriptor (`futimens`), avoiding `ENOENT` on unlinked
+    // or `memfd` files and preventing races with a replacement file at the old path.
     let path_addr = if flags & ffi::AT_EMPTY_PATH_ as c_int != 0
         && path_addr != 0
         && Path::read(path_addr)?.0[0] == 0
-        && matches!(Itself::of(at_f)?, Itself::Nameless(_))
+        && matches!(Itself::of(at_f)?, Itself::ByFd(_))
     {
         0
     } else {
         path_addr
     };
     if times_addr == 0 {
-        may_set_times(at_f, path_addr, flags, true)?;
+        may_set_times(at_f, path_addr, is_futimens, flags, true)?;
         let n = now();
-        if let Some(done) = by_descriptor(at_f, path_addr, Some(n), Some(n), true) {
+        if let Some(done) = by_descriptor(at_f, path_addr, is_futimens, Some(n), Some(n), true) {
             return done;
         }
         return utime_common(at_f, path_addr, n, n, flags);
@@ -178,14 +193,25 @@ pub fn sys_utimensat(
     if !utime_nsec_ok(a_nsec) || !utime_nsec_ok(m_nsec) {
         return Err(Errno::EINVAL);
     }
-    // Both omitted: nothing to do, and Linux still checks nothing.
+    // Both omitted: nothing to do, except `futimens` still validates the fd.
     if a_nsec == UTIME_OMIT && m_nsec == UTIME_OMIT {
+        if is_futimens
+            && fs_fdobj::f_get(at_f).is_none_or(|fd| fd.is_path_only())
+        {
+            return Err(Errno::EBADF);
+        }
         return Ok(());
     }
     // Both `UTIME_NOW` is `times == NULL` to `vfs_utimes`; anything else, an
     // `UTIME_OMIT` included, is an explicit update (`ATTR_TIMES_SET`).
     // Measured: `{NOW, OMIT}` on another user's writable file is `EPERM`.
-    may_set_times(at_f, path_addr, flags, a_nsec == UTIME_NOW && m_nsec == UTIME_NOW)?;
+    may_set_times(
+        at_f,
+        path_addr,
+        is_futimens,
+        flags,
+        a_nsec == UTIME_NOW && m_nsec == UTIME_NOW,
+    )?;
 
     let n = now();
     let mut atime = if a_nsec == UTIME_NOW {
@@ -202,6 +228,7 @@ pub fn sys_utimensat(
     if let Some(done) = by_descriptor(
         at_f,
         path_addr,
+        is_futimens,
         (a_nsec != UTIME_OMIT).then_some(atime),
         (m_nsec != UTIME_OMIT).then_some(mtime),
         a_nsec == UTIME_NOW && m_nsec == UTIME_NOW,

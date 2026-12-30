@@ -24,31 +24,17 @@
 
 use crate::ffi;
 
-/// Set the condition flags from a PSTATE word, in both of the places they are
-/// kept: `nzcv` for the JIT and the four bytes for the gadgets. Writing one
-/// without the other leaves the guest's condition state disagreeing with
-/// itself.
+/// Set the condition flags from a PSTATE word, masked to bits 31:28.
 ///
-/// **Masked to bits 31:28.** Only the four condition flags are modelled, so
-/// everything else in PSTATE reads back as zero — and the alternative is worse
-/// than lossy, it is inconsistent: `rt_sigreturn` used to store a guest's whole
-/// pstate word and the next sync would drop the extra bits, so a guest saw them
-/// appear and then vanish. All three copies that existed before this one masked
-/// the same way -- masking before or after a `>> 31 & 1` is the same function,
-/// so they could not have differed. The test below is what the mask did not
-/// have.
+/// Only the four condition flags are modelled, so everything else in PSTATE
+/// reads back as zero.
 ///
 /// # Safety
 /// `cpu` is live and not running.
 #[inline]
 pub unsafe fn set_nzcv(cpu: *mut ffi::cpu_state, pstate: u32) {
-    let nzcv = pstate & 0xf000_0000;
     unsafe {
-        (*cpu).nzcv = nzcv;
-        (*cpu).nf = ((nzcv >> 31) & 1) as u8;
-        (*cpu).zf = ((nzcv >> 30) & 1) as u8;
-        (*cpu).cf = ((nzcv >> 29) & 1) as u8;
-        (*cpu).vf = ((nzcv >> 28) & 1) as u8;
+        (*cpu).nzcv = pstate & 0xf000_0000;
     }
 }
 
@@ -158,6 +144,26 @@ pub unsafe fn fp_sync_and_readback(cpu: *mut ffi::cpu_state) {
     }
 }
 
+/// Read the host hardware `FPSR` back into `cpu.fpsr`.
+///
+/// Hardware FP gadgets and software FP helpers accumulate exception flags
+/// directly in the host `FPSR` register without writing `cpu.fpsr` on every
+/// instruction. Call on the thread that runs `cpu` before snapshotting
+/// registers for a signal frame, `fork`/`clone`, or a ptrace stop.
+///
+/// # Safety
+/// `cpu` is live and belongs to the calling host thread.
+#[inline]
+pub unsafe fn fp_sync_from_host(cpu: *mut ffi::cpu_state) {
+    let fpsr: u64;
+    // SAFETY: reading this thread's FPSR touches no memory; caller guarantees
+    // `cpu` is live and owned by this thread.
+    unsafe {
+        core::arch::asm!("mrs {}, fpsr", out(reg) fpsr, options(nomem, nostack));
+        (*cpu).fpsr = fpsr as u32;
+    }
+}
+
 /// What an `execve` does: the default rounding mode, in `cpu_state` *and* in
 /// the hardware.
 ///
@@ -165,12 +171,39 @@ pub unsafe fn fp_sync_and_readback(cpu: *mut ffi::cpu_state) {
 /// `kernel/task.c`, whose whole content was these three lines.
 ///
 /// # Safety
-/// As [`fp_sync_to_host`].
+/// `cpu` is live and belongs to the calling host thread, between guest
+/// instructions (no gadget running).
 pub unsafe fn fp_reset(cpu: *mut ffi::cpu_state) {
     unsafe {
         (*cpu).fpcr = 0;
         (*cpu).fpsr = 0;
         fp_sync_to_host(&*cpu);
+    }
+}
+
+/// Reset CPU architectural state for a new `execve` image, matching Linux's
+/// `start_thread`, `fpsimd_flush_thread`, and `tls_thread_flush`.
+///
+/// Clears general-purpose registers, condition flags, DIT, SIMD/FP registers,
+/// `TPIDR_EL0`, and the exclusive monitor so no prior image state leaks across
+/// `execve`.
+///
+/// # Safety
+/// `cpu` is live and belongs to the calling host thread, between guest
+/// instructions (no gadget running).
+pub unsafe fn reset_for_exec(cpu: *mut ffi::cpu_state, sp: u64, pc: u64) {
+    unsafe {
+        (*cpu).sp = sp;
+        (*cpu).pc = pc;
+        (*cpu).regs = [0; 31];
+        (*cpu).nzcv = 0;
+        (*cpu).dit = false;
+        (*cpu).fp = [Default::default(); 32];
+        (*cpu).tls_ptr = 0;
+        (*cpu).excl_addr = u64::MAX;
+        (*cpu).excl_val = 0;
+        (*cpu).excl_val2 = 0;
+        fp_reset(cpu);
     }
 }
 
@@ -187,13 +220,39 @@ mod tests {
         // model.
         unsafe { set_nzcv(&raw mut cpu, 0xffff_ffff) };
         assert_eq!(cpu.nzcv, 0xf000_0000, "only 31:28 are kept");
-        assert_eq!((cpu.nf, cpu.zf, cpu.cf, cpu.vf), (1, 1, 1, 1));
 
-        // And the byte flags follow the word rather than the argument, which is
-        // what stops the two disagreeing.
         unsafe { set_nzcv(&raw mut cpu, 0x4000_0000) };
         assert_eq!(cpu.nzcv, 0x4000_0000);
-        assert_eq!((cpu.nf, cpu.zf, cpu.cf, cpu.vf), (0, 1, 0, 0));
+    }
+
+    #[test]
+    fn reset_for_exec_clears_fp_tls_and_exclusive_monitor() {
+        let mut cpu = ffi::cpu_state::default();
+        cpu.regs.fill(0xdead_beef);
+        cpu.nzcv = 0xf000_0000;
+        cpu.dit = true;
+        cpu.fp[0].d = [0x1111, 0x2222];
+        cpu.fp[31].d = [0x3333, 0x4444];
+        cpu.tls_ptr = 0x7fff_0000;
+        cpu.excl_addr = 0x1000;
+        cpu.excl_val = 42;
+        cpu.excl_val2 = 99;
+        cpu.fpcr = 0x0040_0000;
+        cpu.fpsr = 0x1f;
+
+        unsafe { reset_for_exec(&raw mut cpu, 0xabcd_0000, 0x40_1000) };
+        assert_eq!(cpu.sp, 0xabcd_0000);
+        assert_eq!(cpu.pc, 0x40_1000);
+        assert!(cpu.regs.iter().all(|&r| r == 0));
+        assert_eq!(cpu.nzcv, 0);
+        assert!(!cpu.dit);
+        assert!(cpu.fp.iter().all(|v| v.d == [0, 0]));
+        assert_eq!(cpu.tls_ptr, 0);
+        assert_eq!(cpu.excl_addr, u64::MAX);
+        assert_eq!(cpu.excl_val, 0);
+        assert_eq!(cpu.excl_val2, 0);
+        assert_eq!(cpu.fpcr, 0);
+        assert_eq!(cpu.fpsr, 0);
     }
 
     /// `FIZ`, `AH`, `NEP` and `EBF` are features the guest is not told about,

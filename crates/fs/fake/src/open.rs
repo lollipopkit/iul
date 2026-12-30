@@ -32,6 +32,73 @@ pub fn fakefs_rs_open(mount: &ffi::mount,
     let bind = translate(mount, path_c);
     let via_hook = matches!(bind, Some((_, true)));
     let db = mount_db(mount);
+    // For a table bind mount created exclusively (`O_CREAT|O_EXCL`), hold the
+    // write transaction across the non-blocking exclusive host open and
+    // metadata publication so a concurrent opener cannot publish a row in the
+    // gap that we would then delete as stale.
+    if let Some((host, false)) = &bind
+        && uflags & (ffi::O_CREAT_ | ffi::O_EXCL_) == (ffi::O_CREAT_ | ffi::O_EXCL_)
+    {
+        let mut tx = db.write();
+        if !tx.sound() {
+            tx.rollback();
+            return Err(Errno::EIO);
+        }
+        let host_fd = match realfs::retrying(|| {
+            rustix::fs::open(
+                host.as_slice(),
+                rustix::fs::OFlags::from_bits_retain(realfs::flags::to_host(uflags) as _),
+                rustix::fs::Mode::from_raw_mode(0o666),
+            )
+        }) {
+            Ok(fd) => fd,
+            Err(e) => {
+                tx.rollback();
+                return Err(Errno::from_negative_or_eio(e));
+            }
+        };
+        let existing = tx.path_stat(path_c.to_bytes());
+        if !tx.sound() {
+            tx.rollback();
+            drop(host_fd);
+            let _ = rustix::fs::unlink(host.as_slice());
+            return Err(Errno::EIO);
+        }
+        let mut stale_inode = 0;
+        if let Some((row, old_ino)) = existing {
+            stale_inode = old_ino;
+            if row.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+                tx.delete_tree(path_c.to_bytes());
+            } else {
+                tx.unlink(path_c.to_bytes());
+            }
+        }
+        let inode = tx.path_create(
+            path_c.to_bytes(),
+            &new_row(mode as u32 | libc::S_IFREG as u32, 0),
+        );
+        if !tx.commit() {
+            drop(host_fd);
+            let _ = rustix::fs::unlink(host.as_slice());
+            return Err(Errno::EIO);
+        }
+        if stale_inode != 0 {
+            fs_inode::inode_check_orphaned(mount, stale_inode);
+        }
+        if writing {
+            record_write(path_c);
+        }
+        let mut fd = Box::new({
+            let mut f = ffi::fd::default();
+            f.ops = fakefs_fdops_get();
+            f.real_fd = Some(host_fd);
+            f.fake_inode = inode;
+            f
+        });
+        fd.change_path = Some(path.to_owned());
+        return Ok(fd);
+    }
+
     let mut fd = match &bind {
         // A bind-mounted path is opened by its host path directly rather than
         // by walking the graft symlink, which the iOS sandbox may refuse.

@@ -260,10 +260,14 @@ pub fn sys_msgctl(id: i32, cmd: c_int, buf: u64) -> Result<i64, Errno> {
     let q = find(id, want)?;
     let (caller, euid, _) = creds();
     let mut s = q.state.lock();
+    if s.removed {
+        return Err(Errno::EIDRM);
+    }
 
     match cmd {
         sysvipc::IPC_STAT => {
             let bytes = msqid_ds(&s);
+            drop(s);
             if GuestMem.write(buf, &bytes) != 0 {
                 Err(Errno::EFAULT)
             } else {
@@ -272,6 +276,7 @@ pub fn sys_msgctl(id: i32, cmd: c_int, buf: u64) -> Result<i64, Errno> {
         }
         sysvipc::IPC_SET => {
             may_control(&s.perm, caller.sys_admin, euid)?;
+            drop(s);
             let mut b = [0u8; MSQID_DS_LEN];
             if GuestMem.read(buf, &mut b) != 0 {
                 return Err(Errno::EFAULT);
@@ -287,6 +292,11 @@ pub fn sys_msgctl(id: i32, cmd: c_int, buf: u64) -> Result<i64, Errno> {
             if qbytes > plan::MSGMNB && !caller.sys_resource {
                 return Err(Errno::EPERM);
             }
+            let mut s = q.state.lock();
+            if s.removed {
+                return Err(Errno::EIDRM);
+            }
+            may_control(&s.perm, caller.sys_admin, euid)?;
             s.perm.uid = uid;
             s.perm.gid = gid;
             s.perm.mode = mode;

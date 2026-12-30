@@ -50,6 +50,29 @@ fn only_what_a_tlb_could_have_moves_the_generation() {
     assert_eq!(mark(0x1001), (0, false), "marked already");
     assert_eq!(mark(0x1002), (-1, false), "not mapped");
 
+    // Widening or no-op mprotect cannot invalidate any cached TLB translation;
+    // narrowing permissions must bump the generation.
+    assert!(
+        !with(&mut |held| held.set_flags(0x1000, 1, (ffi::P_READ | ffi::P_EXEC | ffi::P_WRITE) as i32).unwrap()),
+        "widening RO->RWX does not move generation"
+    );
+    assert!(
+        !with(&mut |held| held.set_flags(0x1000, 1, (ffi::P_READ | ffi::P_EXEC | ffi::P_WRITE) as i32).unwrap()),
+        "no-op mprotect does not move generation"
+    );
+    assert!(
+        with(&mut |held| held.set_flags(0x1000, 1, ffi::P_READ as i32).unwrap()),
+        "narrowing RWX->RO moves generation"
+    );
+    assert!(
+        with(&mut |held| held.set_flags(0x1000, 1, ffi::P_NOACCESS as i32).unwrap()),
+        "narrowing RO->PROT_NONE moves generation"
+    );
+    assert!(
+        !with(&mut |held| held.set_flags(0x1000, 1, (ffi::P_READ | ffi::P_WRITE) as i32).unwrap()),
+        "widening PROT_NONE->RW does not move generation"
+    );
+
     assert!(with(&mut |held| held.unmap_always(0x1000, 2)), "these were there");
     unsafe {
         pagetable::mem_destroy(mem);

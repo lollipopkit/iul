@@ -12,15 +12,23 @@ use super::*;
 /// is the two things the discipline cannot do: wait for room in a way a guest
 /// signal can interrupt, and signal a process group.
 pub fn input(tty: &Arc<Tty>, bytes: &[u8], blocking: bool) -> isize {
-    feed(tty, bytes, blocking, |byte| ([byte, 0], 1))
+    feed(tty, bytes, blocking, true, |byte| ([byte, 0], 1))
 }
 
 /// [`input`], with each byte becoming what `expand` makes of it on the way: up
 /// to two, and how many. The answer counts what the *caller* gave.
 ///
 /// The two are taken together or not at all, so a write that stops at a
-/// newline has not sent half of it.
-fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u8; 2], usize)) -> isize {
+/// newline has not sent half of it. When `identity` is true (`expand` maps
+/// every byte to itself) and the discipline is in raw passthrough mode, whole
+/// slices are copied straight into the ring buffer.
+fn feed(
+    tty: &Arc<Tty>,
+    bytes: &[u8],
+    blocking: bool,
+    identity: bool,
+    expand: impl Fn(u8) -> ([u8; 2], usize),
+) -> isize {
     let mut done = 0usize;
     let mut err = 0isize;
     // Accumulated rather than sent: sending needs pids_lock, and this holds
@@ -40,7 +48,35 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
         return bytes.len() as isize;
     }
     let generation = state.generation;
-    'bytes: for &byte in bytes {
+    'bytes: while done < bytes.len() {
+        if identity {
+            let termios = state.termios;
+            if let Some(taken) = state.ldisc.input_raw_slice(&termios, &bytes[done..]) {
+                if taken > 0 {
+                    done += taken;
+                    wake = true;
+                    continue;
+                }
+                err = EAGAIN as isize;
+                if !blocking {
+                    break 'bytes;
+                }
+                if std::mem::take(&mut wake) {
+                    drop(state);
+                    tty.notify_produced();
+                    tty.wake_pollers(POLL_READ);
+                    state = tty.lock();
+                } else if state.wait(CONSUMED, None) == Woke::Interrupted {
+                    err = EINTR as isize;
+                    break 'bytes;
+                }
+                if state.hung_up || state.generation != generation || tty.is_external_closed() {
+                    return bytes.len() as isize;
+                }
+                continue;
+            }
+        }
+        let byte = bytes[done];
         let (made, n) = expand(byte);
         for (i, &ch) in made[..n].iter().enumerate() {
             loop {
@@ -124,6 +160,23 @@ fn feed(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, expand: impl Fn(u8) -> ([u
 /// many arrived: a newline is two on the way out.
 fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize {
     let driver = |write: &dyn Fn(&[u8]) -> isize| {
+        if oflags & OPOST == 0 {
+            {
+                let mut state = tty.lock();
+                if state.split_nl {
+                    state.split_nl = false;
+                }
+            }
+            let sent = write(bytes);
+            let Ok(sent) = usize::try_from(sent) else {
+                return sent;
+            };
+            return if sent == 0 || sent >= bytes.len() {
+                bytes.len() as isize
+            } else {
+                sent as isize
+            };
+        }
         let onlcr = oflags & (OPOST | ONLCR) == (OPOST | ONLCR);
         let skip_cr = {
             let mut state = tty.lock();
@@ -187,7 +240,11 @@ fn write_out(tty: &Arc<Tty>, bytes: &[u8], blocking: bool, oflags: u32) -> isize
             // before getting here, so one that has already passed the hung-up
             // check can arrive afterwards.
             None => EIO as isize,
-            Some(other) => feed(&other, bytes, blocking, |byte| output(oflags, byte)),
+            Some(other) => {
+                feed(&other, bytes, blocking, oflags & OPOST == 0, |byte| {
+                    output(oflags, byte)
+                })
+            }
         },
     }
 }

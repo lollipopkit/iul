@@ -172,12 +172,18 @@ use fatal::terminate;
 
 /// Deliver one dequeued signal to the calling thread.
 ///
-/// Takes the guard and gives it back, so that the one path which cannot — the
-/// default action that ends the process — is the one that does not return.
+/// Takes the guard and gives it back along with whether this signal initiated a
+/// group stop (`Action::Stop`), so that `deliver_pending` pauses before
+/// dequeuing subsequent signals and so that the one path which cannot return —
+/// the default action that ends the process — does not return.
 ///
 /// # Safety
 /// Called on the guest thread `task` is, and `guard` holds its queue.
-unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, info: &SigInfo) -> QueueGuard<'a> {
+unsafe fn receive_signal<'a>(
+    task: *mut ffi::task,
+    mut guard: QueueGuard<'a>,
+    info: &SigInfo,
+) -> (QueueGuard<'a>, bool) {
     let sig = info.sig;
     strace!(
         "{} receiving signal {}",
@@ -195,15 +201,15 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
         && crate::blockable(sig)
         && taskview::with_current_group(ffi::tgroup::unkillable) == Some(true)
     {
-        return guard;
+        return (guard, false);
     }
     match action {
-        Action::Ignore => return guard,
+        Action::Ignore => return (guard, false),
         Action::Stop => {
             // The flag and the status together, which is what a waiter reads
             // as one answer.
             taskview::with_current_group(|g| g.stop.stop(((sig << 8) | 0x7f) as u32));
-            return guard;
+            return (guard, true);
         }
         Action::Terminate => {
             // do_exit_group must be called without this lock.
@@ -276,8 +282,12 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
     // much of it carries anything -- the extension chain ends after the FPSIMD
     // record, and the reserved area past it is never read -- while sp moves by
     // the ABI's whole FRAME_SIZE.
+    //
+    // Flush hardware FPSR into `cpu.fpsr` first so exception flags raised by
+    // guest FP instructions appear in the saved ucontext and survive sigreturn.
     let mut frame = [0u8; FRAME_SIZE];
     // SAFETY: this thread's own registers, between guest instructions.
+    unsafe { taskview::cpu::fp_sync_from_host(cpu) };
     let regs = snapshot_regs(unsafe { &*cpu });
     let sp_before = unsafe { (*cpu).sp };
     // The alternate stack is this thread's, from its queue: it was the
@@ -290,16 +300,21 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
         size: alt_size,
     };
     let blocked_before = guard.queue().blocked();
+    // If we are delivering under a temporary mask (`rt_sigsuspend`, `ppoll`,
+    // `pselect`, `epoll_pwait`), `ucontext.uc_sigmask` records the pre-call
+    // `saved_mask` to restore on `rt_sigreturn`, while the handler itself runs
+    // under `blocked_before | action.mask` (Linux `handle_signal` /
+    // `signal_setup_done`).
+    let frame_mask = guard.queue().saved_mask().unwrap_or(blocked_before);
     let frame_used = sigframe::encode(
         &mut frame,
         kernel_sigqueue::as_bytes(info),
         stack,
-        blocked_before,
+        frame_mask,
         &regs,
     );
 
     // Where the frame goes.
-    let mut sp = sp_before;
     // Only switch to the alternate signal stack when the handler was
     // registered with SA_ONSTACK. This used to switch whenever an altstack
     // existed at all, which put EVERY handler on it. JSC's GC installs an
@@ -309,14 +324,30 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
     // it bailed, the GC re-signalled for ever, and the claude-cli startup
     // deadlocked.
     let altstack = *guard.queue().altstack();
-    let switched_altstack = altstack.should_switch(flags, sp);
-    if switched_altstack {
+    let on_altstack = altstack.contains(sp_before);
+    let switched_altstack = altstack.should_switch(flags, sp_before);
+    let base_sp = if switched_altstack {
         let (stack, size) = altstack.bounds();
-        sp = stack.wrapping_add(size);
+        match stack.checked_add(size) {
+            Some(top) => top,
+            None => {
+                force_sigsegv(&mut guard, sig);
+                return (guard, false);
+            }
+        }
+    } else {
+        sp_before
+    };
+    // ARM64 requires the stack to be 16-byte aligned. Reject address wraparound
+    // and alternate-stack overflow before touching memory (Linux `get_sigframe`).
+    let Some(sp) = base_sp.checked_sub(FRAME_SIZE as u64).map(|s| s & !0xf) else {
+        force_sigsegv(&mut guard, sig);
+        return (guard, false);
+    };
+    if (on_altstack || switched_altstack) && !altstack.contains(sp) {
+        force_sigsegv(&mut guard, sig);
+        return (guard, false);
     }
-    sp = sp.wrapping_sub(FRAME_SIZE as u64);
-    // ARM64 requires the stack to be 16-byte aligned.
-    sp &= !0xf;
 
     // Install the frame -- only the part that carries something -- **before**
     // anything about the CPU or the mask changes. A stack that cannot take
@@ -336,8 +367,12 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
         // be written; six threads ended up in __lock, one of them holding the
         // lock the other five wanted.
         force_sigsegv(&mut guard, sig);
-        return guard;
+        return (guard, false);
     }
+
+    // The frame is committed; consume any pending `saved_mask` now that it has
+    // been recorded in `ucontext.uc_sigmask` (Linux `signal_setup_done`).
+    let _ = guard.queue_mut().take_saved_mask();
 
     // The mask while the handler runs. By default the signal itself is blocked,
     // which sigaction is allowed to customise.
@@ -367,7 +402,7 @@ unsafe fn receive_signal<'a>(task: *mut ffi::task, mut guard: QueueGuard<'a>, in
         // carry was never read back either.
         regs[30] = sigreturn_trampoline();
     }
-    guard
+    (guard, false)
 }
 
 /// Linux's `force_sigsegv`, for a handler whose frame could not be written.
@@ -446,6 +481,16 @@ pub fn nothing_to_receive() -> bool {
     quiet != Some(false) && taskview::with_current_group(|g| g.stop.engaged()) != Some(true)
 }
 
+/// Result of a [`receive_signals`] delivery pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveResult {
+    /// Whether the thread sat in a ptrace stop during this pass.
+    pub traced_stop: bool,
+    /// Whether a signal initiated a group stop (`Action::Stop`) and paused
+    /// delivery before draining further queued signals.
+    pub stopped: bool,
+}
+
 /// Take every deliverable signal off the calling thread's queue, one at a time.
 ///
 /// Called by an interrupt on its way back to the guest, from
@@ -457,29 +502,26 @@ pub fn nothing_to_receive() -> bool {
 /// reach `do_exit_group`, so a pointer to the next node was being held across a
 /// call that another thread could add to and that this thread might not come
 /// back from.
-///
-///
-/// Answers whether the thread sat in a ptrace stop, which is a reason to
-/// restart a syscall the stop interrupted once no handler ran: the caller
-/// asks `crates/kernel/syscallrestart`, which refuses when a handler moved
-/// the pc.
-pub fn receive_signals() -> bool {
+pub fn receive_signals() -> ReceiveResult {
     let task = current();
     // A thread the group-exit valve gave up on is `exiting`, and has nothing
     // to deliver to: it used to find its `sighand` field emptied here, and the
     // thread's own reference, which this reads now, outlives that.
     if task.is_null() || taskview::current_is_gone() {
-        return false;
+        return ReceiveResult::default();
     }
     let Some(was_stopped) = taskview::with_current_group(|g| g.stop.is_stopped()) else {
-        return false;
+        return ReceiveResult::default();
     };
     let trapped = ptrace::trap_stop();
     // SAFETY: `task` is the calling thread's, and `queue` is its own.
-    let Some((retarget, ptrace_stopped)) =
+    let Some((retarget, ptrace_stopped, entered_stop)) =
         taskview::with_current_queue(|queue| unsafe { deliver_pending(task, queue) })
     else {
-        return trapped;
+        return ReceiveResult {
+            traced_stop: trapped,
+            stopped: false,
+        };
     };
     if retarget != 0 {
         crate::routing::retarget_shared(retarget);
@@ -496,62 +538,64 @@ pub fn receive_signals() -> bool {
     if let Some(stop_sig) = stopped.flatten() {
         notify_parent_of_stop(ffi::CLD_STOPPED_ as c_int, stop_sig);
     }
-    trapped || ptrace_stopped
+    ReceiveResult {
+        traced_stop: trapped || ptrace_stopped,
+        stopped: entered_stop,
+    }
 }
 
 /// The body of [`receive_signals`], with the calling task's queue. Answers the
 /// process-directed signals this thread has blocked since the last pass,
-/// which another thread may have to take, and whether it stopped for its
-/// tracer.
+/// which another thread may have to take, whether it stopped for its tracer,
+/// and whether an `Action::Stop` signal paused delivery.
 ///
 /// # Safety
 /// `task` is the calling thread's task and `queue` its own.
-unsafe fn deliver_pending(task: *mut ffi::task, queue: kernel_sighand::Queue<'_>) -> (u64, bool) {
+unsafe fn deliver_pending(
+    task: *mut ffi::task,
+    queue: kernel_sighand::Queue<'_>,
+) -> (u64, bool, bool) {
     let mut ptrace_stopped = false;
+    let mut entered_stop = false;
     let mut guard = queue.lock();
 
-    // A saved mask means the last system call was one like sigsuspend that
-    // changes the mask for its duration. Only ignore a signal right now if it
-    // was both blocked during the call and should still be blocked after it.
-    let mut blocked = guard.queue().blocked();
-    if let Some(saved) = guard.queue_mut().take_saved_mask() {
-        blocked &= saved;
-        guard.queue_mut().set_blocked(saved);
-    }
-
-    // The mask is read again after every signal acted on, because acting on
-    // one changes it: entering a handler blocks the signal itself and
-    // whatever `sa_mask` names. Read once before the loop -- which is what
-    // stood here -- a second pending signal the first handler's mask blocks
-    // was dequeued anyway and delivered *inside* that handler, which is
-    // exactly what the mask was set to prevent. Linux delivers one signal per
-    // pass and re-asks with the new mask; this asks the same question in one
-    // pass. It is also what lets a `SIGSEGV` forced by a frame that could not
-    // be written, and unblocked for the purpose, be taken in the same pass.
-    //
-    // The thread's own signals first and then its process's, which is Linux's
-    // `dequeue_signal`; whether it looks at the process's at all is the
-    // queue's to say (`Signals::take_next`).
-    let mut allowed = !blocked;
+    // Keep any temporary mask (`rt_sigsuspend`/`ppoll`/`pselect`/`epoll_pwait`)
+    // active across signal dequeueing and handler setup so the handler runs
+    // under `temp_mask | sa_mask` while `ucontext.uc_sigmask` records
+    // `saved_mask`. If the loop finds nothing to run a handler for (without
+    // hitting a group stop), restore `saved_mask` and re-check for signals that
+    // the restored mask unblocks.
+    let mut allowed = !guard.queue().blocked();
     loop {
         let (own, shared) = guard.both_mut();
         let Some(info) = own.take_next(allowed, shared) else {
+            if let Some(saved) = guard.queue_mut().take_saved_mask() {
+                guard.queue_mut().set_blocked(saved);
+                allowed = !guard.queue().blocked();
+                continue;
+            }
             break;
         };
         let traced = taskview::with_current_ptrace(|p| p.is_traced()) == Some(true);
+        let stopped_now;
         if traced && info.sig != ffi::SIGKILL_ as c_int {
             // Notifies the tracer, sleeps, and waits to be continued. Signals
             // that arrive meanwhile stay on the queue, except SIGKILL, which
             // ends the process from inside.
-            guard = unsafe { signal_delivery_stop(task, queue, guard, info.sig, &info, allowed) };
+            (guard, stopped_now) =
+                unsafe { signal_delivery_stop(task, queue, guard, info.sig, &info, allowed) };
             ptrace_stopped = true;
         } else {
-            guard = unsafe { receive_signal(task, guard, &info) };
+            (guard, stopped_now) = unsafe { receive_signal(task, guard, &info) };
+        }
+        if stopped_now {
+            entered_stop = true;
+            break;
         }
         allowed = !guard.queue().blocked();
     }
     let (own, shared) = guard.both_mut();
-    (own.recalc(shared), ptrace_stopped)
+    (own.recalc(shared), ptrace_stopped, entered_stop)
 }
 
 /// `rt_sigreturn(2)`: put back what the frame on the guest's stack says.
@@ -596,7 +640,10 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
     let decoded = sigframe::decode(&frame, there);
 
     // SAFETY: this thread's own CPU, and no gadget is running.
-    unsafe { restore_regs(cpu, &decoded.regs, decoded.valid) };
+    unsafe {
+        restore_regs(cpu, &decoded.regs, decoded.valid);
+        (*cpu).excl_addr = u64::MAX;
+    }
     let mask = |queue: &mut kernel_sigqueue::Signals| {
         if let Some(mask) = decoded.sigmask {
             // The two unblockable signals are dropped without an error, which is
@@ -611,15 +658,14 @@ pub fn sys_rt_sigreturn() -> Result<i64, Errno> {
 
     taskview::with_current_queue(|queue| {
         let mut guard = queue.lock();
-        // The same setter sigaltstack uses, SS_DISABLE included, which the
-        // duplicate that stood here silently ignored. The errors are the two
-        // conditions it spelled out as an `if`, so dropping them is the same
-        // behaviour.
+        // Linux's `sys_rt_sigreturn` calls `restore_altstack` *after* restoring
+        // `regs.sp`, so `SS_ONSTACK` is checked against the restored stack
+        // pointer (`decoded.regs.sp`) rather than the handler's frame `sp`.
         let _ = guard.queue_mut().altstack_mut().set(
             decoded.stack.sp,
             decoded.stack.size,
             decoded.stack.flags as u32,
-            sp,
+            decoded.regs.sp,
         );
         mask(guard.queue_mut());
     });

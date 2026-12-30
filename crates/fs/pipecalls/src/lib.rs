@@ -162,14 +162,26 @@ fn pipe_fd_close(fd: &mut ffi::fd) -> c_int {
 
 /// A new pipe, which end is read and which is written, as `pipe2` makes one with
 /// `flags`. Neither has a number in a descriptor table yet.
-pub fn pair(flags: c_int) -> (ffi::FdOwned, ffi::FdOwned) {
+pub fn try_pair(flags: c_int) -> Result<(ffi::FdOwned, ffi::FdOwned), Errno> {
     let (rd, wr) = pipe::new(flags & ffi::O_DIRECT_ as c_int != 0);
     let inode = fs_adhoc::adhoc_next_inode();
-    (describe(rd, flags, false, inode), describe(wr, flags, true, inode))
+    let rd = describe(rd, flags, false, inode)?;
+    let wr = describe(wr, flags, true, inode)?;
+    Ok((rd, wr))
+}
+
+/// Infallible convenience wrapper over [`try_pair`] for tests and internal helpers.
+pub fn pair(flags: c_int) -> (ffi::FdOwned, ffi::FdOwned) {
+    try_pair(flags).expect("pipe allocation")
 }
 
 /// The description of `end`, which owns it.
-fn describe(end: Box<pipe::End>, flags: c_int, writing: bool, inode: u64) -> ffi::FdOwned {
+fn describe(
+    end: Box<pipe::End>,
+    flags: c_int,
+    writing: bool,
+    inode: u64,
+) -> Result<ffi::FdOwned, Errno> {
     let mut fd = fs_adhoc::adhoc_new(pipe_fdops(), fs_adhoc::Kind::Pipe);
     {
         // One inode for both ends, as Linux's `get_pipe_inode` makes one
@@ -216,17 +228,20 @@ fn describe(end: Box<pipe::End>, flags: c_int, writing: bool, inode: u64) -> ffi
         let (uid, gid) = taskview::with_current_creds(|c| (c.euid(), c.egid())).unwrap_or((0, 0));
         fd.stat.uid = uid;
         fd.stat.gid = gid;
-        attach(&mut fd, end);
-        fd.into_owned()
+        attach(&mut fd, end).map_err(Errno::from_negative_or_eio)?;
+        Ok(fd.into_owned())
     }
 }
 
 /// Make `end` the description's: its state, and the reverse edge so that a
 /// write on one side wakes a poll on the other. `pipe_fd_close` takes the
 /// edge back before the description is freed.
-fn attach(fd: &mut fs_fdobj::NewFd, end: Box<pipe::End>) {
-    end.watch(&fd.poll_watchers);
+fn attach(fd: &mut fs_fdobj::NewFd, end: Box<pipe::End>) -> Result<(), c_int> {
+    if !end.watch(&fd.poll_watchers) {
+        return Err(guest_errno::c_int_::ENOMEM);
+    }
     fd.set_driver_state(end);
+    Ok(())
 }
 
 /// Opening `/proc/<pid>/fd/<n>` on a pipe: a new description on the same
@@ -260,7 +275,7 @@ fn pipe_fd_reopen(fd: &ffi::fd, flags: c_int) -> Result<ffi::FdOwned, c_int> {
     if !path_only && writing && flags as u32 & ffi::O_DIRECT_ != 0 {
         reopened.set_packet_mode(true);
     }
-    attach(&mut new, Box::new(reopened));
+    attach(&mut new, Box::new(reopened))?;
     Ok(new.into_owned())
 }
 
@@ -271,7 +286,7 @@ pub fn sys_pipe2(pipe_addr: u64, flags: c_int) -> Result<(), Errno> {
         return Err(Errno::EINVAL);
     }
 
-    let (rd, wr) = pair(flags);
+    let (rd, wr) = try_pair(flags)?;
     let mut fp = [0i32; 2];
     fp[0] = fs_fdobj::f_install(rd, flags);
     if fp[0] < 0 {

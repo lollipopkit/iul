@@ -94,6 +94,10 @@ ALLOWED = {
         "The page table is guest memory rather than kernel policy, so this is "
         "the interpreter reaching sideways for the thing it executes out of."
     ),
+    ("asbestos-gadgets", "cpuoffsets"): (
+        "build-dependency offset generator in tools/ that only depends on "
+        "layer-1 emu-abi to emit cpu-offsets.h for assembly."
+    ),
 }
 
 
@@ -127,17 +131,20 @@ def group_of(manifest):
 
 
 def deps(manifest):
-    """Normal `[dependencies]` package names (including renamed `package = ...`
-    and `[target.*.dependencies]`), without dev- or build-dependencies.
+    """Normal `[dependencies]` and `[build-dependencies]` package names
+    (including renamed `package = ...` and `[target.*]` tables), without
+    dev-dependencies.
 
-    Only the normal ones: a dev-dependency is allowed to point anywhere, which
-    is what lets a leaf crate's test link `iul` for the gadgets.
+    Dev-dependencies are exempt so leaf crate tests can link `iul` for gadgets;
+    build-dependencies are checked so build scripts cannot pull higher layers
+    into lower ones.
     """
     data = tomllib.loads(manifest.read_text())
-    tables = [data.get("dependencies", {})]
+    tables = [data.get("dependencies", {}), data.get("build-dependencies", {})]
     for target_cfg in data.get("target", {}).values():
         if isinstance(target_cfg, dict):
             tables.append(target_cfg.get("dependencies", {}))
+            tables.append(target_cfg.get("build-dependencies", {}))
     out = []
     for table in tables:
         if not isinstance(table, dict):

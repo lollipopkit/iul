@@ -21,7 +21,8 @@
 
 use crate::softfloat::*;
 
-/// The fixed environment of `BFDOT` and `BFMMLA`.
+/// The fixed environment of `BFDOT` and `BFMMLA` (kept for softfloat differential tests).
+#[cfg(test)]
 const STD: Env = Env { fz: true, fz_out: true, dn: true, idc: true };
 
 /// A bfloat16 as the single it widens to.
@@ -29,14 +30,124 @@ fn widen(x: u16) -> u64 {
     (x as u64) << 16
 }
 
-/// `BFMul`: two bfloat16 values multiplied exactly into a single.
+/// `BFMul`: two bfloat16 values multiplied exactly into a single under `STD`
+/// (`fz: true, fz_out: true, dn: true`, no FPSR flags).
+///
+/// Two 8-bit significands yield at most a 16-bit product, which fits in
+/// single precision's 24-bit significand with zero rounding.
+#[inline]
 fn bfmul(a: u16, b: u16) -> u32 {
-    fpmul(widen(a), widen(b), SINGLE, STD, Round::Nearest, &mut 0) as u32
+    let sign = (((a ^ b) as u32) & 0x8000) << 16;
+    let ea = ((a >> 7) & 0xff) as u32;
+    let eb = ((b >> 7) & 0xff) as u32;
+    if ea.wrapping_sub(1) < 254 && eb.wrapping_sub(1) < 254 {
+        let ma = 0x80 | (a as u32 & 0x7f);
+        let mb = 0x80 | (b as u32 & 0x7f);
+        let prod = ma * mb; // [1 << 14, 1 << 16)
+        let carry = prod >> 15;
+        let exp = ea as i32 + eb as i32 - 127 + carry as i32;
+        if exp <= 0 {
+            return sign;
+        }
+        if exp >= 255 {
+            return sign | 0x7f80_0000;
+        }
+        let sig = if carry != 0 { (prod & 0x7fff) << 8 } else { (prod & 0x3fff) << 9 };
+        return sign | ((exp as u32) << 23) | sig;
+    }
+    bfmul_special(a, b, ea, eb, sign)
 }
 
-/// `BFAdd`: single-precision addition rounded to odd.
-fn bfadd(a: u32, b: u32) -> u32 {
-    fpadd(a as u64, b as u64, SINGLE, STD, Round::Odd, &mut 0) as u32
+#[cold]
+#[inline(never)]
+fn bfmul_special(a: u16, b: u16, ea: u32, eb: u32, sign: u32) -> u32 {
+    let a_nan = ea == 255 && (a & 0x7f) != 0;
+    let b_nan = eb == 255 && (b & 0x7f) != 0;
+    if a_nan || b_nan {
+        return 0x7fc0_0000;
+    }
+    if ea == 255 {
+        return if eb == 0 { 0x7fc0_0000 } else { sign | 0x7f80_0000 };
+    }
+    if eb == 255 {
+        return if ea == 0 { 0x7fc0_0000 } else { sign | 0x7f80_0000 };
+    }
+    sign
+}
+
+/// `BFAdd`: single-precision addition rounded to odd under `STD`
+/// (`fz: true, fz_out: true, dn: true`, no FPSR flags, overflow to infinity).
+#[inline]
+fn bfadd(mut a: u32, mut b: u32) -> u32 {
+    let mut ea = (a >> 23) & 0xff;
+    let mut eb = (b >> 23) & 0xff;
+    if ea.wrapping_sub(1) >= 254 || eb.wrapping_sub(1) >= 254 {
+        return bfadd_special(a, b, ea, eb);
+    }
+    if (a & 0x7fff_ffff) < (b & 0x7fff_ffff) {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut ea, &mut eb);
+    }
+    let sa = a & 0x8000_0000;
+    let sb = b & 0x8000_0000;
+    let diff = ea - eb;
+    if diff > 26 {
+        if sa == sb {
+            return a | 1;
+        }
+        // Opposite sign with |b| < 2^-26 * |a|: if a is the smallest normal
+        // exact power of two (ea == 1, frac == 0), subtracting any positive
+        // value drops into the subnormal range and flushes to zero.
+        if (a & 0x7fff_ffff) == 0x0080_0000 {
+            return sa;
+        }
+        return (a - 1) | 1;
+    }
+    let ma = ((1u64 << 23) | (a & 0x7f_ffff) as u64) << 26;
+    let mb = ((1u64 << 23) | (b & 0x7f_ffff) as u64) << (26 - diff);
+    let sum = if sa == sb {
+        ma + mb
+    } else {
+        let d = ma - mb;
+        if d == 0 {
+            return 0;
+        }
+        d
+    };
+    let top = 63 - sum.leading_zeros() as i32; // always in 25..=50
+    let exp = ea as i32 + (top - 49);
+    if exp <= 0 {
+        return sa;
+    }
+    if exp >= 255 {
+        return sa | 0x7f80_0000;
+    }
+    let drop = (top - 23) as u32; // always in 2..=27
+    let q = (sum >> drop) as u32;
+    let rem = sum & ((1u64 << drop) - 1);
+    let sig = (q & 0x7f_ffff) | u32::from(rem != 0);
+    sa | ((exp as u32) << 23) | sig
+}
+
+#[cold]
+#[inline(never)]
+fn bfadd_special(a: u32, b: u32, ea: u32, eb: u32) -> u32 {
+    if (a & 0x7fff_ffff) > 0x7f80_0000 || (b & 0x7fff_ffff) > 0x7f80_0000 {
+        return 0x7fc0_0000;
+    }
+    if ea == 255 {
+        if eb == 255 && (a ^ b) & 0x8000_0000 != 0 {
+            return 0x7fc0_0000;
+        }
+        return a;
+    }
+    if eb == 255 {
+        return b;
+    }
+    if ea == 0 && eb == 0 {
+        return (a & b) & 0x8000_0000;
+    }
+    if ea == 0 { b } else { a }
 }
 
 /// `BFDotAdd`: `acc + a0*b0 + a1*b1`.
@@ -260,5 +371,71 @@ mod tests {
         assert_eq!(fp[0][0] & 0xffff, 0x3f80);
         assert_eq!((fp[0][0] >> 16) & 0xffff, 0x3f81);
         assert_eq!(flags, IXC);
+    }
+
+    #[test]
+    fn fast_bfmul_and_bfadd_match_softfloat_bit_for_bit() {
+        let ref_mul = |a: u16, b: u16| {
+            fpmul(widen(a), widen(b), SINGLE, STD, Round::Nearest, &mut 0) as u32
+        };
+        let ref_add = |a: u32, b: u32| {
+            fpadd(a as u64, b as u64, SINGLE, STD, Round::Odd, &mut 0) as u32
+        };
+
+        // Exhaustive cross-product of tricky BF16 values.
+        let bf_edges: &[u16] = &[
+            0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f,
+            0x0080, 0x8080, 0x0081, 0x0100, 0x3f7f, 0x3f80,
+            0x3f81, 0xbf80, 0x7f7e, 0x7f7f, 0xff7f, 0x7f80,
+            0xff80, 0x7f81, 0x7fc0, 0xffff,
+        ];
+        for &a in bf_edges {
+            for &b in bf_edges {
+                assert_eq!(bfmul(a, b), ref_mul(a, b), "bfmul({a:#06x}, {b:#06x})");
+            }
+        }
+
+        // Exhaustive cross-product of tricky f32 values including diff 0..30 and
+        // exact powers of two near the subnormal boundary.
+        let f32_edges: &[u32] = &[
+            0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001, 0x007f_ffff, 0x807f_ffff,
+            0x0080_0000, 0x8080_0000, 0x0080_0001, 0x8080_0001, 0x0100_0000, 0x8100_0000,
+            0x0180_0000, 0x0e00_0000, 0x0d80_0000, 0x0d00_0000, 0x0c80_0000, 0x0c00_0000,
+            0x3f80_0000, 0xbf80_0000, 0x3f80_0001, 0x3f80_0002, 0x3fff_ffff, 0xbfff_ffff,
+            0x7f7f_fffe, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000, 0xff80_0000, 0x7f80_0001,
+            0x7fc0_0000, 0xffff_ffff,
+        ];
+        for &a in f32_edges {
+            for &b in f32_edges {
+                assert_eq!(bfadd(a, b), ref_add(a, b), "bfadd({a:#010x}, {b:#010x})");
+            }
+        }
+
+        // Deterministic PRNG sweep across 50,000 random pairs including close exponents.
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..50_000 {
+            let r = next();
+            let a16 = r as u16;
+            let b16 = (r >> 16) as u16;
+            assert_eq!(bfmul(a16, b16), ref_mul(a16, b16), "bfmul({a16:#06x}, {b16:#06x})");
+
+            let a32 = r as u32;
+            // Bias half the cases to close exponents (diff 0..31) to hit every shift path.
+            let b32 = if (r >> 63) != 0 {
+                let ea = (a32 >> 23) & 0xff;
+                let delta = ((r >> 58) & 0x1f) as u32;
+                let eb = ea.saturating_sub(delta);
+                ((r >> 32) as u32 & 0x807f_ffff) | (eb << 23)
+            } else {
+                (r >> 32) as u32
+            };
+            assert_eq!(bfadd(a32, b32), ref_add(a32, b32), "bfadd({a32:#010x}, {b32:#010x})");
+        }
     }
 }

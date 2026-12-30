@@ -220,12 +220,13 @@ fn claim_session_terminal() -> Option<(fs_tty::tty::User, c_int)> {
 /// reference through two frames that have nothing else to say about it.
 #[derive(Default)]
 pub struct Deferred {
-    /// The group's `ITIMER_REAL` handle, or `TIMER_NONE`.
-    itimer: std::cell::Cell<u64>,
-    /// The group's POSIX timer table.
-    posix: std::cell::Cell<Option<Box<kernel_posixtimers::Timers>>>,
-    /// The process this exit was the end of.
-    exited: std::cell::Cell<Option<Exited>>,
+    /// Armed `ITIMER_REAL` handles to free outside `pids_lock`.
+    itimers: std::cell::RefCell<Vec<u64>>,
+    /// Released groups' POSIX timer tables (multiple groups may be reaped in
+    /// one `leave()` pass when an exiting tracer releases zombie tracees).
+    posix: std::cell::RefCell<Vec<kernel_posixtimers::Timers>>,
+    /// Processes ended during this pass, for the embedder's hook.
+    exited: std::cell::RefCell<Vec<Exited>>,
 }
 
 /// A process that has ended, for the embedder's hook.
@@ -241,18 +242,20 @@ impl Deferred {
     }
 
     fn itimer(&self, armed: u64) {
-        debug_assert_eq!(self.itimer.get(), 0, "two groups' timers in one Deferred");
-        self.itimer.set(armed);
+        if armed != 0 {
+            self.itimers.borrow_mut().push(armed);
+        }
     }
 
     fn posix(&self, timers: Option<Box<kernel_posixtimers::Timers>>) {
-        let previous = self.posix.replace(timers);
-        debug_assert!(previous.is_none(), "two groups' timer tables in one Deferred");
+        if let Some(timers) = timers {
+            self.posix.borrow_mut().push(*timers);
+        }
     }
 
     /// The exiting thread was the last of process `pid`.
     fn exited(&self, pid: c_int, status: c_int) {
-        self.exited.set(Some(Exited { pid, status }));
+        self.exited.borrow_mut().push(Exited { pid, status });
     }
 }
 
@@ -262,13 +265,12 @@ impl Drop for Deferred {
             !kernel_pids::held_by_this_thread(),
             "Deferred dropped under pids_lock, which is the deadlock it exists to avoid"
         );
-        let armed = self.itimer.replace(0);
-        if armed != 0 {
+        for armed in self.itimers.get_mut().drain(..) {
             util_timer::timer_free(armed);
         }
-        // Taken out of a dead group under `pids_lock`; dropped here, without it.
-        drop(self.posix.take());
-        if let Some(exited) = self.exited.take() {
+        // Taken out of dead groups under `pids_lock`; dropped here, without it.
+        self.posix.get_mut().clear();
+        for exited in self.exited.get_mut().drain(..) {
             tell_embedder(&exited);
         }
     }

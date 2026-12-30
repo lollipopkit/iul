@@ -37,23 +37,25 @@ fn a_host_refusal_partway_still_settles_the_budget_and_the_tlbs() {
     let before = anon_pages_used();
     // SAFETY: just made, and this thread holds neither side of its lock.
     let mut held = unsafe { memlock::WriteGuard::new(mem) };
-    // An anonymous PROT_NONE page, which is not charged, then the file page.
+    // An anonymous PROT_NONE page (uncharged, widened), an RWX page (narrowed to
+    // RW so TLBs must drop), then the read-only shared file page (host refuses).
     held.map_nothing(0x1000, 1, ffi::P_NOACCESS).unwrap();
+    held.map_nothing(0x1001, 1, ffi::P_READ | ffi::P_WRITE | ffi::P_EXEC).unwrap();
     // SAFETY: `shared` is a host mapping of `host_page` bytes, owned from here.
-    unsafe { held.map(0x1001, 1, shared, 0, ffi::P_READ | ffi::P_SHARED) }.unwrap();
-    assert_eq!(anon_pages_used(), before, "a PROT_NONE page is not charged");
+    unsafe { held.map(0x1002, 1, shared, 0, ffi::P_READ | ffi::P_SHARED) }.unwrap();
+    assert_eq!(anon_pages_used(), before + 1, "only the RWX anonymous page is charged");
 
     let changes = unsafe { (*mem).mmu.changes.load(Ordering::Acquire) };
-    let r = held.set_flags(0x1000, 2, (ffi::P_READ | ffi::P_WRITE) as i32);
+    let r = held.set_flags(0x1000, 3, (ffi::P_READ | ffi::P_WRITE) as i32);
     assert!(r.is_err(), "the host refused to make a read-only descriptor's shared page writable");
     assert_ne!(held.pt(0x1000).unwrap().flags() & ffi::P_WRITE, 0, "the page before it changed");
-    assert_eq!(anon_pages_used(), before + 1, "the anonymous page made writable is charged");
+    assert_eq!(anon_pages_used(), before + 2, "the anonymous page made writable is charged");
     assert!(
         unsafe { (*mem).mmu.changes.load(Ordering::Acquire) } > changes,
-        "every thread's cached translations of the changed page are dropped"
+        "every thread's cached translations of the narrowed page are dropped"
     );
 
-    held.unmap_always(0x1000, 2);
+    held.unmap_always(0x1000, 3);
     assert_eq!(anon_pages_used(), before, "and unmapping it gives the charge back");
     drop(held);
     unsafe { pagetable::mem_destroy(mem) };

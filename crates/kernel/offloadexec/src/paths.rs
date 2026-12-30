@@ -37,11 +37,9 @@ impl Place {
     /// on the way is missing, say, or is not one.
     pub(super) fn of(path: &[u8]) -> Result<Place, c_int> {
         let follow = ffi::N_SYMLINK_FOLLOW as c_int;
-        let mut path = fs_generic::normalize::resolve(ffi::At::Pwd, path, follow)?.path;
-        path.push(0);
-        let mount = fs_mounttable::find_mount_and_trim_path(&mut path);
-        path.truncate(ffi::path_bytes(&path).len());
-        Ok(Place { mount, within: path })
+        let resolved = fs_generic::normalize::resolve(ffi::At::Pwd, path, follow)?;
+        let (mount, trim) = fs_mounttable::find_mount_for_bytes(&resolved.path);
+        Ok(Place { mount, within: resolved.path[trim..].to_vec() })
     }
 
     /// The directory it is in, which for a mount's root is itself.

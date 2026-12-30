@@ -70,8 +70,13 @@ impl Given {
         // one function over. See
         // `docs/changelog/2026-09-12-a-failed-clone-released-a-published-tasks-objects.md`
         // for why it is unreproducible and was found by reading.
-        let (fs, files, mm) = {
+        let (fs, files, mm, nsproxy) = {
             let _pids = Pids::take();
+            // Swap out `nsproxy` under `pids_lock` and drop it outside so a
+            // newly-unshared mount namespace (`CLONE_NEWNS`) never runs
+            // `mounttable::Table::drop` / `Superblock::drop` under `pids_lock`
+            // if `NewTask::drop` / `Unstarted::drop` runs `task_destroy`.
+            let old_ns = task.detach_nsproxy();
             (
                 if self.fs { task.fs.take() } else { None },
                 if self.files { task.files.take() } else { None },
@@ -83,10 +88,12 @@ impl Given {
                 } else {
                     None
                 },
+                old_ns,
             )
         };
         drop(fs);
         drop(files);
+        drop(nsproxy);
         if mm.is_some() {
                 // `cpu.mmu` aliases into the `mm` allocation and outlives it
                 // otherwise. Nothing can read it here -- the child has no host

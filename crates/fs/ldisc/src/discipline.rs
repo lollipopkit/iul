@@ -107,6 +107,24 @@ impl Discipline {
         }
     }
 
+    /// Whether `t` leaves every incoming byte untouched, un-signalled,
+    /// un-echoed, and immediately readable (`cfmakeraw` and similar raw modes).
+    #[inline]
+    pub fn is_raw_passthrough(t: &Termios) -> bool {
+        t.lflags & (ISIG | ICANON | ECHO) == 0 && t.iflags & (IGNCR | ICRNL | INLCR) == 0
+    }
+
+    /// Bulk fast path for [`Discipline::input`] when [`Self::is_raw_passthrough`]
+    /// holds. Returns how many bytes from `bytes` were appended, or `None` if
+    /// the mode requires per-byte processing.
+    #[inline]
+    pub fn input_raw_slice(&mut self, t: &Termios, bytes: &[u8]) -> Option<usize> {
+        if !Self::is_raw_passthrough(t) {
+            return None;
+        }
+        Some(self.buffer.push_raw_slice(bytes))
+    }
+
     /// Feeds one byte.
     ///
     /// The input flags first, in either mode: `c_iflag` is about the line and
@@ -670,6 +688,32 @@ mod tests {
         let mut d = Discipline::new();
         feed(&mut d, &t, b"xy");
         assert_eq!(d.take_echo(), b"xy");
+    }
+
+    #[test]
+    fn input_raw_slice_matches_bytewise_and_rejects_non_raw_modes() {
+        let raw = Termios {
+            iflags: 0,
+            lflags: 0,
+            ..Default::default()
+        };
+        let mut d = Discipline::new();
+        assert_eq!(d.input_raw_slice(&raw, b"hello\r\n\x03"), Some(8));
+        let mut out = [0u8; 8];
+        assert_eq!(d.buffer.read(&mut out), 8);
+        assert_eq!(&out, b"hello\r\n\x03");
+
+        // Any signal/canonical/echo/input-translation flag declines bulk mode.
+        for bad in [
+            Termios { lflags: ISIG, ..raw },
+            Termios { lflags: ICANON, ..raw },
+            Termios { lflags: ECHO, ..raw },
+            Termios { iflags: ICRNL, ..raw },
+            Termios { iflags: IGNCR, ..raw },
+            Termios { iflags: INLCR, ..raw },
+        ] {
+            assert_eq!(d.input_raw_slice(&bad, b"x"), None);
+        }
     }
 
     // --- backpressure ---

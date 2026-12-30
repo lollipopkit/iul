@@ -34,13 +34,17 @@ unsafe fn borrow_watchers(raw: *const Watchers) -> ManuallyDrop<Arc<Watchers>> {
     ManuallyDrop::new(unsafe { Arc::from_raw(raw) })
 }
 
+/// Give back the reference `pty_open_fake` handed over. The session's own
+/// descriptors hold references of their own, so this is safe while it runs.
+///
 /// # Safety
-/// `raw` must be a terminal the caller holds a user of, and must not be used
-/// afterwards.
-pub unsafe fn tty_release(raw: *const Tty) {
+/// `raw` is null, or came from `pty_open_fake` / `tty_open_external` and is
+/// not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tty_release(raw: *mut Tty) {
     if !raw.is_null() {
         // SAFETY: the caller's user, which this takes over and drops.
-        drop(unsafe { tty::User::from_raw(raw) });
+        drop(unsafe { tty::User::from_raw(raw.cast_const()) });
     }
 }
 
@@ -51,7 +55,8 @@ pub unsafe fn tty_release(raw: *const Tty) {
 ///
 /// # Safety
 /// `raw` is null, or a terminal the caller holds a user of.
-pub unsafe fn tty_hangup(raw: *const Tty) {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tty_hangup(raw: *const Tty) {
     if !raw.is_null() {
         tty::close_external(&*unsafe { borrow(raw) });
     }
@@ -81,20 +86,29 @@ pub unsafe extern "C" fn tty_open(
 // `tty_read`, `tty_write`, `tty_poll`, `tty_claim` and `tty_disown`'s callers,
 // which is why those five went the same day with no caller left.
 
-/// Bytes arriving from the driver side: the console's reader thread, or the
-/// other end of a pty.
+/// Bytes typed into the terminal `pty_open_fake` made: what its session reads
+/// on fd 0. The count taken, `_EAGAIN` when the input queue is full and
+/// `blocking` is false, or another negative errno.
 ///
 /// # Safety
-/// `raw` is null, or a live `Tty` the caller holds a reference to.
-///
-/// `buf` was a `(*const u8, usize)` pair until 2026-09-15, with a
-/// `buf.is_null() && len != 0` arm; the one caller passes a single byte as
-/// `&raw const ch, 1`, which is `std::slice::from_ref`.
-pub unsafe fn tty_input(raw: *const Tty, buf: &[u8], blocking: bool) -> isize {
-    if raw.is_null() {
+/// `raw` is null or came from `pty_open_fake` and has not been released; `buf`
+/// is readable for `len` bytes when `len > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tty_input(
+    raw: *const Tty,
+    buf: *const std::ffi::c_void,
+    len: usize,
+    blocking: bool,
+) -> isize {
+    if len == 0 {
+        return 0;
+    }
+    if raw.is_null() || buf.is_null() {
         return tty::EINVAL as isize;
     }
-    tty::input(&*unsafe { borrow(raw) }, buf, blocking)
+    // SAFETY: the caller's contract.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+    tty::input(&*unsafe { borrow(raw) }, bytes, blocking)
 }
 
 /// # Safety

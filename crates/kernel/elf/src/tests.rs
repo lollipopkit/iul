@@ -536,3 +536,20 @@ fn an_unterminated_interpreter_path_is_refused() {
     assert_eq!(interp_path(b""), Err(ENOEXEC));
     assert_eq!(interp_path(b"\0\0"), Err(ENOEXEC), "an empty path");
 }
+
+#[test]
+fn load_span_handles_unsorted_and_nonzero_base_segments() {
+    // Unsorted PT_LOAD segments with non-zero lowest vaddr, plus a non-LOAD segment.
+    let segs = [
+        load(0x50000, 0x2500), // pages 0x50..0x53
+        Segment { kind: PT_INTERP, vaddr: 0x1000, memsize: 0x1000, ..load(0, 0) },
+        load(0x20000, 0x1000), // page 0x20..0x21
+    ];
+    assert_eq!(load_span(&segs, PAGE), Some((0x20, 0x33)));
+    assert_eq!(span_pages(&segs, PAGE), Some(0x33));
+
+    // No PT_LOAD segments -> None.
+    assert_eq!(load_span(&[], PAGE), None);
+    // Overflowing segment end -> None.
+    assert_eq!(load_span(&[load(u64::MAX - 10, 100)], PAGE), None);
+}

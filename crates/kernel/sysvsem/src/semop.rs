@@ -105,7 +105,17 @@ fn semop_inner(
                     count(&mut s, sem_num, wait_zero);
                     counted = Some(want_slot);
                 }
-                let left = deadline.map(|d| Duration::from_nanos(d.saturating_sub(util_timeabi::monotonic_ns())));
+                let left = match deadline {
+                    Some(d) => {
+                        let now = util_timeabi::monotonic_ns();
+                        if now >= d {
+                            uncount(&mut s, &mut counted);
+                            return Err(Errno::EAGAIN);
+                        }
+                        Some(Duration::from_nanos(d - now))
+                    }
+                    None => None,
+                };
                 match s.wait(CHANGED, left) {
                     Woke::Notified => {}
                     Woke::Interrupted => {

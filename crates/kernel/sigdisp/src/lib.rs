@@ -176,10 +176,13 @@ impl Table {
         valid(sig).then(|| self.actions[sig as usize])
     }
 
-    pub fn set(&mut self, sig: c_int, d: Disposition) -> bool {
+    pub fn set(&mut self, sig: c_int, mut d: Disposition) -> bool {
         if !valid(sig) {
             return false;
         }
+        // Linux's `do_sigaction` strips SIGKILL and SIGSTOP from `sa_mask`
+        // silently (`sigdelsetmask`); callers commonly use `sigfillset`.
+        d.mask = maskable(d.mask);
         self.actions[sig as usize] = d;
         true
     }

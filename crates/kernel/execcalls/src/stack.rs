@@ -32,21 +32,22 @@ pub(super) fn place_image(
 
     let mut load_addr = 0u64;
     let mut load_addr_set = false;
-    let mut bias = 0u64;
+    let (base_page, min_page, bias) = if image.header.dynamic != 0 {
+        // See the giant comment in linux/fs/binfmt_elf.c, around line 950.
+        // ARM64: always use dynamic placement, to avoid conflicts with
+        // V8's CodeRange hint at 0x574c0000 -- the x86 bias 0x56555000
+        // places large binaries like node right on top of it.
+        image.find_placement(&mut held).map_err(fatal)?
+    } else {
+        (0u64, 0u64, 0u64)
+    };
     let (mut start_code, mut end_code, mut start_data, mut end_data) = (u64::MAX, 0u64, 0u64, 0u64);
 
     for seg in &image.segments {
         if seg.kind != elf::PT_LOAD {
             continue;
         }
-        if !load_addr_set && image.header.dynamic != 0 {
-            // See the giant comment in linux/fs/binfmt_elf.c, around line 950.
-            // ARM64: always use dynamic placement, to avoid conflicts with
-            // V8's CodeRange hint at 0x574c0000 -- the x86 bias 0x56555000
-            // places large binaries like node right on top of it.
-            bias = image.find_hole(&mut held);
-        }
-        load_entry(seg, bias, file, &mut held).map_err(fatal)?;
+        load_entry(seg, base_page, min_page, file, &mut held).map_err(fatal)?;
 
         let exec = seg.flags & elf::PH_X != 0;
         let end = seg.vaddr.wrapping_add(seg.filesize);
@@ -80,12 +81,17 @@ pub(super) fn place_image(
 
     let mut interp_base = 0u64;
     if let Some((_, interp_file, interp_image)) = interp {
-        interp_base = interp_image.find_hole(&mut held);
+        let (ibase_page, imin_page, ibias) = if interp_image.header.dynamic != 0 {
+            interp_image.find_placement(&mut held).map_err(fatal)?
+        } else {
+            (0u64, 0u64, 0u64)
+        };
+        interp_base = ibias;
         for seg in interp_image.segments.iter().rev() {
             if seg.kind != elf::PT_LOAD {
                 continue;
             }
-            load_entry(seg, interp_base, interp_file, &mut held).map_err(fatal)?;
+            load_entry(seg, ibase_page, imin_page, interp_file, &mut held).map_err(fatal)?;
         }
         entry = interp_base.wrapping_add(interp_image.header.entry);
     }
@@ -297,23 +303,14 @@ pub(super) fn finish_stack(
         stack_start: sp,
     });
 
-    // The CPU. Every general-purpose register is zeroed: a new image inherits
-    // nothing, and what was in them belonged to the program that is gone.
+    // The CPU. Every architectural register (GPRs, SIMD/FP, TPIDR_EL0, NZCV,
+    // DIT, exclusive monitor, FPCR/FPSR) is reset: a new image inherits
+    // nothing from the program that is gone.
     // Field writes through the pointer, not a `&mut cpu_state`: a signal
     // sender on another thread stores to `_poked` through `poked_ptr`.
     let cpu = taskview::current_cpu();
     unsafe {
-        (*cpu).sp = sp;
-        (*cpu).pc = at.entry;
-        (*cpu).regs = [0; 31];
-        (*cpu).nzcv = 0;
-        (*cpu).dit = false;
-        (*cpu).nf = 0;
-        (*cpu).zf = 0;
-        (*cpu).cf = 0;
-        (*cpu).vf = 0;
-        // The default rounding mode, in the hardware as well as in cpu_state.
-        taskview::cpu::fp_reset(cpu);
+        taskview::cpu::reset_for_exec(cpu, sp, at.entry);
     }
     Ok(())
 }

@@ -161,7 +161,7 @@ dependencies = [
 name = "cpuoffsets"
 version = "0.2.1"
 dependencies = [
- "kernel-taskview",
+ "emu-abi",
 ]
 
 [[package]]
@@ -209,6 +209,7 @@ version = "0.2.1"
 dependencies = [
  "emu-abi",
  "libc",
+ "rustix",
 ]
 
 [[package]]
@@ -888,7 +889,6 @@ dependencies = [
  "ldisc",
  "msghdr",
  "path",
- "pollindex",
  "proc",
  "realfs",
  "rwabi",
@@ -1051,7 +1051,6 @@ dependencies = [
  "util-iulenv",
  "util-locks",
  "util-logline",
- "util-mempressure",
 ]
 
 [[package]]
@@ -1224,6 +1223,7 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
+ "rustix",
  "util-errno",
  "util-strace",
 ]
@@ -1686,7 +1686,6 @@ dependencies = [
  "kernel-taskview",
  "kernel-usercopy",
  "libc",
- "pollindex",
  "util-errno",
  "util-plain",
  "util-strace",
@@ -2369,10 +2368,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "pollindex"
-version = "0.2.1"
-
-[[package]]
 name = "proc"
 version = "0.2.1"
 dependencies = [
@@ -2729,10 +2724,6 @@ dependencies = [
  "libc",
  "util-fifo",
 ]
-
-[[package]]
-name = "util-mempressure"
-version = "0.2.1"
 
 [[package]]
 name = "util-plain"

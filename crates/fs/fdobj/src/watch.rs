@@ -184,9 +184,7 @@ mod tests {
         inotify::set_report_hook(hear);
         let mount = fs_mounttable::DetachedMount::leak(&Counting, 1);
         let mut fd = ffi::fd::with_ops(None);
-        // Never published, so the reference is never given back: the mount is
-        // for ever.
-        fd.mount = mount.as_ptr();
+        fd.mount = Some(mount.retain());
         fd.type_ = ffi::S_IFREG as ffi::mode_t_;
         fd.inode = Some(std::sync::Arc::new(ffi::inode_data::new(FILE, None)));
         let write = || fd_touched(&fd, inotify::IN_MODIFY);
@@ -212,7 +210,7 @@ mod tests {
         // writing a live hardlink first and an unlinked/empty-path description
         // second (or vice versa) never pollutes the other description.
         let mut fd2 = ffi::fd::with_ops(None);
-        fd2.mount = mount.as_ptr();
+        fd2.mount = Some(mount.retain());
         fd2.type_ = ffi::S_IFREG as ffi::mode_t_;
         fd2.inode = fd.inode.clone();
         LINKS.store(2, Ordering::Relaxed);

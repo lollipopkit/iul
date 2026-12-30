@@ -243,8 +243,8 @@ pub struct fd {
     /// compare-exchange this replaced had to be written for, and that
     /// `get_or_init` does not have.
     pub fs_data: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
-    /// The mount this was opened through.
-    pub mount: *mut mount,
+    /// The mount this was opened through, held as a counted [`crate::MountRef`].
+    pub mount: Option<crate::MountRef>,
     /// The host descriptor behind it, for a realfs or fakefs file, a socket or
     /// a memfd. Seeks on it need the lock. Read with [`fd::host`].
     ///
@@ -422,16 +422,8 @@ impl fd {
     }
 
     /// The mount this was opened through, if it has one.
-    ///
-    /// Safe because a description **holds a reference** on its mount: taken
-    /// by `NewFd::set_mount` before the description is published and given back
-    /// by `fd_finalize` after the last reference to the description goes. So
-    /// the mount outlives any borrow of the description, and a mount is only
-    /// written through `&mut` while its count is zero -- at `do_mount`, before
-    /// it is in the table, and at `fs_mount::destroy`, after.
     pub fn mount(&self) -> Option<&mount> {
-        // SAFETY: as above.
-        unsafe { self.mount.as_ref() }
+        self.mount.as_deref()
     }
 
     /// The inode this was opened on, if its filesystem has an inode table.
@@ -580,14 +572,12 @@ mod closing {
     }
 }
 
-// SAFETY: every field a published description's operations write is an
-// atomic, a lock or a `OnceLock`; `mount` is a raw pointer written only before
-// publication (`NewFd::set_mount`) and read after, and `finalizer` is a plain
-// `fn` written only by the owner of an unpublished description and taken by
-// `Drop`, which has the only reference left.
-unsafe impl Send for fd {}
-// SAFETY: as `Send`.
-unsafe impl Sync for fd {}
+// No `unsafe impl Send`/`Sync`: every field of `fd` is `Send + Sync` on its
+// own now that `mount` is `Option<MountRef>`, so the compiler verifies it.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<fd>();
+};
 
 /// Optional callback run after a socket `FdOwned` drops its reference,
 /// used by `fs-unixpeer` to collect unreachable `SCM_RIGHTS` reference cycles.

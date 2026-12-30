@@ -91,13 +91,18 @@ pub fn sys_ioprio_get(which: c_int, who: c_int) -> Result<c_int, Errno> {
     // question about one task answers 0 and about its group answers the default
     // -- see procattr::ioprio_best.
     let tasks = tasks_named(&pids, which, who);
-    if tasks.is_empty() {
+    let mut iter = tasks.iter().map(|t| t.attr().ioprio());
+    let Some(first) = iter.next() else {
         return Err(Errno::ESRCH);
-    }
-    Ok(tasks
-        .iter()
-        .map(|t| t.attr().ioprio())
-        .fold(kernel_procattr::IOPRIO_BEST_DEFAULT, kernel_procattr::ioprio_best))
+    };
+    // Normalize `IOPRIO_CLASS_NONE` (0) to `IOPRIO_BEST_DEFAULT` without
+    // clamping groups/users whose tasks are all lower priority (e.g. IDLE or
+    // BE:7) up to BE:4.
+    let best = iter.fold(
+        kernel_procattr::ioprio_best(first, first),
+        kernel_procattr::ioprio_best,
+    );
+    Ok(best)
 }
 
 pub fn sys_ioprio_set(which: c_int, who: c_int, ioprio: c_int) -> Result<(), Errno> {

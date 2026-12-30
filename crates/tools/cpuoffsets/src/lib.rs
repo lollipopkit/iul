@@ -33,10 +33,7 @@
 use std::fmt::Write as _;
 use std::mem::offset_of;
 
-use taskview::ffi::cpu_state;
-
-// The shared Rust types and constants are re-exported by kernel-taskview.
-use taskview::ffi;
+use emu_abi::{self as ffi, cpu_state};
 
 /// `CPU_x0` .. `CPU_x30`.
 ///
@@ -75,10 +72,6 @@ pub fn text() -> String {
             ("sp", offset_of!(cpu_state, sp)),
             ("pc", offset_of!(cpu_state, pc)),
             ("tls_ptr", offset_of!(cpu_state, tls_ptr)),
-            ("nf", offset_of!(cpu_state, nf)),
-            ("zf", offset_of!(cpu_state, zf)),
-            ("cf", offset_of!(cpu_state, cf)),
-            ("vf", offset_of!(cpu_state, vf)),
             ("nzcv", offset_of!(cpu_state, nzcv)),
             ("fp", offset_of!(cpu_state, fp)),
             ("fpcr", offset_of!(cpu_state, fpcr)),
@@ -98,7 +91,6 @@ pub fn text() -> String {
             ),
             ("fault_code_pc", offset_of!(cpu_state, fault_code_pc)),
             ("poked_ptr", offset_of!(cpu_state, poked_ptr)),
-            ("dit", offset_of!(cpu_state, dit)),
         ],
     );
 
@@ -166,8 +158,8 @@ pub fn text() -> String {
     );
 
     // Plain constants the gadgets use, not offsets.
-    let _ = writeln!(out, "#define MEM_READ {}", taskview::ffi::MEM_READ);
-    let _ = writeln!(out, "#define MEM_WRITE {}", taskview::ffi::MEM_WRITE);
+    let _ = writeln!(out, "#define MEM_READ {}", ffi::MEM_READ);
+    let _ = writeln!(out, "#define MEM_WRITE {}", ffi::MEM_WRITE);
     let _ = writeln!(out, "#define FPCR_GUEST_BITS {}", ffi::FPCR_GUEST_BITS);
     let _ = writeln!(out, "#define FIBER_CACHE_SIZE {}", ffi::FIBER_CACHE_SIZE);
 

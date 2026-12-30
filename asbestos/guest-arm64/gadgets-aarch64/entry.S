@@ -139,7 +139,7 @@ leave:
 // **Nothing emits this**, and that is what it is for: the hook is a place a
 // build under investigation can put something without touching a gadget, which
 // is what `crates/asbestos/diag`'s `jit_trace_regs` says about the no-op it
-// calls. Kept deliberately, like `calc_addr_imm_fast` in memory.S.
+// calls.
 .gadget trace
     str _ops, [_cpu, #CPU_pc]  // Update guest PC for the trace function
 
@@ -179,4 +179,27 @@ leave:
 .global NAME(jit_crash_trampoline)
 NAME(jit_crash_trampoline):
     mov w0, #INT_JIT_CRASH
+    b leave
+
+/*
+ * fiber_abort_exec - Non-local return from a nested `prebuilt_call` whose
+ * guest callee executed `execve`, back to the single outer `fiber_enter` call
+ * site in the depth-0 run loop without leaking host stack frames.
+ *
+ * Arguments:
+ *   x0 - Pointer to the depth-0 `fiber_frame` whose `jit_exit_sp` holds the
+ *        outer `fiber_enter` SP (with d8-d15 saved directly below it by
+ *        `gadget_prebuilt_entry`).
+ *   w1 - Interrupt code to return from `fiber_enter` (`INT_EXEC_RESTART`).
+ */
+.global NAME(fiber_abort_exec)
+NAME(fiber_abort_exec):
+    ldr x8, [x0, #LOCAL_jit_exit_sp]
+    sub sp, x8, #0x40
+    ldp d8, d9, [sp]
+    ldp d10, d11, [sp, #0x10]
+    ldp d12, d13, [sp, #0x20]
+    ldp d14, d15, [sp, #0x30]
+    add sp, sp, #0x40
+    mov w0, w1
     b leave

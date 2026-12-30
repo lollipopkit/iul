@@ -323,8 +323,8 @@ fn pollers_are_told_with_the_pipe_unlocked() {
         assert!(listed.reserve(&watcher));
         listed.commit(&watcher, 0);
     }
-    r.watch(&list);
-    w.watch(&list);
+    assert!(r.watch(&list));
+    assert!(w.watch(&list));
     let step = |what: &str, want: i32| {
         assert_eq!(asks.told.swap(0, Relaxed), want as u32, "{what} tells the pollers");
         assert_eq!(asks.refused.swap(0, Relaxed), 0, "{what} does so with the lock dropped");

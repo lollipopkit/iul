@@ -669,24 +669,32 @@ impl ffi::FsOps for Fakefs {
         if is_under_readonly_bind_mount(mount, path) {
             return EROFS;
         }
+        if let Some((host, _)) = translate(mount, path) {
+            let Ok(host_c) = std::ffi::CString::new(host) else {
+                return EINVAL;
+            };
+            return realfs::realfs_utime_host(&host_c, atime, mtime, follow_links);
+        }
         realfs::realfs_utime(mount, path, atime, mtime, follow_links)
     }
     fn futime(
         &self,
         fd: &ffi::fd,
-        _atime: Option<ffi::timespec>,
-        _mtime: Option<ffi::timespec>,
+        atime: Option<ffi::timespec>,
+        mtime: Option<ffi::timespec>,
         _touch: bool,
     ) -> Option<c_int> {
-        opened_read_only(fd).then_some(EROFS)
+        if opened_read_only(fd) {
+            return Some(EROFS);
+        }
+        realfs::realfs_futime(fd, atime, mtime)
     }
 
     /// Extended attributes go on the host file, like the contents do: a fakefs
     /// keeps `meta.db` for what iOS gives an app no real ones of — ownership,
     /// modes and device nodes — and everything else is the file underneath.
-    /// `data/` paths are the guest's with the leading slash stripped, which is
-    /// exactly what realfs resolves against a root descriptor, so this is the
-    /// same forward as `statfs` above rather than a translation.
+    /// Bind-mounted paths translate directly to their host path so hook mounts
+    /// and graft mountpoints work without traversing data/ symlinks.
     fn xattr(&self,
         mount: &ffi::mount,
         path: &CStr,
@@ -695,6 +703,12 @@ impl ffi::FsOps for Fakefs {
     ) -> isize {
         if call.changes() && is_under_readonly_bind_mount(mount, path) {
             return EROFS as isize;
+        }
+        if let Some((host, _)) = translate(mount, path) {
+            let Ok(host_c) = std::ffi::CString::new(host) else {
+                return EINVAL as isize;
+            };
+            return realfs::xattr::realfs_xattr_host(&host_c, call, follow_links);
         }
         realfs::xattr::realfs_xattr(mount, path, call, follow_links)
     }

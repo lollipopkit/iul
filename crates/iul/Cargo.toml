@@ -121,7 +121,6 @@ inotify = { path = "../fs/inotify" }
 ldisc = { path = "../fs/ldisc" }
 fs-locks = { path = "../fs/locks" }
 path = { path = "../fs/path" }
-pollindex = { path = "../fs/pollindex" }
 fs-pollset = { path = "../fs/pollset" }
 proc = { path = "../fs/proc" }
 realfs = { path = "../fs/realfs" }

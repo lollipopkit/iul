@@ -220,17 +220,17 @@ fn the_c_entry_points_read_and_write_the_registers_they_name() {
     cpu.regs[0] = u64::MAX;
     cpu.regs[1] = 0xdead_beef_ffff_ffff;
     cpu.regs[2] = 0x0123_4567_89ab_cdef;
-    // CRC32CX W0, W1, X2: rd=0, size_log2=3 (8 bytes), castagnoli=1.
-    unsafe { crate::slow::slow_crc32(&mut cpu, std::ptr::null_mut(), 0, (1 << 8) | (2 << 16) | (3 << 24) | (1 << 26)) };
+    // CRC32CX W0, W1, X2: rd=0, rn=1, rm=2.
+    unsafe { crate::slow::slow_crc32cx(&mut cpu, std::ptr::null_mut(), 0, (1 << 8) | (2 << 16)) };
     assert_eq!(cpu.regs[0], 0x0000_0000_9a4f_27dc);
     // rd == rn == rm alias (CRC32W W2, W2, W2).
     cpu.regs[2] = 0x1234_5678_9abc_def0;
-    unsafe { crate::slow::slow_crc32(&mut cpu, std::ptr::null_mut(), 0, 2 | (2 << 8) | (2 << 16) | (2 << 24)) };
+    unsafe { crate::slow::slow_crc32w(&mut cpu, std::ptr::null_mut(), 0, 2 | (2 << 8) | (2 << 16)) };
     assert_eq!(cpu.regs[2], u64::from(crc32::update(0x9abc_def0, 0x1234_5678_9abc_def0, 4, false)));
     // WZR as source reads 0; WZR as destination leaves other registers untouched.
-    unsafe { crate::slow::slow_crc32(&mut cpu, std::ptr::null_mut(), 0, 3 | (31 << 8) | (31 << 16)) };
+    unsafe { crate::slow::slow_crc32b(&mut cpu, std::ptr::null_mut(), 0, 3 | (31 << 8) | (31 << 16)) };
     assert_eq!(cpu.regs[3], 0);
-    unsafe { crate::slow::slow_crc32(&mut cpu, std::ptr::null_mut(), 0, 31 | (1 << 8) | (2 << 16)) };
+    unsafe { crate::slow::slow_crc32b(&mut cpu, std::ptr::null_mut(), 0, 31 | (1 << 8) | (2 << 16)) };
     assert_eq!(cpu.regs[1], 0xdead_beef_ffff_ffff);
 }
 

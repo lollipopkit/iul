@@ -4,7 +4,7 @@ use std::ffi::{CStr, c_int};
 
 use crate::{EIO, io_err, root, rx_err};
 use crate::{
-    EINVAL, ENOENT, EROFS, EXDEV, ffi, fix_path,
+    EINVAL, ENOENT, EROFS, EXDEV, ensure_inode, ffi, fix_path,
     is_under_readonly_bind_mount, leaves_its_mount, mount_db, record_write, translate,
 };
 
@@ -34,29 +34,59 @@ pub fn fakefs_rs_link(mount: &ffi::mount,
         return 0;
     }
 
+    // Table bind mount: synthesize `src`'s meta.db row on demand if it has not
+    // been visited through fakefs yet, and perform the host hard link directly
+    // on translated host paths instead of traversing data/ graft symlinks.
+    let bind_hosts = match (&src_t, &dst_t) {
+        (Some((a, false)), Some((b, false))) => {
+            if ensure_inode(mount, src_c) == 0 {
+                return ENOENT;
+            }
+            Some((a.as_slice(), b.as_slice()))
+        }
+        _ => None,
+    };
+
     let db = mount_db(mount);
     let mut tx = db.write();
     if !tx.sound() {
         tx.rollback();
         return EIO;
     }
-    let err = realfs::realfs_link(mount, src, dst);
+    let err = match bind_hosts {
+        Some((a, b)) => match rustix::fs::link(a, b) {
+            Ok(()) => 0,
+            Err(e) => rx_err(e),
+        },
+        None => realfs::realfs_link(mount, src, dst),
+    };
     if err < 0 {
         tx.rollback();
         return err;
     }
+    let unlink_dst = || match bind_hosts {
+        Some((_, b)) => {
+            let _ = rustix::fs::unlink(b);
+        }
+        None => {
+            realfs::realfs_unlink(mount, dst);
+        }
+    };
     if !tx.link(src_c.to_bytes(), dst_c.to_bytes()) {
         // The host link is already made and the metadata is not, so `dst`
         // would be a file with no row -- which stat answers ENOENT for while
         // the host still holds a reference to the contents. Undone rather than
         // left, and the transaction goes back with it.
-        realfs::realfs_unlink(mount, dst);
+        unlink_dst();
         tx.rollback();
         return ENOENT;
     }
     if !tx.commit() {
-        realfs::realfs_unlink(mount, dst);
+        unlink_dst();
         return EIO;
+    }
+    if bind_hosts.is_some() {
+        record_write(dst_c);
     }
     0
 }

@@ -88,7 +88,13 @@ pub(crate) fn may_be_written(seals: u32, fd_writes: bool) -> bool {
 }
 
 /// Whether a `write` of `len` bytes at `pos` is refused, given the size.
+///
+/// Linux's `vfs_write` short-circuits zero-length writes to 0 before reaching
+/// shmem's seal checks, so `len == 0` is never refused by seals.
 pub(crate) fn write_refused(seals: u32, pos: i64, len: usize, size: i64) -> bool {
+    if len == 0 {
+        return false;
+    }
     if seals & (seal::WRITE | seal::FUTURE_WRITE) != 0 {
         return true;
     }
@@ -237,6 +243,18 @@ mod tests {
             "up to the end is fine under GROW"
         );
         assert!(write_refused(seal::GROW, 91, 10, 100), "past it is not");
+        assert!(
+            !write_refused(seal::GROW, 200, 0, 100),
+            "zero-length write cannot grow the file"
+        );
+        assert!(
+            !write_refused(seal::WRITE, 0, 0, 100),
+            "zero-length writes short-circuit before WRITE seal checks"
+        );
+        assert!(
+            !write_refused(seal::FUTURE_WRITE, 0, 0, 100),
+            "zero-length writes short-circuit before FUTURE_WRITE seal checks"
+        );
         assert!(
             write_refused(seal::GROW, i64::MAX, 1, 100),
             "and the sum does not wrap"

@@ -449,7 +449,7 @@ impl Drop for Run<'_> {
 ///
 /// Null means that there is nothing to read there, or that the compile failed, and the
 /// caller turns both into `INT_GPF`.
-fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
+fn block_for(run: &Run<'_>, ip: u64, bypass_cache: bool) -> *mut Block {
     let env = *util_iulenv::env();
 
     // IUL_NO_BLOCK_CACHE=2 never reuses a translated block, and IUL_NO_JIT_REUSE
@@ -459,11 +459,13 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
     let fresh =
         env.no_block_cache >= 2 || (env.no_jit_reuse && (0xc000_0000..0xe000_0000).contains(&ip));
     if !fresh {
-        let cached = run.cached(ip);
-        // SAFETY: a slot holds null or a block of this address space, and nothing
-        // frees one while this thread holds `jetsam_lock` for reading.
-        if !cached.is_null() && unsafe { (*cached).addr } == ip {
-            return cached;
+        if !bypass_cache {
+            let cached = run.cached(ip);
+            // SAFETY: a slot holds null or a block of this address space, and nothing
+            // frees one while this thread holds `jetsam_lock` for reading.
+            if !cached.is_null() && unsafe { (*cached).addr } == ip {
+                return cached;
+            }
         }
         run.count(&ST_BLOCK_CACHE_MISS);
         // Check the shared block cache before walking the page table: blocks
@@ -472,7 +474,9 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         // changes, so a hit here needs no page-table walk.
         let shared = run.asbestos.cache().lookup(ip);
         if !shared.is_null() {
-            run.set_cached(ip, shared);
+            if !bypass_cache {
+                run.set_cached(ip, shared);
+            }
             return shared;
         }
     }
@@ -517,7 +521,7 @@ fn block_for(run: &Run<'_>, ip: u64) -> *mut Block {
         unsafe { cache.insert(block) };
         run.count(&ST_BLOCK_COMPILE);
     }
-    if !fresh {
+    if !fresh && !bypass_cache {
         run.set_cached(ip, block);
     }
     block
@@ -596,6 +600,57 @@ fn chain(run: &Run<'_>, last: *mut Block, block: *mut Block) {
 pub(super) unsafe fn cpu_step_to_interrupt(cpu: *mut Cpu, tlb: *mut Tlb) -> c_int {
     // SAFETY: the caller's contract.
     unsafe { cpu_step_in_frame(cpu, tlb, None) }
+}
+
+enum OffloadStep {
+    Dispatched(c_int),
+    Fallthrough { offloaded_pc: bool },
+}
+
+/// # Safety
+/// `frame` and `tlb` are this guest thread's live frame and TLB, between blocks.
+#[cold]
+#[inline(never)]
+unsafe fn try_dispatch_offload(
+    run: &Run<'_>,
+    frame: *mut Frame,
+    tlb: *mut Tlb,
+    ip: u64,
+) -> OffloadStep {
+    // If a new symbol was bound late (after blocks were already chained
+    // or cached in `tlb.block_cache`), invalidate so calls to that
+    // symbol re-enter the dispatch loop.
+    let bind_gen = offloadsym::bind_generation();
+    if run.asbestos.offload_bind_gen.load(Ordering::Acquire) != bind_gen {
+        run.asbestos.invalidate_range(0, ffi::MEM_PAGES);
+        run.asbestos.offload_bind_gen.store(bind_gen, Ordering::Release);
+        if run.block_cache_stale() {
+            run.drop_stale_blocks();
+        }
+    }
+    // A handler copies guest memory by value, through the same lookup as
+    // everything else: after a `fork` or an `mmap` the entries that point
+    // into the parent's copy-on-write pages are stale by their stamps.
+    if run.mappings_moved() {
+        run.note_mappings_moved();
+    }
+    // SAFETY: this thread's CPU and TLB, between blocks.
+    let dispatched =
+        unsafe { offloadsym::native_offload_sym_dispatch(ip, &raw mut (*frame).cpu, tlb) };
+    if dispatched {
+        // The handler advanced the pc. Do what the gadget path would do
+        // about pokes and the timer, and go round again.
+        run.set_last_block(std::ptr::null_mut());
+        let next = if run.take_poke() || run.tick() & ((1 << 10) - 1) == 0 {
+            INT_TIMER
+        } else {
+            INT_NONE
+        };
+        return OffloadStep::Dispatched(next);
+    }
+    OffloadStep::Fallthrough {
+        offloaded_pc: offloadsym::is_registered_pc(ip),
+    }
 }
 
 /// Run until something interrupts, executing directly in `frame` at nesting
@@ -700,30 +755,20 @@ pub(super) unsafe fn cpu_step_in_frame(
         // Symbol-level offload, if an embedder registered anything. Lossless:
         // nothing registered, no match, or a handler that declines all fall
         // through to the gadgets.
+        let mut offloaded_pc = false;
         if offloadsym::native_offload_sym_active() {
-            // A handler copies guest memory by value, through the same lookup as
-            // everything else: after a `fork` or an `mmap` the entries that point
-            // into the parent's copy-on-write pages are stale by their stamps.
-            if run.mappings_moved() {
-                run.note_mappings_moved();
-            }
-            // SAFETY: this thread's CPU and TLB, between blocks.
-            let dispatched =
-                unsafe { offloadsym::native_offload_sym_dispatch(ip, &raw mut (*frame).cpu, tlb) };
-            if dispatched {
-                // The handler advanced the pc. Do what the gadget path would do
-                // about pokes and the timer, and go round again.
-                run.set_last_block(std::ptr::null_mut());
-                interrupt = if run.take_poke() || run.tick() & ((1 << 10) - 1) == 0 {
-                    INT_TIMER
-                } else {
-                    INT_NONE
-                };
-                continue;
+            match unsafe { try_dispatch_offload(&run, frame, tlb, ip) } {
+                OffloadStep::Dispatched(next) => {
+                    interrupt = next;
+                    continue;
+                }
+                OffloadStep::Fallthrough { offloaded_pc: is_reg } => {
+                    offloaded_pc = is_reg;
+                }
             }
         }
 
-        let block = block_for(&run, ip);
+        let block = block_for(&run, ip, offloaded_pc);
         if block.is_null() {
             run.fault_at(ip);
             interrupt = INT_GPF;
@@ -735,7 +780,12 @@ pub(super) unsafe fn cpu_step_in_frame(
         if util_iulenv::env().no_retcache {
             run.clear_ret_cache();
         }
-        chain(&run, run.last_block(), block);
+        // Never chain into a block whose entry PC has a registered symbol
+        // offload handler, otherwise a single `DECLINED` return would bypass
+        // future offload calls permanently.
+        if !offloaded_pc {
+            chain(&run, run.last_block(), block);
+        }
         run.set_last_block(block);
 
         // The block may be jetsam, and that is fine: nothing frees one until
@@ -751,19 +801,31 @@ pub(super) unsafe fn cpu_step_in_frame(
         // SAFETY: `block_for` answered it.
         interrupt = unsafe { run.enter(block) };
 
-        // A host SIGSEGV inside gadget code: the handler redirected to a
-        // trampoline that returns this, having already set `segfault_addr`. Go
-        // on from the start of the block that faulted. Everything cached points
-        // at the old host pages.
-        if interrupt == INT_JIT_CRASH {
-            run.resume_at_last_block();
-            run.drop_everything();
-            crash_retries += 1;
-            if crash_retries >= 16 {
-                interrupt = INT_GPF;
-                crash_retries = 0;
+        if interrupt != INT_NONE {
+            if interrupt == INT_EXEC_RESTART {
+                // `execve` inside a nested `prebuilt_call` already replaced the
+                // address space, released all outer `jetsam_lock` read holds, and
+                // destroyed `run.asbestos`. Abandon `run` without running `Drop`
+                // against the freed `Asbestos`.
+                std::mem::forget(run);
+                return INT_EXEC_RESTART;
+            }
+            // A host SIGSEGV inside gadget code: the handler redirected to a
+            // trampoline that returns this, having already set `segfault_addr`. Go
+            // on from the start of the block that faulted. Everything cached points
+            // at the old host pages.
+            if interrupt == INT_JIT_CRASH {
+                run.resume_at_last_block();
+                run.drop_everything();
+                crash_retries += 1;
+                if crash_retries >= 16 {
+                    interrupt = INT_GPF;
+                    crash_retries = 0;
+                } else {
+                    interrupt = INT_NONE;
+                }
             } else {
-                interrupt = INT_NONE;
+                crash_retries = 0;
             }
         } else {
             crash_retries = 0;

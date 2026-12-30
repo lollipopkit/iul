@@ -68,7 +68,7 @@ pub fn sys_name_to_handle_at(
     let st = if flags & ffi::AT_EMPTY_PATH_ as c_int != 0 && path.0[0] == 0 {
         match Itself::of(at_f)? {
             Itself::Named(at) => stat_at(at.at(), c".", follow)?,
-            Itself::Nameless(fd) => fs_fdobj::fd_fstat(&fd).map_err(Errno::from_negative_or_eio)?,
+            Itself::ByFd(fd) => fs_fdobj::fd_fstat(&fd).map_err(Errno::from_negative_or_eio)?,
         }
     } else {
         let at = at_of(at_f, &path)?;

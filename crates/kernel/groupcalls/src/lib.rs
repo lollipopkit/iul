@@ -211,9 +211,14 @@ pub fn group_leave_session(pids: &PidsHeld, group: GroupRef<'_>) {
 /// `pids_lock` itself and read the task's group, until 2026-09-30.
 pub fn group_setsid(pids: &PidsHeld, group: GroupRef<'_>) -> Result<Pid, Errno> {
     let new_sid = group.leader_pid();
-    // Already a session leader, or already a process-group leader: either way
-    // there is a group that would be split in two.
-    if group.pgid() == new_sid || group.sid() == new_sid {
+    // Already a session leader, already a process-group leader, or any other
+    // process still belongs to a process group whose pgid equals `new_sid`:
+    // creating a new session with pgid == new_sid would split that group across
+    // two sessions (Linux `ksys_setsid` checks `pid_task(pid, PIDTYPE_PGID)`).
+    if group.pgid() == new_sid
+        || group.sid() == new_sid
+        || kernel_pids::pgroup_at(pids, new_sid, 0).is_some()
+    {
         return Err(Errno::EPERM);
     }
     group_leave_session(pids, group);

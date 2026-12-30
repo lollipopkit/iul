@@ -217,6 +217,11 @@ fn wake_op(w1: Word, wake_max1: u32, w2: Word, wake_max2: u32, val3: u32) -> i64
     let Some(mut held) = ReadGuard::current() else {
         return EFAULT;
     };
+    // Validate `w1` (shared futex key lookup) before mutating `*uaddr2`, so an
+    // unmapped shared `uaddr1` fails with `EFAULT` without modifying `*uaddr2`.
+    if !w1.private && guestmem::futex_backing(&mut held, w1.addr) == kernel_futex::Backing::Unmapped {
+        return EFAULT;
+    }
     let old = futex_atomic_op(&mut held, w2.addr, decoded.op as c_int, decoded.oparg);
     drop(held);
     let old = match old {
@@ -441,13 +446,18 @@ mod tests {
         let d = decode_wake_op((0x7ff << 12) | 0x7ff).unwrap();
         assert_eq!(d.oparg, 2047);
         assert_eq!(d.cmparg, 2047);
-        // Nothing above bit 23 leaks into oparg. The opcode here is SET
-        // rather than every bit, because every bit includes OPARG_SHIFT and
-        // that is a different question -- see the next test.
-        let d = decode_wake_op(0x0fff_ffff).unwrap();
+        // Nothing above bit 23 leaks into oparg. Invalid `op` is rejected up
+        // front with `ENOSYS` before touching `*uaddr2`, whereas invalid `cmp`
+        // decodes so Linux's post-atomic `ENOSYS` ordering is preserved in
+        // `wake_op_compare`.
+        let d = decode_wake_op((guestmem::op::CMP_GE << 24) | 0x00ff_ffff).unwrap();
         assert_eq!(d.oparg, -1);
         assert_eq!(d.cmparg, -1);
         assert_eq!(d.op, guestmem::op::SET);
+        assert_eq!(decode_wake_op(5 << 28).err(), Some(ENOSYS));
+        let bad_cmp = decode_wake_op(6 << 24).unwrap();
+        assert_eq!(bad_cmp.cmp, 6);
+        assert_eq!(wake_op_compare(bad_cmp.cmp, 0, 0), Err(ENOSYS));
     }
 
     /// `FUTEX_OP_OPARG_SHIFT` turns the argument into a shift count, and a

@@ -24,8 +24,8 @@ use entry::Entry;
 use fs_fdobj::watch::{fd_touched, file_on, name_on};
 mod lookup;
 pub use lookup::{
-    generic_accessat, generic_fd_is_mount_root, generic_linkat, generic_statat, generic_statat_root,
-    generic_unlinkat,
+    generic_access_fd, generic_accessat, generic_fd_is_mount_root, generic_linkat, generic_statat,
+    generic_statat_root, generic_unlinkat,
 };
 
 #[path = "xattr.rs"]
@@ -37,8 +37,8 @@ pub use killpriv::{privs_changed, remove_privs};
 #[path = "ops.rs"]
 mod ops;
 pub use ops::{
-    event_of, generic_mkdirat, generic_mknodat, generic_readlinkat, generic_renameat, generic_rmdirat,
-    generic_seek, generic_setattrat, generic_symlinkat, generic_utime,
+    event_of, generic_futime, generic_mkdirat, generic_mknodat, generic_readlinkat, generic_renameat,
+    generic_rmdirat, generic_seek, generic_setattrat, generic_symlinkat, generic_utime,
 };
 // The Rust halves of the three `iul.h` declarations. A Rust caller uses these;
 // the `generic_*` above are the shims that convert `struct fd *at`.
@@ -108,10 +108,6 @@ impl PathBuf {
     /// The path as a C string, which it always is.
     fn as_cstr(&self) -> &CStr {
         CStr::from_bytes_until_nul(self.as_bytes_with_nul()).unwrap_or(c"")
-    }
-
-    fn len(&self) -> usize {
-        self.len
     }
 
     fn bytes(&self) -> &[u8] {

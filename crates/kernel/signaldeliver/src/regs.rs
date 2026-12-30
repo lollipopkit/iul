@@ -65,11 +65,10 @@ mod tests {
     use taskview::cpu::{fp_sync_to_host, set_nzcv};
 
     #[test]
-    fn set_nzcv_writes_both_places_and_masks_the_rest() {
+    fn set_nzcv_masks_non_flag_bits() {
         let mut cpu = ffi::cpu_state::default();
         unsafe { set_nzcv(&raw mut cpu, 0xa000_0f0f) };
         assert_eq!(cpu.nzcv, 0xa000_0000);
-        assert_eq!((cpu.nf, cpu.zf, cpu.cf, cpu.vf), (1, 0, 1, 0));
     }
 
     #[test]

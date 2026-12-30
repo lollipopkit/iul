@@ -142,40 +142,39 @@ pub fn realfs_mknod(mount: &ffi::mount,
         Ok(root) => root,
         Err(e) => return e,
     };
+    if u32::from(mode) & libc::S_IFMT as u32 == libc::S_IFSOCK as u32 {
+        let perms = u32::from(mode) & !(libc::S_IFMT as u32);
+        return make_socket_node(mount, path, perms);
+    }
+    mknod_in(root, at_path(path), mode)
+}
+
+/// Create a regular file or FIFO at an absolute host path (for fakefs bind mounts).
+pub fn realfs_mknod_host(host: &CStr, mode: u16) -> c_int {
+    mknod_in(fs::CWD, host, mode)
+}
+
+fn mknod_in(dir: BorrowedFd<'_>, path: &CStr, mode: u16) -> c_int {
     let perms = u32::from(mode) & !(libc::S_IFMT as u32);
-    {
-        match u32::from(mode) & libc::S_IFMT as u32 {
-            // The descriptor is closed as it drops. `close` can report an
-            // error, and that one is not worth one: the file exists.
-            x if x == libc::S_IFREG as u32 => status(
-                rx(fs::openat(
-                    root,
-                    at_path(path),
-                    OFlags::CREATE | OFlags::EXCL | OFlags::RDONLY,
-                    mode_of(perms),
-                ))
-                .map(drop),
-            ),
-            x if x == libc::S_IFIFO as u32 => {
-                // `mkfifoat`, which Darwin has. This used to change the
-                // process's working directory and change it back, under a
-                // global lock, on the stated grounds that there is no
-                // `mkfifoat` -- and the working directory is process-wide, so
-                // a guest calling `mkfifo(3)` moved it for every thread for
-                // the duration and serialised every other caller behind the
-                // lock that made that safe.
-                //
-                // `crates/tools/fakefsify` had the same comment and the same
-                // call, and there it was a bug rather than a cost: it did the
-                // chdir *without* a lock, so two concurrent imports created
-                // each other's FIFOs.
-                status(make_fifo(root, at_path(path), perms as libc::mode_t, mkfifoat()))
-            }
-            x if x == libc::S_IFSOCK as u32 => make_socket_node(mount, path, perms),
-            // A host directory cannot hold a device node — making one needs
-            // root on a Mac and is impossible on iOS.
-            _ => errno::EPERM,
+    match u32::from(mode) & libc::S_IFMT as u32 {
+        // The descriptor is closed as it drops. `close` can report an
+        // error, and that one is not worth one: the file exists.
+        x if x == libc::S_IFREG as u32 => status(
+            rx(fs::openat(
+                dir,
+                path,
+                OFlags::CREATE | OFlags::EXCL | OFlags::RDONLY,
+                mode_of(perms),
+            ))
+            .map(drop),
+        ),
+        x if x == libc::S_IFIFO as u32 => {
+            // `mkfifoat`, which Darwin has (looked up via dlsym for iOS 13 floor).
+            status(make_fifo(dir, path, perms as libc::mode_t, mkfifoat()))
         }
+        // A host directory cannot hold a device node — making one needs
+        // root on a Mac and is impossible on iOS.
+        _ => errno::EPERM,
     }
 }
 
@@ -212,7 +211,13 @@ fn make_fifo(root: BorrowedFd<'_>, rel: &CStr, mode: libc::mode_t, at: Option<Mk
         // SAFETY: `root` is open and `rel` is NUL-terminated.
         Some(at) => ck(unsafe { at(root.as_raw_fd(), rel.as_ptr(), mode) }).map(drop),
         None => {
-            let _at = util_fchdir::Chdir::to(root).map_err(errno::io_err)?;
+            // Absolute host paths (and `AT_FDCWD`) do not need `fchdir`, and
+            // Darwin rejects `fchdir(AT_FDCWD)` with `EBADF`.
+            let _at = if rel.to_bytes().first() == Some(&b'/') || root.as_raw_fd() == libc::AT_FDCWD {
+                None
+            } else {
+                Some(util_fchdir::Chdir::to(root).map_err(errno::io_err)?)
+            };
             // SAFETY: `rel` is NUL-terminated.
             ck(unsafe { libc::mkfifo(rel.as_ptr(), mode) }).map(drop)
         }
@@ -525,6 +530,26 @@ pub fn realfs_utime(mount: &ffi::mount,
     mtime: ffi::timespec,
     follow_links: bool,
 ) -> c_int {
+    status(root(mount).and_then(|root| utime_in(root, at_path(path), atime, mtime, follow_links)))
+}
+
+/// Update timestamps at an absolute host path (for fakefs bind mounts).
+pub fn realfs_utime_host(
+    host: &CStr,
+    atime: ffi::timespec,
+    mtime: ffi::timespec,
+    follow_links: bool,
+) -> c_int {
+    status(utime_in(fs::CWD, host, atime, mtime, follow_links))
+}
+
+fn utime_in(
+    dir: BorrowedFd<'_>,
+    path: &CStr,
+    atime: ffi::timespec,
+    mtime: ffi::timespec,
+    follow_links: bool,
+) -> Result<()> {
     // Already the host's encoding: `crates/kernel/pathcalls` turned the
     // guest's `UTIME_NOW`/`UTIME_OMIT` into Darwin's before this.
     let ts = |t: ffi::timespec| Timespec { tv_sec: t.tv_sec, tv_nsec: t.tv_nsec };
@@ -538,7 +563,27 @@ pub fn realfs_utime(mount: &ffi::mount,
     } else {
         AtFlags::SYMLINK_NOFOLLOW
     };
-    status(root(mount).and_then(|root| rx(fs::utimensat(root, at_path(path), &times, flags))))
+    rx(fs::utimensat(dir, path, &times, flags))
+}
+
+/// Update timestamps directly on an open host descriptor (`futimens`), so
+/// unlinked files, `O_TMPFILE`, and `memfd` descriptors do not depend on a
+/// path lookup.
+pub fn realfs_futime(
+    fd: &ffi::fd,
+    atime: Option<ffi::timespec>,
+    mtime: Option<ffi::timespec>,
+) -> Option<c_int> {
+    let host = fd.host()?;
+    let omit = Timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT as _ };
+    let to_ts = |t: Option<ffi::timespec>| {
+        t.map_or(omit, |t| Timespec { tv_sec: t.tv_sec, tv_nsec: t.tv_nsec })
+    };
+    let times = Timestamps {
+        last_access: to_ts(atime),
+        last_modification: to_ts(mtime),
+    };
+    Some(status(rx(fs::futimens(host, &times))))
 }
 
 // ---------------------------------------------------------------------------

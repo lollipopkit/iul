@@ -115,28 +115,68 @@ fn residency(fd: &Fd, first: u64, last: u64) -> Result<Counts, Errno> {
     Ok(counts)
 }
 
+/// Reopen an `O_WRONLY` host descriptor read-only via `F_GETPATH` so `mmap(...,
+/// PROT_READ)` can inspect page residency, verifying `(st_dev, st_ino)` matches.
+fn reopen_readonly(host: std::os::fd::BorrowedFd<'_>) -> Option<rustix::fd::OwnedFd> {
+    let orig = rustix::fs::fstat(host).ok()?;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `F_GETPATH` writes a NUL-terminated path of at most `PATH_MAX` bytes.
+    if unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&host), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    let ro = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let reopened = rustix::fs::fstat(&ro).ok()?;
+    (reopened.st_dev == orig.st_dev && reopened.st_ino == orig.st_ino).then_some(ro)
+}
+
 /// The host's answer for the guest pages `[first, last]` of `host`.
 ///
 /// Mapped a window at a time so that a range over a large file maps a
 /// bounded amount of address space.
 fn host_residency(host: std::os::fd::BorrowedFd<'_>, first: u64, last: u64) -> Result<Counts, Errno> {
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
     const WINDOW: u64 = 64 << 20;
-    // SAFETY: sysconf has no preconditions.
-    let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let host_page = rustix::param::page_size() as u64;
     let guest_page = 1u64 << PAGE_SHIFT;
     let start = first * guest_page;
     let end = (last + 1) * guest_page;
     let mut counts = Counts::default();
     let mut at = start - start % host_page;
+    let mut ro_fallback: Option<rustix::fd::OwnedFd> = None;
     while at < end {
         let len = WINDOW.min(end - at).div_ceil(host_page) * host_page;
+        let map_fd = ro_fallback.as_ref().map_or(host, |f| f.as_fd());
         // SAFETY: a fresh read-only shared mapping of a descriptor the caller
         // holds, unmapped below before anything else can see it; nothing reads
         // through it -- `mincore` only asks the VM about it.
-        let map = unsafe {
-            libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, host.as_raw_fd(), at as libc::off_t)
+        let mut map = unsafe {
+            libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, map_fd.as_raw_fd(), at as libc::off_t)
         };
+        if map == libc::MAP_FAILED
+            && ro_fallback.is_none()
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+        {
+            // `O_WRONLY` descriptors are permitted by Linux `can_do_cachestat`
+            // but Darwin refuses `PROT_READ` mmap on an `O_WRONLY` fd. Reopen
+            // read-only by host path when possible; if the host file is
+            // unreadable (e.g. mode 0200), report 0 rather than bogus ENOMEM.
+            let Some(ro) = reopen_readonly(host) else {
+                return Ok(counts);
+            };
+            map = unsafe {
+                libc::mmap(std::ptr::null_mut(), len as usize, libc::PROT_READ, libc::MAP_SHARED, ro.as_raw_fd(), at as libc::off_t)
+            };
+            ro_fallback = Some(ro);
+        }
         if map == libc::MAP_FAILED {
             return Err(Errno::ENOMEM);
         }

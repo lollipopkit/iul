@@ -147,8 +147,11 @@ pub fn send_process_signal(
         // exec, or never scheduled again.
         if let Some(chosen) = signal_thread(named, sig) {
             let chosen = Target::Task(chosen);
+            let chosen_recipient = chosen.recipient(sig);
             let arrival = chosen
-                .with_queue(|queue| queue.chosen(sig, blockable, recipient, || chosen.start_exit(sig)))
+                .with_queue(|queue| {
+                    queue.chosen(sig, blockable, chosen_recipient, || chosen.start_exit(sig))
+                })
                 .unwrap_or_default();
             if arrival.ends_group {
                 end_group(chosen, sig);

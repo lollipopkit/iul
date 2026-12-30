@@ -38,7 +38,8 @@
 
 
 use std::ffi::{CStr, c_int};
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::{Arc, Mutex, RwLock};
 
 use taskview::ffi;
@@ -98,6 +99,17 @@ pub fn with_mounts_in<T>(mounts: &Mounts, f: impl FnOnce(&[&ffi::mount]) -> T) -
 }
 
 static PARKED: Mutex<Vec<Arc<ffi::mount>>> = Mutex::new(Vec::new());
+
+/// Monotonic counter bumped on every mount insertion or removal across all
+/// mount namespaces, letting a single-syscall path walk skip repeated mount
+/// table lookups while no submount exists under the current prefix.
+static MOUNT_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Current global mount-table generation.
+#[inline]
+pub fn mount_generation() -> u64 {
+    MOUNT_GEN.load(Acquire)
+}
 
 impl Drop for Table {
     fn drop(&mut self) {
@@ -165,93 +177,9 @@ fn owns(point: &[u8], path: &[u8]) -> bool {
     path.starts_with(point) && matches!(path.get(point.len()), None | Some(b'/'))
 }
 
-/// A reference to a mount, given back when this is dropped.
-///
-/// **Not an `Arc`, and that is the whole of what `struct mount`'s count is.**
-/// An `Arc` frees at zero; this count's zero is the *resting* state of every
-/// mounted filesystem — a `/dev` no path walk is currently inside sits at zero
-/// for the life of the guest. What ends a mount is [`mounts_take_point`], which
-/// refuses with `EBUSY` while the count is **not** zero and unlinks it when it
-/// is. So the count answers "is anybody inside" and not "does anybody own it",
-/// and the only thing a handle type can buy here is that the decrement is a
-/// scope rather than a line somebody has to remember to write.
-///
-/// Two sites hand the reference to a field instead of holding it in a scope —
-/// `struct fd`'s `mount` and `struct inode_data`'s — and those use
-/// [`MountRef::into_raw`] and [`MountRef::from_raw`]. That is an erasure at a
-/// boundary with a written contract rather than a second implementation of the
-/// count: every `+1` and every `-1` in the tree is one of the functions below.
-#[must_use = "dropping this releases the reference; a mount found and not held \
-              is a lookup whose answer was thrown away"]
-pub struct MountRef(std::ptr::NonNull<ffi::mount>);
-
-impl MountRef {
-    /// A reference to a mount whose memory the caller can show is live: the
-    /// table lock is held, or the mount is in no table.
-    fn of(mount: &ffi::mount) -> Self {
-        mount.refcount.fetch_add(1, Relaxed);
-        Self(std::ptr::NonNull::from(mount))
-    }
-
-    /// Another reference to a mount that cannot go away while this runs.
-    ///
-    /// # Safety
-    ///
-    /// `mount` is live and no concurrent umount can unlink it: the caller
-    /// already holds a reference of its own.
-    pub unsafe fn retain(mount: Mount) -> Self {
-        // SAFETY: the caller's contract.
-        Self::of(unsafe { &*mount })
-    }
-
-    /// Adopts the reference recorded in a field, so that dropping this gives
-    /// it back.
-    ///
-    /// # Safety
-    ///
-    /// The reference came from [`MountRef::into_raw`], and the field it came
-    /// from is not read again — this is the only owner now.
-    pub unsafe fn from_raw(mount: Mount) -> Self {
-        Self(std::ptr::NonNull::new(mount).expect("MountRef::from_raw of a null mount"))
-    }
-
-    /// Hands the reference to a field whose teardown gives it back with
-    /// [`MountRef::from_raw`].
-    pub fn into_raw(self) -> Mount {
-        let mount = self.0.as_ptr();
-        std::mem::forget(self);
-        mount
-    }
-
-    /// The mount, borrowed for as long as this reference is held.
-    pub fn as_ptr(&self) -> Mount {
-        self.0.as_ptr()
-    }
-}
-
-/// The mount, borrowed for as long as this reference is held.
-///
-/// The reference is what makes it sound: a mount whose count is not zero
-/// cannot be unlinked -- [`mounts_take_point`] answers `EBUSY` -- and so is not
-/// freed, and what a `&mount` reads is either immutable after the mount is
-/// made or atomic.
-impl std::ops::Deref for MountRef {
-    type Target = ffi::mount;
-
-    fn deref(&self) -> &ffi::mount {
-        // SAFETY: as above.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl Drop for MountRef {
-    fn drop(&mut self) {
-        // No lock. See the module comment: a release only ever decreases, and
-        // the path walk does one per component. `Release` pairs with `busy()`'s
-        // `Acquire` load under the table write lock during unmount.
-        self.refcount.fetch_sub(1, Release);
-    }
-}
+/// A counted reference to a mount, defined in `kernel-abi` so `struct fd` can
+/// own it directly without raw pointer erasure.
+pub use ffi::MountRef;
 
 /// The next mount id, for a mount in the table and for a detached one alike:
 /// Linux numbers its internal mounts (pipefs, sockfs, anon_inodefs) from the
@@ -292,7 +220,7 @@ impl DetachedMount {
     /// A reference, for a descriptor's `mount` field. Safe where
     /// [`MountRef::retain`] is not, because nothing can free this one.
     pub fn retain(&self) -> MountRef {
-        MountRef::of(self.0)
+        MountRef::from_static(self.0)
     }
 }
 
@@ -301,23 +229,50 @@ impl DetachedMount {
 ///
 /// Avoids copying or shifting the caller's path buffer.
 pub fn find_mount_for_bytes(path: &[u8]) -> (MountRef, usize) {
-    let mount = with_read(|t| {
-        // The first match in descending-length order is the longest, which is
-        // the one that owns it.
-        let found = t
-            .mounts
-            .iter()
-            .find(|m| owns(point_of(m), path))
-            // The root's point is "" and owns everything, so this cannot miss
-            // unless nothing is mounted -- which would mean no root.
+    let (mount, trim, _, _) = find_mount_for_bytes_cached(path);
+    (mount, trim)
+}
+
+/// [`find_mount_for_bytes`], plus whether the `(mount, trim)` pair can be
+/// reused for any path extending `path` on a component boundary (provided
+/// [`mount_generation`] has not changed), and the generation observed under the
+/// read lock.
+///
+/// Reuse is disallowed when any mount sits strictly under `path`, or when
+/// `path == b"/"` (whose `trim` is `1` while descendants under the root mount
+/// require `trim == 0`).
+pub fn find_mount_for_bytes_cached(path: &[u8]) -> (MountRef, usize, bool, u64) {
+    let probe = if path == b"/" { &b""[..] } else { path };
+    let (mount, has_submount, gen_) = with_read(|t| {
+        let gen_ = MOUNT_GEN.load(Acquire);
+        let mut has_submount = false;
+        let mut found = None;
+        for m in &t.mounts {
+            let pt = point_of(m);
+            if pt.len() > probe.len() {
+                if !has_submount && owns(probe, pt) {
+                    has_submount = true;
+                }
+                continue;
+            }
+            if owns(pt, path) {
+                found = Some(m);
+                break;
+            }
+        }
+        // The root's point is "" and owns everything, so this cannot miss
+        // unless nothing is mounted -- which would mean no root.
+        let found = found
             .or_else(|| t.mounts.last())
             .expect("no root filesystem is mounted");
         // Under the table read lock, which prevents any concurrent umount from
         // unlinking the mount before its refcount rises above zero.
-        MountRef::of(found)
+        // SAFETY: `found` is live in `t.mounts` under the table read lock.
+        (unsafe { MountRef::retain(Arc::as_ptr(found).cast_mut()) }, has_submount, gen_)
     });
     let trim = if path == b"/" { path.len() } else { point_of(&mount).len() };
-    (mount, trim)
+    let cacheable = !has_submount && path != b"/";
+    (mount, trim, cacheable, gen_)
 }
 
 /// The mount that owns this path, with a reference taken.
@@ -368,6 +323,7 @@ pub fn mounts_insert(mount: Arc<ffi::mount>) {
             .position(|m| point_of(m).len() <= len)
             .unwrap_or(t.mounts.len());
         t.mounts.insert(at, mount);
+        MOUNT_GEN.fetch_add(1, Release);
     });
 }
 
@@ -383,7 +339,9 @@ fn take_at(t: &mut Table, at: usize) -> Result<Arc<ffi::mount>, c_int> {
     if busy(&t.mounts[at]) {
         return Err(EBUSY);
     }
-    Ok(t.mounts.remove(at))
+    let removed = t.mounts.remove(at);
+    MOUNT_GEN.fetch_add(1, Release);
+    Ok(removed)
 }
 
 /// The mount whose point is exactly this, taken out of the table.

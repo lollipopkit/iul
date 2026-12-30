@@ -6,6 +6,30 @@ use super::*;
 // The operations that name a file
 // ---------------------------------------------------------------------------
 
+fn check_access_on_mount(
+    mount: Option<&ffi::mount>,
+    st: &ffi::statbuf,
+    mode: c_int,
+    perm: impl FnOnce() -> Result<(), c_int>,
+) -> c_int {
+    const X_OK: c_int = 1;
+    const W_OK: c_int = 2;
+    // What the mount says of every file on it: Linux asks about `noexec` before
+    // the mode and about `ro` after it. A device or a FIFO is written to
+    // without writing to the mount.
+    if mode & X_OK != 0 && is(st.mode, S_IFREG) && mount.is_some_and(ffi::mount::noexec) {
+        return errno::EACCES;
+    }
+    if let Err(e) = perm() {
+        return e;
+    }
+    let on_the_mount = matches!(st.mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK);
+    if mode & W_OK != 0 && on_the_mount && mount.is_some_and(ffi::mount::read_only) {
+        return errno::EROFS;
+    }
+    0
+}
+
 /// `access` by path. `follow` is `faccessat`'s `AT_SYMLINK_NOFOLLOW`, which
 /// was not passed down until 2026-11-11: the walk always followed, so asking
 /// about a dangling symlink itself answered ENOENT where Linux answers 0.
@@ -16,26 +40,23 @@ pub fn generic_accessat(at: ffi::At<'_>, name: &CStr, mode: c_int, follow: bool)
     };
     let full = path.clone_buf();
     let mount = Mount::of(&mut path);
-    const X_OK: c_int = 1;
-    const W_OK: c_int = 2;
     let st = match mount.stat(&path) {
         Ok(st) => st,
         Err(e) => return e,
     };
-    // What the mount says of every file on it: Linux asks about `noexec` before
-    // the mode and about `ro` after it. A device or a FIFO is written to
-    // without writing to the mount.
-    if mode & X_OK != 0 && is(st.mode, S_IFREG) && mount.get().noexec() {
-        return errno::EACCES;
-    }
-    if let Err(e) = path::access(full.as_cstr().to_bytes(), &st, mode) {
-        return e;
-    }
-    let on_the_mount = matches!(st.mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK);
-    if mode & W_OK != 0 && on_the_mount && mount.get().read_only() {
-        return errno::EROFS;
-    }
-    0
+    check_access_on_mount(Some(mount.get()), &st, mode, || {
+        path::access(full.as_cstr().to_bytes(), &st, mode)
+    })
+}
+
+/// `access` directly on an open descriptor (`faccessat2(..., "", mode, AT_EMPTY_PATH)`),
+/// enforcing the same mount `noexec`/`read_only` rules as [`generic_accessat`].
+pub fn generic_access_fd(fd: &ffi::fd, mode: c_int) -> c_int {
+    let st = match fs_fdobj::fd_fstat(fd) {
+        Ok(st) => st,
+        Err(e) => return e,
+    };
+    check_access_on_mount(fd.mount(), &st, mode, || fs_perm::access_check(&st, mode))
 }
 
 pub fn generic_linkat(
@@ -175,16 +196,32 @@ pub fn generic_statat_root(
     if let Some(res) = resolved.last_stat {
         return res;
     }
-    let mut path = PathBuf::new();
-    path.set(&resolved.path)?;
-    let mount = Mount::of(&mut path);
-    // Zeroed first, as the C did: a mount that fills in only some fields
-    // must not leave the caller's stack in the rest.
-    let mut st = mount.stat(&path)?;
-    // Which mount and its device, which no filesystem knows about itself.
-    // `Mount` holds a reference, so the mount is live.
-    mount.get().stamp(&mut st);
-    Ok((st, path.len() == 0))
+    let (mount, trim) = fs_mounttable::find_mount_for_bytes(&resolved.path);
+    let rel = &resolved.path[trim..];
+    let stat_rel = |trimmed: &CStr| -> Result<ffi::statbuf, c_int> {
+        let mut st = mount
+            .fs
+            .unwrap_or(&UNBOUND)
+            .stat(&mount, trimmed)
+            .ok_or(errno::EPERM)??;
+        mount.stamp(&mut st);
+        Ok(st)
+    };
+    let mut stack = [0u8; 256];
+    let st = if rel.len() < stack.len() {
+        stack[..rel.len()].copy_from_slice(rel);
+        stack[rel.len()] = 0;
+        let trimmed =
+            CStr::from_bytes_until_nul(&stack[..=rel.len()]).expect("NUL written at rel.len()");
+        stat_rel(trimmed)?
+    } else {
+        let mut heap = Vec::with_capacity(rel.len() + 1);
+        heap.extend_from_slice(rel);
+        heap.push(0);
+        let trimmed = CStr::from_bytes_until_nul(&heap).expect("NUL written at end");
+        stat_rel(trimmed)?
+    };
+    Ok((st, rel.is_empty()))
 }
 
 /// Whether a descriptor's file is the root of the mount it is on: the

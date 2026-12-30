@@ -93,6 +93,71 @@ pub(super) fn nested_frame(depth: u32) -> (*mut Frame, *mut ffi::RetCache) {
     })
 }
 
+struct ActiveJetsam(Vec<*const Asbestos>);
+
+impl ActiveJetsam {
+    fn release_all(&mut self) {
+        while let Some(asbestos) = self.0.pop() {
+            // SAFETY: each entry was pushed on entry to `prebuilt_call`, while
+            // the enclosing `Run` holds `(*asbestos).jetsam_lock` for reading
+            // and has not unlocked it.
+            unsafe { locks::wrlock::read_unlock(&(*asbestos).jetsam_lock) };
+        }
+    }
+}
+
+impl Drop for ActiveJetsam {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+thread_local! {
+    /// Enclosing `Asbestos::jetsam_lock` read holds active while nested inside
+    /// [`prebuilt_call`].
+    ///
+    /// Populated only on the rare `prebuilt_call` boundary (zero overhead on
+    /// ordinary syscalls) so `pthread_exit` cleanup and `execve` mm replacement
+    /// can release abandoned outer read holds without leaking them (Darwin
+    /// `pthread_exit` does not unwind Rust stack frames).
+    static ACTIVE_JETSAM: std::cell::RefCell<ActiveJetsam> =
+        const { std::cell::RefCell::new(ActiveJetsam(Vec::new())) };
+}
+
+/// Release all outer `jetsam_lock` read holds abandoned on this host thread by
+/// a nested [`prebuilt_call`] that exited or replaced its address space.
+///
+/// Safe to call even when no `prebuilt_call` is active or during TLS teardown.
+pub fn release_thread_jetsam_locks() {
+    let _ = ACTIVE_JETSAM.try_with(|stack| stack.borrow_mut().release_all());
+}
+
+struct TrackOuterJetsam(*const Asbestos);
+
+impl TrackOuterJetsam {
+    fn push(asbestos: *const Asbestos) -> Self {
+        if !asbestos.is_null() {
+            let _ = ACTIVE_JETSAM.try_with(|stack| stack.borrow_mut().0.push(asbestos));
+        }
+        Self(asbestos)
+    }
+}
+
+impl Drop for TrackOuterJetsam {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = ACTIVE_JETSAM.try_with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if stack.0.last().copied() == Some(self.0) {
+                    stack.0.pop();
+                } else if let Some(pos) = stack.0.iter().rposition(|&p| p == self.0) {
+                    stack.0.remove(pos);
+                }
+            });
+        }
+    }
+}
+
 thread_local! {
     /// How many dispatch loops this thread is inside. Zero for the ordinary
     /// case; one while a prebuilt spec_fn is running a guest callee through
@@ -103,6 +168,45 @@ thread_local! {
 
 pub(super) fn current_depth() -> u32 {
     DEPTH.with(|d| d.get())
+}
+
+/// Whether this thread is currently executing inside a nested [`prebuilt_call`].
+pub fn in_prebuilt_call() -> bool {
+    DEPTH.try_with(|d| d.get() > 0).unwrap_or(false)
+}
+
+/// Unwind out of a nested [`prebuilt_call`] after `execve` replaced the address
+/// space, returning control directly to the outer depth-0 `run_loop` with
+/// [`crate::INT_EXEC_RESTART`] so repeated `execve`s never leak host stack
+/// frames or leave `DEPTH` elevated.
+///
+/// # Safety
+/// Must be called on a guest thread currently inside a nested [`prebuilt_call`]
+/// whose depth-0 dispatch entered `gadget_prebuilt_entry` on `outer_frame`,
+/// after the old address space has been replaced and all outer `jetsam_lock`
+/// holds have been released.
+pub unsafe fn abort_prebuilt_exec(outer_frame: *mut Frame) -> ! {
+    release_thread_jetsam_locks();
+    let _ = DEPTH.try_with(|d| d.set(0));
+    // SAFETY: caller guarantees `outer_frame` is the live depth-0 frame whose
+    // `jit_exit_sp` points to `fiber_enter`'s saved frame (with `d8-d15` saved
+    // immediately below it by `gadget_prebuilt_entry`).
+    unsafe { crate::fiber_abort_exec(outer_frame, crate::INT_EXEC_RESTART) }
+}
+
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter() -> Self {
+        DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        let _ = DEPTH.try_with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 /// Run guest function `target_pc` to completion and answer its result (x0).
@@ -143,7 +247,10 @@ pub unsafe fn prebuilt_call(cpu: *mut Cpu, tlb: *mut Tlb, target_pc: u64) -> u64
         (*cpu).regs[30] = ffi::PREBUILT_SENTINEL; // the callee returns here
         (*cpu).pc = target_pc;
 
-        DEPTH.with(|d| d.set(d.get() + 1));
+        let outer_asbestos = Asbestos::of((*(*cpu).mmu).asbestos)
+            .map_or(std::ptr::null(), |a| a as *const Asbestos);
+        let _outer_jetsam = TrackOuterJetsam::push(outer_asbestos);
+        let _depth = DepthGuard::enter();
         loop {
             let interrupt = cpu_step_to_interrupt(cpu, tlb);
             if interrupt == INT_PREBUILT_RET {
@@ -160,7 +267,7 @@ pub unsafe fn prebuilt_call(cpu: *mut Cpu, tlb: *mut Tlb, target_pc: u64) -> u64
             ))(interrupt);
         }
 
-        DEPTH.with(|d| d.set(d.get() - 1));
+        drop(_depth);
 
         let ret = (*cpu).regs[0];
         (*cpu).pc = save_pc;

@@ -461,3 +461,12 @@ fn a_pass_nobody_wants_would_do_nothing() {
     }
     assert!(quiet > 100, "only {quiet} sequences ended quietly");
 }
+
+#[test]
+fn set_blocked_strips_sigkill_and_sigstop() {
+    let mut q = Signals::default();
+    q.set_blocked(u64::MAX);
+    assert_eq!(q.blocked() & mask_of(9), 0, "SIGKILL cannot be blocked");
+    assert_eq!(q.blocked() & mask_of(19), 0, "SIGSTOP cannot be blocked");
+    assert_ne!(q.blocked() & mask_of(SIGINT), 0, "maskable signal remains blocked");
+}

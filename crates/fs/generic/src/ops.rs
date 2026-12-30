@@ -389,6 +389,26 @@ mount.get(), path.as_cstr(), atime, mtime, follow_links);
     err
 }
 
+/// Descriptor-direct timestamp update (`futimens` / `utimensat(..., "", AT_EMPTY_PATH)`),
+/// enforcing `MS_RDONLY` and reporting `IN_ATTRIB` just like [`generic_utime`].
+/// Returns `None` when the filesystem does not implement `FsOps::futime`.
+pub fn generic_futime(
+    fd: &ffi::fd,
+    atime: Option<ffi::timespec>,
+    mtime: Option<ffi::timespec>,
+    touch: bool,
+) -> Option<c_int> {
+    let mount = fd.mount()?;
+    if mount.read_only() {
+        return Some(errno::EROFS);
+    }
+    let err = mount.fs?.futime(fd, atime, mtime, touch)?;
+    if err >= 0 {
+        fd_touched(fd, inotify::IN_ATTRIB);
+    }
+    Some(err)
+}
+
 pub fn generic_readlinkat(
     at: ffi::At<'_>,
     name: &CStr,

@@ -194,6 +194,13 @@ fn add_sub(g: &mut Gen, wide: bool, op: u32, s: u32, first: u64, second: u64, de
     {
         return r;
     }
+    if s != 0
+        && op != 0
+        && dest == slot::dest(31)
+        && fuse::cmp_reg_cset(g, wide, first, second)
+    {
+        return DECODED;
+    }
     let gadget = match (op != 0, s != 0, wide) {
         (false, false, true) => gadget_add_64,
         (false, false, false) => gadget_add_32,
@@ -456,6 +463,17 @@ fn cond_select(g: &mut Gen, insn: u32) -> c_int {
         g.op(if sf != 0 { gadget_move_64 } else { gadget_move_32 }, slot::source(rn), 0, slot::dest(rd), 0);
         return DECODED;
     }
+    // `CSET Rd, inv(cond)` = `CSINC Rd, XZR, XZR, cond` (no source loads).
+    if op == 0 && op2 == 1 && rn == 31 && rm == 31 {
+        g.op(CSET[(cond ^ 1) as usize], 0, 0, slot::dest(rd), 0);
+        return DECODED;
+    }
+    // `CINC Rd, Rn, inv(cond)` = `CSINC Rd, Rn, Rn, cond` (one source load).
+    if op == 0 && op2 == 1 && rn == rm {
+        let table = if sf != 0 { &CINC_64 } else { &CINC_32 };
+        g.op(table[cond as usize], slot::source(rn), 0, slot::dest(rd), 0);
+        return DECODED;
+    }
     let table = if sf != 0 { &SELECT_64 } else { &SELECT_32 };
     let gadget = table[((op << 1) | op2) as usize][cond as usize];
     g.op(gadget, slot::source(rn), slot::source(rm), slot::dest(rd), 0);
@@ -490,20 +508,23 @@ fn two_source(g: &mut Gen, insn: u32) -> c_int {
     // CRC32 is an optional ARMv8.0 extension absent on the Apple A9 host floor
     // (introduced on A10), so all eight forms run in Rust via `slow_call`.
     if (0x10..=0x17).contains(&opcode) {
-        let size_log2 = (opcode & 3) as u64;
-        let castagnoli = ((opcode >> 2) & 1) as u64;
+        let size_log2 = opcode & 3;
+        let castagnoli = (opcode >> 2) & 1 != 0;
         let valid_sf = if size_log2 == 3 { sf != 0 } else { sf == 0 };
         if !valid_sf {
             return g.undefined();
         }
-        g.slow_call(
-            slow::slow_crc32,
-            rd as u64
-                | ((rn as u64) << 8)
-                | ((rm as u64) << 16)
-                | (size_log2 << 24)
-                | (castagnoli << 26),
-        );
+        let handler: emu_tlb::access::SlowFn = match (castagnoli, size_log2) {
+            (false, 0) => slow::slow_crc32b,
+            (false, 1) => slow::slow_crc32h,
+            (false, 2) => slow::slow_crc32w,
+            (false, _) => slow::slow_crc32x,
+            (true, 0) => slow::slow_crc32cb,
+            (true, 1) => slow::slow_crc32ch,
+            (true, 2) => slow::slow_crc32cw,
+            (true, _) => slow::slow_crc32cx,
+        };
+        g.slow_call(handler, rd as u64 | ((rn as u64) << 8) | ((rm as u64) << 16));
         return DECODED;
     }
 
@@ -773,12 +794,17 @@ mod tests {
             cond_select(&mut b.decoder(), insn);
             b.code().to_vec()
         };
-        // cset w5, eq: csinc w5, wzr, wzr, ne.
+        // cset w5, eq (csinc w5, wzr, wzr, ne) uses the dedicated zero-load gadget.
         let cset = words(0x1a9f_17e5);
         let zero = std::mem::offset_of!(crate::ffi::fiber_frame, zero) as u64;
         let x5 = std::mem::offset_of!(crate::ffi::cpu_state, regs) as u64 + 40;
         assert_eq!(cset, [
-            crate::gadgets::gadget_csinc_32_ne as *const () as usize as u64,
+            crate::gadgets::gadget_cset_eq as *const () as usize as u64,
+            crate::slot::ops(0, 0, x5, 0),
+        ]);
+        // csel w5, wzr, wzr, ne reads frame.zero for both register-31 operands.
+        assert_eq!(words(0x1a9f_13e5), [
+            crate::gadgets::gadget_csel_32_ne as *const () as usize as u64,
             crate::slot::ops(zero, zero, x5, 0),
         ]);
         assert!(words(0x9a82_003f).is_empty(), "csel xzr, x1, x2, eq is nothing");

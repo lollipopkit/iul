@@ -301,3 +301,21 @@ pub fn sys_personality(persona: c_uint) -> Result<i64, Errno> {
         .map(i64::from)
         .map_err(Errno::from_negative_or_eio)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn done_preserves_ok_and_maps_negative_errno() {
+        assert_eq!(done(Ok(42)), Ok(42));
+        assert_eq!(done::<()>(Err(guest_errno::c_int_::EPERM)), Err(Errno::EPERM));
+        assert_eq!(done::<()>(Err(guest_errno::c_int_::EINVAL)), Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn setgroups_rejects_above_max_groups_before_touching_guest_memory() {
+        assert_eq!(sys_setgroups((MAX_GROUPS as u32) + 1, 0), Err(Errno::EINVAL));
+        assert_eq!(sys_setgroups(u32::MAX, 0), Err(Errno::EINVAL));
+    }
+}

@@ -45,15 +45,25 @@ import pathlib
 import re
 import sys
 
-# The structs this reads: the fields a guest's syscalls write, and whether
-# anything reads them back.
-STRUCTS = ["task", "tgroup"]
+# The structs this reads: the fields a guest's syscalls and CPU write, and
+# whether anything reads them back.
+STRUCTS = ["task", "tgroup", "cpu_state"]
 
 # Read, and not a dropped store. The reason is the point of the entry.
 READ_ELSEWHERE = {
     ("task", "cpu"):
         "struct cpu_state, whose layout is a contract with the gadgets through "
         "cpu-offsets.h. The assembly reads it; no C has to.",
+    ("cpu_state", "excl_val"):
+        "exclusive monitor value read by memory.S gadgets via CPU_excl_val.",
+    ("cpu_state", "excl_val2"):
+        "second half of LDXP/STXP exclusive monitor read by emu-tlb.",
+    ("cpu_state", "poked_ptr"):
+        "pointer to the task's `_poked` flag read by fiber_enter/entry.S and dispatch.",
+    ("cpu_state", "trapno"):
+        "last interrupt code recorded for crash diagnostics and prebuilt_call.",
+    ("cpu_state", "cycle"):
+        "quantum block counter updated by entry.S via CPU_cycle.",
 }
 
 SKIP_DIRS = ("build", "docs", ".git", "target", "offload_tests")
@@ -92,10 +102,44 @@ def blank_comments(text):
     return COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
+def strip_cfg_test(text):
+    """Blank out `#[cfg(test)]` items in Rust files so test-only reads cannot
+    hide a dead production field."""
+    out = list(text)
+    at = 0
+    while True:
+        i = text.find("#[cfg(test)]", at)
+        if i < 0:
+            break
+        semi = text.find(";", i)
+        brace = text.find("{", i)
+        if semi >= 0 and (brace < 0 or semi < brace):
+            at = semi + 1
+            continue
+        if brace < 0:
+            break
+        depth, k = 0, brace
+        while k < len(text):
+            if text[k] == "{":
+                depth += 1
+            elif text[k] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        for idx in range(i, min(k + 1, len(out))):
+            if out[idx] != "\n":
+                out[idx] = " "
+        at = k + 1
+    return "".join(out)
+
+
 def sources(root):
     for path in walk_sources(root, (".c", ".h", ".rs")):
         rel = str(path.relative_to(root))
         if any(rel.startswith(d) or f"/{d}/" in f"/{rel}" for d in SKIP_DIRS):
+            continue
+        if rel.endswith("tests.rs") or "/tests/" in rel or rel.startswith("tests/"):
             continue
         yield rel, path
 
@@ -193,12 +237,18 @@ def main():
     quiet = "--quiet" in sys.argv
     root = pathlib.Path(__file__).resolve().parent.parent
 
-    texts = {rel: blank_comments(p.read_text(errors="ignore")) for rel, p in sources(root)}
+    texts = {}
+    for rel, p in sources(root):
+        t = blank_comments(p.read_text(errors="ignore"))
+        if rel.endswith(".rs"):
+            t = strip_cfg_test(t)
+        texts[rel] = t
     layout_sources = [
         root / "crates/kernel/taskview/src/task_types.rs",
         root / "crates/kernel/taskview/src/group.rs",
         root / "crates/kernel/taskview/src/cleanup.rs",
         root / "crates/kernel/taskview/src/task.rs",
+        root / "crates/emu/abi/src/cpustate.rs",
     ]
     header = "\n".join(path.read_text(errors="ignore") for path in layout_sources)
 

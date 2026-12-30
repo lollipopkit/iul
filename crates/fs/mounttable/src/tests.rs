@@ -297,3 +297,26 @@ fn the_root_trims_to_nothing_however_it_was_written() {
         assert_eq!(got, want, "{path:?}");
     }
 }
+
+#[test]
+fn cached_lookup_excludes_root_slash_and_submount_ancestors() {
+    let _g = fresh();
+    insert("");
+    // Root `/` has `trim == 1` while `/child` requires `trim == 0`, so `/`
+    // must never be marked cacheable even when there are no submounts.
+    let (_m, trim, cacheable, _gen) = find_mount_for_bytes_cached(b"/");
+    assert_eq!(trim, 1);
+    assert!(!cacheable);
+    let (_m, trim, cacheable, _gen) = find_mount_for_bytes_cached(b"/child");
+    assert_eq!(trim, 0);
+    assert!(cacheable);
+
+    insert("/a");
+    insert("/a/b");
+    let (_m, trim, cacheable, _gen) = find_mount_for_bytes_cached(b"/a");
+    assert_eq!(trim, 2);
+    assert!(!cacheable, "ancestor of /a/b must not be cached");
+    let (_m, trim, cacheable, _gen) = find_mount_for_bytes_cached(b"/a/b");
+    assert_eq!(trim, 4);
+    assert!(cacheable, "leaf mount /a/b has no submounts");
+}

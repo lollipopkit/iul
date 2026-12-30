@@ -195,10 +195,10 @@ pub fn sys_shmctl(id: c_int, cmd: c_int, buf_addr: u64) -> Result<c_int, Errno> 
                 if !owner(&seg.perm, &who) {
                     return Err(Errno::EPERM);
                 }
-                if memfdcalls::shared_mappings(&seg.fd).unwrap_or(0) > 0 {
-                    // Still attached: marked, and its key given up, so a new
-                    // shmget of the key makes a new segment while this one
-                    // lives on for whoever holds it.
+                if memfdcalls::shared_mappings(&seg.fd).unwrap_or(0) > 0 || seg.attaching > 0 {
+                    // Still attached or mid-attach: marked, and its key given
+                    // up, so a new shmget of the key makes a new segment while
+                    // this one lives on for whoever holds it.
                     seg.marked = true;
                     seg.perm.mode |= ipc::SHM_DEST;
                     let key = std::mem::replace(&mut seg.key, ipc::PRIVATE);

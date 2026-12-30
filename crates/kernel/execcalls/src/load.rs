@@ -345,15 +345,17 @@ impl Image {
         }
     }
 
-    /// A hole big enough for the whole image, in bytes.
-    ///
-    /// `vaddr + memsize` was added and rounded up without a check and a file
-    /// chooses both numbers, so an end that wrapped asked for a hole the image
-    /// does not fit in. 0 pages is what "nothing to place" comes to.
-    fn find_hole(&self, held: &mut MemWrite) -> u64 {
-        let pages = elf::span_pages(&self.segments, PAGE_SIZE).unwrap_or(0);
-        let page = held.find_hole(pages);
-        (page as u64) << ffi::PAGE_BITS
+    /// Find a hole big enough for an `ET_DYN` image and return `(base_page,
+    /// min_page, bias)` where `bias = (base_page - min_page) << PAGE_BITS`
+    /// (Linux `load_elf_binary`: `load_bias = ELF_PAGESTART(load_addr - vaddr)`).
+    fn find_placement(&self, held: &mut MemWrite) -> Result<(u64, u64, u64), c_int> {
+        let (min_page, pages) = elf::load_span(&self.segments, PAGE_SIZE).ok_or(ENOEXEC)?;
+        let hole_page = held.find_hole(pages);
+        if hole_page == ffi::BAD_PAGE {
+            return Err(ENOMEM);
+        }
+        let bias = (hole_page << ffi::PAGE_BITS).wrapping_sub(min_page << ffi::PAGE_BITS);
+        Ok((hole_page, min_page, bias))
     }
 }
 
@@ -372,11 +374,12 @@ const PAGE_SIZE: u64 = 4096;
 /// zero-fill: the guest-memory helpers must not be called with it held.
 fn load_entry(
     seg: &elf::Segment,
-    bias: u64,
+    base_page: u64,
+    min_page: u64,
     file: &File,
     held: &mut MemWrite,
 ) -> Result<(), c_int> {
-    let at = elf::place(seg, bias, PAGE_SIZE, ffi::USER_ADDR_MAX_PAGE)?;
+    let at = elf::place_at(seg, base_page, min_page, PAGE_SIZE, ffi::USER_ADDR_MAX_PAGE)?;
 
     let mut flags = 0u32;
     if at.readable {

@@ -49,7 +49,7 @@ pub fn realfs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int)
         );
         match opened {
             Err(rustix::io::Errno::EXIST) => continue,
-            Err(e) => return Err(Errno::from_negative_or_eio(rx_err(e))),
+            Err(e) => return Err(kernel_errno::raised_errno(e.raw_os_error())),
             Ok(host) => {
                 // A write-only description cannot be read to be copied when
                 // it is named, and once the name is gone nothing can open

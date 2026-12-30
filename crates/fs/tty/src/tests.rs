@@ -1065,7 +1065,7 @@ fn a_driver_that_takes_part_of_a_write_is_believed() {
     assert_eq!(&*CAPTURED.lock().unwrap(), b"123456789\r\nabc");
     assert_eq!(tty::write(&open, b"12345678\nabc", false), 9, "ten bytes out are nine in");
     assert_eq!(tty::write(&open, b"short", false), 5);
-    unsafe { super::abi::tty_release(raw) };
+    unsafe { super::abi::tty_release(raw.cast_mut()) };
     let _ = ten_at_a_time;
 }
 
@@ -1140,7 +1140,7 @@ fn a_terminal_the_abi_handed_out_is_freed_by_its_last_release() {
     let raw = user.into_raw();
     drop(second);
     assert!(weak.upgrade().is_some(), "one user is left");
-    unsafe { super::abi::tty_release(raw) };
+    unsafe { super::abi::tty_release(raw.cast_mut()) };
     assert!(weak.upgrade().is_none(), "the last release kept the terminal alive");
 }
 
@@ -1162,7 +1162,14 @@ fn hanging_up_an_external_terminal_wakes_a_blocked_large_input() {
     let raw_addr = raw as usize;
     let writer = std::thread::spawn(move || {
         let payload = vec![b'x'; 16384];
-        unsafe { super::abi::tty_input(raw_addr as *const Tty, &payload, true) }
+        unsafe {
+            super::abi::tty_input(
+                raw_addr as *const Tty,
+                payload.as_ptr().cast(),
+                payload.len(),
+                true,
+            )
+        }
     });
 
     for _ in 0..500 {
@@ -1187,7 +1194,7 @@ fn hanging_up_an_external_terminal_wakes_a_blocked_large_input() {
         let borrowed = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(raw) });
         assert_eq!(pty::open_slave(&borrowed), tty::EIO);
     }
-    unsafe { super::abi::tty_release(raw) };
+    unsafe { super::abi::tty_release(raw.cast_mut()) };
 }
 
 #[test]

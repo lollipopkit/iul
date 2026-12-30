@@ -234,16 +234,32 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
             fmt
         };
 
+    let bind = translate(mount, path_c);
+    if let Some((host, true)) = bind {
+        let Ok(host_c) = std::ffi::CString::new(host) else {
+            return crate::EINVAL;
+        };
+        // Hook bind mounts bypass `meta.db`, so pass the real requested node
+        // type rather than the placeholder `S_IFREG` used for `meta.db` rows
+        // (unsupported device/socket types return `EPERM` instead of silently
+        // creating a regular file).
+        let err = realfs::realfs_mknod_host(&host_c, (0o666 | fmt) as u16);
+        if err == 0 {
+            record_write(path_c);
+        }
+        return err;
+    }
+    let bind_host = match bind {
+        Some((host, false)) => match std::ffi::CString::new(host) {
+            Ok(c) => Some(c),
+            Err(_) => return crate::EINVAL,
+        },
+        _ => None,
+    };
+
     // The transaction is opened first so the check and the create are one
     // step: a name that exists is EEXIST, and mknod(2) has no flag that makes
     // it anything else.
-    //
-    // This returned 0 for a name already in use. The host EEXIST was tolerated
-    // deliberately -- a device node is only its meta.db row, and the host
-    // placeholder may be left over from a fakefs that was copied -- but the row
-    // was then only created when the lookup found nothing, so the *guest
-    // visible* case fell through the same hole and answered success.
-    // mkfifo(3) over an existing name reported that it had made one.
     let db = mount_db(mount);
     let mut tx = db.write();
     if !tx.sound() {
@@ -260,8 +276,12 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
         // A name is taken only if its host entry is still there; a stale
         // meta.db row whose host file disappeared (`ENOENT`) may be replaced
         // cleanly. Propagate any other stat error without removing the row.
-        match realfs::realfs_stat(mount, path) {
-            Ok(_) => {
+        let host_exists = match &bind_host {
+            Some(h) => rustix::fs::lstat(h.as_c_str()).map(|_| ()).map_err(rx_err),
+            None => realfs::realfs_stat(mount, path).map(|_| ()),
+        };
+        match host_exists {
+            Ok(()) => {
                 tx.rollback();
                 return EEXIST;
             }
@@ -278,7 +298,10 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
             tx.unlink(path_c.to_bytes());
         }
     }
-    let err = realfs::realfs_mknod(mount, path, host_mode as u16, 0);
+    let err = match &bind_host {
+        Some(h) => realfs::realfs_mknod_host(h.as_c_str(), host_mode as u16),
+        None => realfs::realfs_mknod(mount, path, host_mode as u16, 0),
+    };
     if err < 0 && err != EEXIST {
         tx.rollback();
         return err;
@@ -292,9 +315,19 @@ pub fn fakefs_rs_mknod(mount: &ffi::mount,
     // so there is nothing to undo and everything to report.
     if !tx.commit() {
         if err == 0 {
-            realfs::realfs_unlink(mount, path);
+            match &bind_host {
+                Some(h) => {
+                    let _ = rustix::fs::unlink(h.as_c_str());
+                }
+                None => {
+                    realfs::realfs_unlink(mount, path);
+                }
+            }
         }
         return EIO;
+    }
+    if bind_host.is_some() {
+        record_write(path_c);
     }
     if stale_ino != 0 {
         fs_inode::inode_check_orphaned(mount, stale_ino);

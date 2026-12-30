@@ -322,11 +322,7 @@ fn tables() -> std::sync::MutexGuard<'static, Vec<Table>> {
 
 fn host_page_size() -> usize {
     static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *PAGE.get_or_init(|| {
-        // SAFETY: no preconditions.
-        let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        usize::try_from(p).ok().filter(|&n| n > 0).unwrap_or(4096)
-    })
+    *PAGE.get_or_init(rustix::param::page_size)
 }
 
 /// Give the host the memory of what the threads of an address space have cached, for a host

@@ -147,69 +147,46 @@ fn fd_finalize(m: &mut ffi::fd) -> c_int {
     // `&mut`, from `Drop for fd` at a strong count of zero: nothing else can
     // reach the description, and the `Arc` frees it -- with whatever its
     // fields still own, the host descriptor, the change path, the lock and the
-    // condition -- after this returns. Until 2026-10-17 this took the payload
-    // pointer, borrowed `&mut` from it once, and ended in the `Box::from_raw`
-    // that freed it.
-    unsafe {
-        // `poll_cleanup_fd` was a third C ABI call here until 2026-09-09 and
-        // needed no hook at all: its whole body is this line, and
-        // `crates/fs/pollset` — which owns the watcher list — is already an
-        // ordinary dependency. What made it look like a cycle was that the
-        // *wrapper* lives in `crates/fs/poll`, which does depend on this crate.
-        pollset::poll_watchers_closed(&m.poll_watchers);
-        // While the descriptor can still say what it is open on, which an
-        // `O_PATH` one never opened.
-        if !m.is_path_only() {
-            let writing = m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
-            watch::fd_touched(m, if writing { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
-        }
-        if let Some(locks) = FD_LOCKS.get() {
-            locks.flock_release(m);
-        }
+    // condition -- after this returns.
+    pollset::poll_watchers_closed(&m.poll_watchers);
+    // While the descriptor can still say what it is open on, which an
+    // `O_PATH` one never opened.
+    if !m.is_path_only() {
+        let writing = m.flags() & (ffi::O_WRONLY_ | ffi::O_RDWR_) != 0;
+        watch::fd_touched(m, if writing { inotify::IN_CLOSE_WRITE } else { inotify::IN_CLOSE_NOWRITE });
+    }
+    if let Some(locks) = FD_LOCKS.get() {
+        locks.flock_release(m);
+    }
 
-        let ops = m.ops;
-        if let Some(ops) = ops {
-            err = ops.close(m);
-        }
-        // The mount's close as well, unless the driver's close already is it.
-        //
-        // That used to be `!fn_addr_eq(driver_close, fs_close)` -- skip the
-        // second call when it is literally the same function pointer -- and
-        // the coincidence it depended on was broken once already: `fakefs`
-        // gave its descriptors a cache-freeing `close` of its own, the
-        // identity with `realfs_close` went with it, and `realfs_close` ran
-        // twice and closed the host descriptor twice. On a busy process that
-        // closes whatever unrelated file has since been opened at that
-        // number; it showed up as the guest's `closedir` answering `EBADF`.
-        // `FdOps::close_covers_mount` is the driver saying so itself.
-        let mount = m.mount;
-        if !mount.is_null()
-            && let Some(fs) = (*mount).fs
-            && !ops.is_some_and(|ops| ops.close_covers_mount())
-        {
-            let new_err = fs.close(m);
-            if new_err < 0 {
-                err = new_err;
-            }
-        }
-
-        if let Some(inode) = m.inode.take() {
-            // What this descriptor held of the inode's writer count goes back
-            // before the reference does: a write-capable open took one, and the
-            // count is what makes the next exec answer ETXTBSY or not.
-            // Executable write denials live on `execcalls::File` / `Image::exefile_deny`
-            // so `execveat(AT_EMPTY_PATH)` never leaks or pins a denial onto a
-            // caller's ordinary read-only descriptor.
-            if m.holds_write_access {
-                fs_inode::inode_put_write_access(&inode);
-            }
-        }
-        if !mount.is_null() {
-            // Taken back out of `(*fd).mount`, where `adhoc_fd_create_for` and
-            // the mount's own `open` put it with `into_raw`.
-            drop(fs_mounttable::MountRef::from_raw(mount));
+    let ops = m.ops;
+    if let Some(ops) = ops {
+        err = ops.close(m);
+    }
+    // The mount's close as well, unless the driver's close already is it.
+    let mount_fs = m.mount().and_then(|mount| mount.fs);
+    if let Some(fs) = mount_fs
+        && !ops.is_some_and(|ops| ops.close_covers_mount())
+    {
+        let new_err = fs.close(m);
+        if new_err < 0 {
+            err = new_err;
         }
     }
+
+    if let Some(inode) = m.inode.take() {
+        // What this descriptor held of the inode's writer count goes back
+        // before the reference does: a write-capable open took one, and the
+        // count is what makes the next exec answer ETXTBSY or not.
+        // Executable write denials live on `execcalls::File` / `Image::exefile_deny`
+        // so `execveat(AT_EMPTY_PATH)` never leaks or pins a denial onto a
+        // caller's ordinary read-only descriptor.
+        if m.holds_write_access {
+            fs_inode::inode_put_write_access(&inode);
+        }
+    }
+    // Release the mount reference after `fs.close` and `inode` drop.
+    drop(m.mount.take());
     LIVE.fetch_sub(1, Ordering::Relaxed);
     err
 }
@@ -255,11 +232,10 @@ impl NewFd {
         NewFd(Some(std::sync::Arc::new(ffi::fd::with_ops(ops))))
     }
 
-    /// Records the mount this descriptor belongs to, taking its reference;
-    /// [`fd_finalize`] gives it back.
+    /// Records the mount this descriptor belongs to, taking its reference.
     pub fn set_mount(&mut self, mount: fs_mounttable::MountRef) {
-        debug_assert!(self.mount.is_null(), "a description's mount set twice");
-        self.mount = mount.into_raw();
+        debug_assert!(self.mount.is_none(), "a description's mount set twice");
+        self.mount = Some(mount);
     }
 
     /// The description, with one reference held, which `fd_close` (or an
@@ -300,10 +276,8 @@ impl NewFd {
 /// `ETXTBSY` for a program that is running, as any open of one for writing.
 pub fn another_of(fd: &ffi::fd, flags: c_int) -> Result<NewFd, c_int> {
     let mut new = NewFd::new(fd.ops);
-    if let Some(mount) = fd.mount() {
-        // SAFETY: `fd` holds a reference to its mount for as long as it is
-        // open, and it is open for the length of this borrow.
-        new.set_mount(unsafe { fs_mounttable::MountRef::retain(std::ptr::from_ref(mount).cast_mut()) });
+    if let Some(mount) = &fd.mount {
+        new.set_mount(mount.clone());
     }
     new.type_ = fd.type_;
     new.stat = fd.stat;
@@ -349,17 +323,12 @@ impl std::ops::DerefMut for NewFd {
 
 impl Drop for NewFd {
     fn drop(&mut self) {
-        if let Some(fd) = self.0.take() {
-            if fd.holds_write_access
-                && let Some(inode) = fd.inode()
-            {
-                fs_inode::inode_put_write_access(inode);
-            }
-            if !fd.mount.is_null() {
-                // SAFETY: `set_mount` stored a `MountRef::into_raw`, and nothing
-                // else has seen this description.
-                drop(unsafe { fs_mounttable::MountRef::from_raw(fd.mount) });
-            }
+        // `fd.mount` (`Option<MountRef>`) drops automatically with `fd`.
+        if let Some(fd) = self.0.take()
+            && fd.holds_write_access
+            && let Some(inode) = fd.inode()
+        {
+            fs_inode::inode_put_write_access(inode);
         }
     }
 }

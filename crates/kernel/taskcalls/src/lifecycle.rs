@@ -552,6 +552,13 @@ unsafe fn task_create_inner(
 
     let cpu = t.cpu.get_mut();
     if copy_cpu && let Some(parent) = parent {
+        // Flush the calling thread's live hardware FPSR into `parent.cpu` before
+        // snapshotting it for the child, so exception flags accumulated since
+        // the last sync are inherited accurately.
+        if std::ptr::eq(parent, taskview::current()) {
+            // SAFETY: `parent` is the calling thread's live task, between guest instructions.
+            unsafe { taskview::cpu::fp_sync_from_host(parent.cpu.get()) };
+        }
         // Every register but the poke flag, which stays the child's own
         // `false`: a copied `true` seeds a permanent one-interrupt-per-block
         // storm in the child.

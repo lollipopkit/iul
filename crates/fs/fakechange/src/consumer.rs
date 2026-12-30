@@ -144,6 +144,11 @@ unsafe extern "C" fn replace_handler(copied: *mut c_void) {
     }
 }
 
+/// Serializes first-time dispatch queue creation against concurrent callers of
+/// `fakefs_install_change_consumer`, preventing a racing second caller from
+/// observing `claim_listener() == false` while `QUEUE` is still null.
+static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The embedder's registration: `fs/fake.h`'s `fakefs_install_change_consumer`.
 ///
 /// `handler` is a block on Apple. Replacing an installed consumer is allowed
@@ -159,8 +164,10 @@ pub unsafe extern "C" fn fakefs_install_change_consumer(handler: *mut c_void) {
     // SAFETY: the caller's contract. A copy is what outlives the caller's
     // frame, which a stack block does not.
     let copied = unsafe { apple::_Block_copy(handler) };
+    let _install = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !crate::claim_listener() {
-        // SAFETY: a queue exists once the listener has been claimed.
+        // SAFETY: `INSTALL_LOCK` guarantees `QUEUE` was stored before the
+        // first caller released the lock.
         unsafe { apple::dispatch_async_f(QUEUE.load(Ordering::Acquire), copied, replace_handler) };
         return;
     }

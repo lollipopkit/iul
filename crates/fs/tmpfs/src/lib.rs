@@ -33,7 +33,7 @@ mod tree;
 use lookup::components;
 use lookup::{lookup, lookup_parent};
 mod xattr_ops;
-use attrs::{tmpfs_fsetattr, tmpfs_fstat, tmpfs_setattr, tmpfs_stat, tmpfs_utime};
+use attrs::{tmpfs_fsetattr, tmpfs_fstat, tmpfs_futime, tmpfs_setattr, tmpfs_stat, tmpfs_utime};
 
 // The shared Rust types and constants are re-exported by kernel-taskview.
 use taskview::ffi;
@@ -325,6 +325,15 @@ impl ffi::FsOps for Tmpfs {
         follow_links: bool,
     ) -> c_int {
         tmpfs_utime(mount, path, atime, mtime, follow_links)
+    }
+    fn futime(
+        &self,
+        fd: &ffi::fd,
+        atime: Option<ffi::timespec>,
+        mtime: Option<ffi::timespec>,
+        _touch: bool,
+    ) -> Option<c_int> {
+        tmpfs_futime(fd, atime, mtime)
     }
     fn getpath(&self, fd: &ffi::fd, buf: &mut [u8]) -> c_int {
         tmpfs_getpath(fd, buf)
