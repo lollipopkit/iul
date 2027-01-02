@@ -36,6 +36,7 @@ pub mod flags;
 mod io;
 mod ioctl;
 pub mod map;
+pub(crate) mod meta;
 mod metadata;
 mod ops;
 pub use ops::{
@@ -179,18 +180,96 @@ pub fn realfs_open_at(mount: &ffi::mount,
     mode: c_int,
 ) -> std::result::Result<Box<ffi::fd>, guest_errno::Errno> {
     let host_flags = flags::to_host(flags as u32);
-
     let root = root(mount).map_err(guest_errno::Errno::from_negative_or_eio)?;
+    let use_meta = meta::is_realfs_mount(mount);
+    let creating = (host_flags & libc::O_CREAT) != 0;
+    let exclusive = (host_flags & libc::O_EXCL) != 0;
+    let rel = at_path(path);
+
+    let open_once = |hflags: c_int, hmode: u32| {
+        retrying(|| {
+            rustix::fs::openat(
+                root,
+                rel,
+                rustix::fs::OFlags::from_bits_retain(hflags as _),
+                rustix::fs::Mode::from_raw_mode(hmode as libc::mode_t),
+            )
+        })
+    };
+
     // A FIFO waits here for its other end.
-    let host_fd = retrying(|| {
-        rustix::fs::openat(
-            root,
-            at_path(path),
-            rustix::fs::OFlags::from_bits_retain(host_flags as _),
-            rustix::fs::Mode::from_raw_mode(mode as libc::mode_t),
-        )
-    })
-    .map_err(guest_errno::Errno::from_negative_or_eio)?;
+    let host_fd = if use_meta {
+        let want = meta::open_want(flags as u32);
+        if creating {
+            let (uid, gid, guest_mode) = meta::creation_attrs(root, path, mode as u32, false);
+            let host_mode = meta::host_mode_for(guest_mode, false);
+            let existing_flags = host_flags & !(libc::O_CREAT | libc::O_EXCL);
+            let mut attempt = 0u32;
+            // Determine creation atomically via O_CREAT|O_EXCL so existing
+            // files' guest ownership/mode are never overwritten by a racing open.
+            loop {
+                match open_once(host_flags | libc::O_EXCL, host_mode) {
+                    Ok(fd) => {
+                        if let Err(e) = meta::init_created_fd(
+                            std::os::fd::AsFd::as_fd(&fd),
+                            uid,
+                            gid,
+                            guest_mode,
+                            false,
+                        ) {
+                            drop(fd);
+                            let _ = rustix::fs::unlinkat(root, rel, rustix::fs::AtFlags::empty());
+                            return Err(guest_errno::Errno::from_negative_or_eio(e));
+                        }
+                        break fd;
+                    }
+                    Err(e) if !exclusive && e == errno::EEXIST => {
+                        let res = open_once(existing_flags, 0);
+                        let res = if res.as_ref().is_err_and(|&err| err == errno::EACCES)
+                            && meta::promote_host_rw_at(mount, root, path, want)
+                        {
+                            open_once(existing_flags, 0)
+                        } else {
+                            res
+                        };
+                        match res {
+                            Ok(fd) => break fd,
+                            // If a racing unlink removed the entry between EEXIST
+                            // and opening existing, retry creation; if the path is
+                            // a dangling symlink, surface ENOENT immediately.
+                            Err(err) if err == errno::ENOENT && attempt < 7 => {
+                                if rustix::fs::statat(
+                                    root,
+                                    rel,
+                                    rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+                                )
+                                .is_ok()
+                                {
+                                    return Err(guest_errno::Errno::from_negative_or_eio(err));
+                                }
+                                attempt += 1;
+                            }
+                            Err(err) => return Err(guest_errno::Errno::from_negative_or_eio(err)),
+                        }
+                    }
+                    Err(e) => return Err(guest_errno::Errno::from_negative_or_eio(e)),
+                }
+            }
+        } else {
+            let res = open_once(host_flags, mode as u32);
+            let res = if res.as_ref().is_err_and(|&err| err == errno::EACCES)
+                && meta::promote_host_rw_at(mount, root, path, want)
+            {
+                open_once(host_flags, mode as u32)
+            } else {
+                res
+            };
+            res.map_err(guest_errno::Errno::from_negative_or_eio)?
+        }
+    } else {
+        open_once(host_flags, mode as u32)
+            .map_err(guest_errno::Errno::from_negative_or_eio)?
+    };
 
     let mut fd = Box::new({
         let mut f = ffi::fd::default();
@@ -250,7 +329,7 @@ impl ffi::FsOps for Realfs {
         Some(c"real")
     }
     fn magic(&self) -> u32 {
-        0x7265616c
+        meta::REALFS_MAGIC
     }
 
     fn mount(&self, mount: &mut ffi::mount) -> c_int {

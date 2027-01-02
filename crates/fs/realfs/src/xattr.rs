@@ -85,6 +85,9 @@ fn filter_list(host: &[u8]) -> Vec<u8> {
 pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
     let answer = match call {
             ffi::XattrCall::Get { name, out } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return xattrabi::ENODATA as isize;
+                }
                 // One call, not two: the second would answer a second time and
                 // a value the guest changed in between would come back split.
                 // The host's rule for an empty buffer is the guest's -- report
@@ -92,6 +95,9 @@ pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
                 rx(host_fs::fgetxattr(fd, name, &mut *out)).map(|n| n as isize)
             }
             ffi::XattrCall::Set { name, value, flags } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return crate::errno::EOPNOTSUPP as isize;
+                }
                 // **Both flags at once is Darwin's `EINVAL` and Linux's
                 // `EEXIST`-or-`ENODATA`.** Linux does not compare the two: it
                 // applies `XATTR_CREATE` and then `XATTR_REPLACE`, and whichever
@@ -129,6 +135,9 @@ pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
                 })
             }
             ffi::XattrCall::Remove { name } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return xattrabi::ENODATA as isize;
+                }
                 rx(host_fs::fremovexattr(fd, name)).map(|()| 0)
             }
     };
@@ -159,7 +168,7 @@ fn host_list(fd: BorrowedFd<'_>) -> Result<Vec<u8>> {
 ///
 /// `false` is no answer: a file that had one and has none any more is not told apart, and
 /// neither a system nor a filesystem that does not know the flag says so.
-fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
+pub(crate) fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
     /// `<sys/stat.h>`'s, which `libc` does not have.
     const EF_NO_XATTRS: u32 = 2;
     let mut asked = libc::attrlist {
@@ -186,6 +195,56 @@ fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
         )
     };
     res == 0 && answer[0] as usize == size_of_val(&answer) && answer[1] & EF_NO_XATTRS != 0
+}
+
+/// Like [`has_none`], but also reads `ATTR_CMN_FILEID` in the same
+/// `getattrlistat` call and confirms it matches `expected_ino`, so a concurrent
+/// rename cannot make a replacement file's `EF_NO_XATTRS` apply to a prior `stat`.
+pub(crate) fn has_none_for_ino(
+    root: BorrowedFd<'_>,
+    path: &CStr,
+    follow_links: bool,
+    expected_ino: u64,
+) -> bool {
+    const EF_NO_XATTRS: u64 = 2;
+    let mut asked = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FILEID,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
+    };
+    // 4-byte length + 8-byte ATTR_CMN_FILEID + 8-byte ATTR_CMNEXT_EXT_FLAGS.
+    let mut answer = [0u8; 20];
+    let nofollow = if follow_links { 0 } else { libc::FSOPT_NOFOLLOW };
+    // SAFETY: an open directory, a NUL-terminated path, and two buffers of the sizes said.
+    let res = unsafe {
+        libc::getattrlistat(
+            root.as_raw_fd(),
+            path.as_ptr(),
+            (&raw mut asked).cast(),
+            answer.as_mut_ptr().cast(),
+            answer.len(),
+            (libc::FSOPT_ATTR_CMN_EXTENDED | nofollow).into(),
+        )
+    };
+    if res != 0 {
+        return false;
+    }
+    let len = u32::from_ne_bytes([answer[0], answer[1], answer[2], answer[3]]);
+    if len as usize != answer.len() {
+        return false;
+    }
+    let fileid = u64::from_ne_bytes([
+        answer[4], answer[5], answer[6], answer[7], answer[8], answer[9], answer[10], answer[11],
+    ]);
+    let ext_flags = u64::from_ne_bytes([
+        answer[12], answer[13], answer[14], answer[15], answer[16], answer[17], answer[18],
+        answer[19],
+    ]);
+    fileid == expected_ino && (ext_flags & EF_NO_XATTRS) != 0
 }
 
 /// `fs_ops.xattr`: by path, relative to the mount root.
@@ -322,6 +381,9 @@ mod tests {
         host_fs::fremovexattr(&file, c"user.a").unwrap();
         assert!(!none(c"f", false) || listed().is_empty());
         assert!(!none(c"missing", false));
+        let st = host_fs::statat(dir.as_fd(), c"f", host_fs::AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert!(!has_none_for_ino(dir.as_fd(), c"f", false, st.st_ino ^ 1));
+        assert!(!has_none_for_ino(dir.as_fd(), c"f", false, st.st_ino) || listed().is_empty());
         std::fs::remove_dir_all(&path).unwrap();
     }
 

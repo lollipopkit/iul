@@ -5,28 +5,46 @@ use std::ffi::{CStr, c_int};
 use rustix::fs::{self as host_fs, AtFlags};
 
 use crate::errno::{Result, rx};
-use crate::{at_path, dev, ffi, host, mountpath, root, stat};
+use crate::{at_path, dev, ffi, host, meta, mountpath, root, stat};
 
 // ---------------------------------------------------------------------------
 // Metadata
 // ---------------------------------------------------------------------------
 
 pub fn realfs_stat(mount: &ffi::mount, path: &CStr) -> Result<ffi::statbuf> {
-    {
-        let host = rx(host_fs::statat(root(mount)?, at_path(path), AtFlags::SYMLINK_NOFOLLOW))?;
+    let root_fd = root(mount)?;
+    let use_meta = meta::is_realfs_mount(mount);
+    // A host directory has no device nodes in it; the placeholder file
+    // standing in for one is described as the device it stands for.
+    if let Some(devnum) = dev::for_path(path.to_bytes()) {
+        let host = rx(host_fs::statat(root_fd, at_path(path), AtFlags::SYMLINK_NOFOLLOW))?;
         let mut out = stat::convert(&host);
-        // A host directory has no device nodes in it; the placeholder file
-        // standing in for one is described as the device it stands for.
-        if let Some(devnum) = dev::for_path(path.to_bytes()) {
-            out.mode = (libc::S_IFCHR | 0o666) as u32;
-            out.rdev = devnum as u64;
+        if use_meta {
+            meta::apply_to_stat(&mut out, None);
         }
-        Ok(out)
+        out.mode = (libc::S_IFCHR | 0o666) as u32;
+        out.rdev = devnum as u64;
+        return Ok(out);
     }
+    if use_meta {
+        let (host, guest_meta) = meta::stat_with_meta(root_fd, path)?;
+        let mut out = stat::convert(&host);
+        meta::apply_to_stat(&mut out, guest_meta);
+        return Ok(out);
+    }
+    let host = rx(host_fs::statat(root_fd, at_path(path), AtFlags::SYMLINK_NOFOLLOW))?;
+    Ok(stat::convert(&host))
 }
 
 pub fn realfs_fstat(fd: &ffi::fd) -> Result<ffi::statbuf> {
-    Ok(stat::convert(&rx(host_fs::fstat(host(fd)?))?))
+    let host_fd = host(fd)?;
+    let host_st = rx(host_fs::fstat(host_fd))?;
+    let mut out = stat::convert(&host_st);
+    if fd.mount().is_some_and(meta::is_realfs_mount) {
+        let guest_meta = meta::read_fd_for_stat(host_fd, host_st.st_uid, host_st.st_mode as u32)?;
+        meta::apply_to_stat(&mut out, guest_meta);
+    }
+    Ok(out)
 }
 
 pub fn realfs_statfs(mount: &ffi::mount) -> Result<ffi::statfsbuf> {

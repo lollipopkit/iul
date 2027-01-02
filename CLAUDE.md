@@ -66,17 +66,6 @@ redirect-dylib,fakefsify}.sh`; shared logic is `tools/build-common.sh`.
 `crates/util/buildcfg`, which turns `-DNAME` into `cfg(iul_name)`. Give each flag set its own
 `CARGO_TARGET_DIR`, or switching flags rebuilds the tree.
 
-**Outside the main checkout (a worktree, a copy), build with `KACHE_BUILD_SCRIPT_CACHE=0`.**
-kache (`rustc-wrapper` in `~/.cargo/config.toml`) caches build-script runs and maps only the
-package's own roots. `crates/asbestos/gadgets` declares `rerun-if-changed` on the repo root's
-`gadgets.h` by absolute path, so a second checkout finds the first checkout's recorded run,
-hashes the *first* checkout's files, and restores its `OUT_DIR`: stale gadgets linked to new
-Rust, while `cargo` reports success. The replayed output also points `cargo`'s own rerun check
-at the first checkout, so a build dir that was served once stays stale even with kache off:
-use a fresh `CARGO_BUILD_BUILD_DIR` or `cargo clean -p asbestos-gadgets`. After changing a
-`.S` or `gadgets.h`, `objdump -d` the result and find the change before timing or testing it.
-The main checkout is not affected. Found 2026-09-30; a fix to kache is pending upstream.
-
 ### iOS
 
 ```bash
