@@ -117,7 +117,7 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
     }
     let reader = fd.unnamed.as_ref().and_then(|u| u.source.as_ref()).map_or(host, |s| s.as_fd());
     let use_meta = meta::is_realfs_mount(mount);
-    if let Err(e) = clone_or_copy(reader, root, dst, st.st_mode as libc::mode_t & 0o7777, use_meta) {
+    if let Err(e) = clone_or_copy(reader, host, root, dst, st.st_mode as libc::mode_t & 0o7777, use_meta) {
         return e;
     }
     // Reopened as the description is -- its access mode and status flags --
@@ -148,17 +148,30 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
     0
 }
 
-/// `dst` as a copy of the file `src` is open on: a clone where the volume
-/// can, the bytes otherwise.
+/// `dst` as a copy of the file `byte_src` is open on: a clone where the volume
+/// can, the bytes otherwise. Guest metadata is always read from `meta_src` (the
+/// live file description `host`), because after an earlier link `dup2` updates
+/// `host` while a retained `O_WRONLY` reader still refers to the initial inode.
 fn clone_or_copy(
-    src: std::os::fd::BorrowedFd<'_>,
+    byte_src: std::os::fd::BorrowedFd<'_>,
+    meta_src: std::os::fd::BorrowedFd<'_>,
     root: std::os::fd::BorrowedFd<'_>,
     dst: &CStr,
     mode: libc::mode_t,
     use_meta: bool,
 ) -> Result<(), c_int> {
     // SAFETY: valid descriptors and a NUL-terminated name.
-    if unsafe { libc::fclonefileat(src.as_raw_fd(), root.as_raw_fd(), dst.as_ptr(), 0) } == 0 {
+    if unsafe { libc::fclonefileat(byte_src.as_raw_fd(), root.as_raw_fd(), dst.as_ptr(), 0) } == 0 {
+        if use_meta && byte_src.as_raw_fd() != meta_src.as_raw_fd() {
+            let sync = (|| -> Result<(), c_int> {
+                let dst_fd = meta::open_meta_fd(root, dst)?;
+                meta::copy_fd_meta(meta_src, dst_fd.as_fd())
+            })();
+            if let Err(e) = sync {
+                let _ = rustix::fs::unlinkat(root, dst, rustix::fs::AtFlags::empty());
+                return Err(e);
+            }
+        }
         return Ok(());
     }
     let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -178,7 +191,7 @@ fn clone_or_copy(
         let mut buf = vec![0u8; 1 << 16];
         let mut off = 0u64;
         loop {
-            let n = rustix::io::pread(src, &mut buf, off).map_err(rx_err)?;
+            let n = rustix::io::pread(byte_src, &mut buf, off).map_err(rx_err)?;
             if n == 0 {
                 break;
             }
@@ -189,7 +202,7 @@ fn clone_or_copy(
             off += n as u64;
         }
         if use_meta {
-            meta::copy_fd_meta(src, out.as_fd())?;
+            meta::copy_fd_meta(meta_src, out.as_fd())?;
         } else {
             rustix::fs::fchmod(out.as_fd(), rustix::fs::Mode::from_raw_mode(mode)).map_err(rx_err)?;
         }
