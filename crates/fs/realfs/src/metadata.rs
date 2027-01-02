@@ -41,7 +41,7 @@ pub fn realfs_fstat(fd: &ffi::fd) -> Result<ffi::statbuf> {
     let host_st = rx(host_fs::fstat(host_fd))?;
     let mut out = stat::convert(&host_st);
     if fd.mount().is_some_and(meta::is_realfs_mount) {
-        let guest_meta = meta::read_fd_for_stat(host_fd, host_st.st_mode as u32)?;
+        let guest_meta = meta::read_fd_for_stat(host_fd, host_st.st_uid, host_st.st_mode as u32)?;
         meta::apply_to_stat(&mut out, guest_meta);
     }
     Ok(out)

@@ -162,7 +162,7 @@ fn clone_or_copy(
 ) -> Result<(), c_int> {
     // SAFETY: valid descriptors and a NUL-terminated name.
     if unsafe { libc::fclonefileat(byte_src.as_raw_fd(), root.as_raw_fd(), dst.as_ptr(), 0) } == 0 {
-        if use_meta && byte_src.as_raw_fd() != meta_src.as_raw_fd() {
+        if use_meta {
             let sync = (|| -> Result<(), c_int> {
                 let dst_fd = meta::open_meta_fd(root, dst)?;
                 meta::copy_fd_meta(meta_src, dst_fd.as_fd())
