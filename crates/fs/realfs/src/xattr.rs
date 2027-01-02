@@ -85,6 +85,9 @@ fn filter_list(host: &[u8]) -> Vec<u8> {
 pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
     let answer = match call {
             ffi::XattrCall::Get { name, out } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return xattrabi::ENODATA as isize;
+                }
                 // One call, not two: the second would answer a second time and
                 // a value the guest changed in between would come back split.
                 // The host's rule for an empty buffer is the guest's -- report
@@ -92,6 +95,9 @@ pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
                 rx(host_fs::fgetxattr(fd, name, &mut *out)).map(|n| n as isize)
             }
             ffi::XattrCall::Set { name, value, flags } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return crate::errno::EOPNOTSUPP as isize;
+                }
                 // **Both flags at once is Darwin's `EINVAL` and Linux's
                 // `EEXIST`-or-`ENODATA`.** Linux does not compare the two: it
                 // applies `XATTR_CREATE` and then `XATTR_REPLACE`, and whichever
@@ -129,6 +135,9 @@ pub(crate) fn on_fd(fd: BorrowedFd<'_>, call: ffi::XattrCall<'_>) -> isize {
                 })
             }
             ffi::XattrCall::Remove { name } => {
+                if name.to_bytes().starts_with(crate::meta::META_PREFIX) {
+                    return xattrabi::ENODATA as isize;
+                }
                 rx(host_fs::fremovexattr(fd, name)).map(|()| 0)
             }
     };
@@ -159,7 +168,7 @@ fn host_list(fd: BorrowedFd<'_>) -> Result<Vec<u8>> {
 ///
 /// `false` is no answer: a file that had one and has none any more is not told apart, and
 /// neither a system nor a filesystem that does not know the flag says so.
-fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
+pub(crate) fn has_none(root: BorrowedFd<'_>, path: &CStr, follow_links: bool) -> bool {
     /// `<sys/stat.h>`'s, which `libc` does not have.
     const EF_NO_XATTRS: u32 = 2;
     let mut asked = libc::attrlist {

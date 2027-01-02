@@ -19,7 +19,7 @@ use std::ffi::{CStr, CString, c_int};
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{REALFS_FDOPS, at_path, ffi, flags, root};
+use crate::{REALFS_FDOPS, at_path, ffi, flags, meta, root};
 use guest_errno::Errno;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -31,6 +31,13 @@ fn rx_err(e: rustix::io::Errno) -> c_int {
 /// `FsOps::tmpfile` for realfs.
 pub fn realfs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int) -> Result<Box<ffi::fd>, Errno> {
     let root = root(mount).map_err(Errno::from_negative_or_eio)?;
+    let use_meta = meta::is_realfs_mount(mount);
+    let (uid, gid, guest_mode, host_mode) = if use_meta {
+        let (u, g, gm) = meta::creation_attrs_in_dir(root, dir, mode as u32, false);
+        (u, g, gm, meta::host_mode_for(gm, false))
+    } else {
+        (0, 0, mode as u32, mode as u32)
+    };
     let host_flags = flags::to_host(flags as u32) | libc::O_CREAT | libc::O_EXCL;
     let base = at_path(dir).to_bytes().to_vec();
     for _ in 0..16 {
@@ -45,12 +52,23 @@ pub fn realfs_tmpfile(mount: &ffi::mount, dir: &CStr, flags: c_int, mode: c_int)
             root,
             name.as_c_str(),
             rustix::fs::OFlags::from_bits_retain(host_flags as _),
-            rustix::fs::Mode::from_raw_mode(mode as libc::mode_t),
+            rustix::fs::Mode::from_raw_mode(host_mode as libc::mode_t),
         );
         match opened {
             Err(rustix::io::Errno::EXIST) => continue,
             Err(e) => return Err(kernel_errno::raised_errno(e.raw_os_error())),
             Ok(host) => {
+                if use_meta
+                    && let Err(e) = meta::init_created_fd(host.as_fd(), uid, gid, guest_mode, false)
+                {
+                    drop(host);
+                    let _ = rustix::fs::unlinkat(
+                        root,
+                        name.as_c_str(),
+                        rustix::fs::AtFlags::empty(),
+                    );
+                    return Err(Errno::from_negative_or_eio(e));
+                }
                 // A write-only description cannot be read to be copied when
                 // it is named, and once the name is gone nothing can open
                 // the file again: a reader is taken now.
@@ -98,7 +116,8 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
         };
     }
     let reader = fd.unnamed.as_ref().and_then(|u| u.source.as_ref()).map_or(host, |s| s.as_fd());
-    if let Err(e) = clone_or_copy(reader, root, dst, st.st_mode as libc::mode_t & 0o7777) {
+    let use_meta = meta::is_realfs_mount(mount);
+    if let Err(e) = clone_or_copy(reader, root, dst, st.st_mode as libc::mode_t & 0o7777, use_meta) {
         return e;
     }
     // Reopened as the description is -- its access mode and status flags --
@@ -131,7 +150,13 @@ pub fn realfs_link_unnamed(fd: &ffi::fd, mount: &ffi::mount, dst: &CStr) -> c_in
 
 /// `dst` as a copy of the file `src` is open on: a clone where the volume
 /// can, the bytes otherwise.
-fn clone_or_copy(src: std::os::fd::BorrowedFd<'_>, root: std::os::fd::BorrowedFd<'_>, dst: &CStr, mode: libc::mode_t) -> Result<(), c_int> {
+fn clone_or_copy(
+    src: std::os::fd::BorrowedFd<'_>,
+    root: std::os::fd::BorrowedFd<'_>,
+    dst: &CStr,
+    mode: libc::mode_t,
+    use_meta: bool,
+) -> Result<(), c_int> {
     // SAFETY: valid descriptors and a NUL-terminated name.
     if unsafe { libc::fclonefileat(src.as_raw_fd(), root.as_raw_fd(), dst.as_ptr(), 0) } == 0 {
         return Ok(());
@@ -163,7 +188,11 @@ fn clone_or_copy(src: std::os::fd::BorrowedFd<'_>, root: std::os::fd::BorrowedFd
             }
             off += n as u64;
         }
-        rustix::fs::fchmod(out.as_fd(), rustix::fs::Mode::from_raw_mode(mode)).map_err(rx_err)?;
+        if use_meta {
+            meta::copy_fd_meta(src, out.as_fd())?;
+        } else {
+            rustix::fs::fchmod(out.as_fd(), rustix::fs::Mode::from_raw_mode(mode)).map_err(rx_err)?;
+        }
         Ok(())
     })();
     if copy.is_err() {

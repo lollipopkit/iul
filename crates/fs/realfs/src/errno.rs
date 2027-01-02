@@ -98,5 +98,6 @@ pub fn flat<T: FromErrno>(res: Result<T>) -> T {
 /// Guest errno constants used where this crate answers without asking the
 /// host — the values are Linux's, negated, as everywhere else in the tree.
 pub use guest_errno::c_int_::{
-    EBADF, EINTR, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOMEM, ENOTTY, EOVERFLOW, EPERM,
+    EACCES, EBADF, EEXIST, EINTR, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOMEM, ENOTTY,
+    EOPNOTSUPP, EOVERFLOW, EPERM,
 };

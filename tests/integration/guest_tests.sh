@@ -550,11 +550,11 @@ run "fs.suid_dumpable" "$IUL" -r "$ROOTFS" /tmp/suid_dumpable
 # /proc/<pid>/{io,personality,syscall,timerslack_ns,ns,map_files} report.
 run "cross-process permissions" "$IUL" -r "$ROOTFS" /tmp/crossproc_rules
 
-# POSIX permission resolution, on the two mounts where this kernel's own
-# access_check is the answer. On a passthrough mount the host applies its
-# permissions underneath, which masks the check rather than testing it.
+# POSIX permission resolution across all three mount types.
 run "permissions: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'mkdir -p /mnt/perm && mount -t tmpfs none /mnt/perm && /tmp/perm_semantics /mnt/perm'
+run "permissions: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/perm-real; /tmp/perm_semantics /tmp/perm-real'
 run "permissions: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     'rm -rf /tmp/perm; /tmp/perm_semantics /tmp/perm'
 
@@ -563,25 +563,28 @@ run "permissions: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
 run "signal permission" "$IUL" -r "$ROOTFS" /tmp/signal_perm
 run "sticky bit: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     'rm -rf /mnt/sticky; mkdir -p /mnt/sticky && mount -t tmpfs none /mnt/sticky && /tmp/sticky_dir /mnt/sticky'
+run "sticky bit: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/sticky-real; /tmp/sticky_dir /tmp/sticky-real'
 run "sticky bit: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c \
     'rm -rf /tmp/sticky; /tmp/sticky_dir /tmp/sticky'
 
-# What execve does to the credentials. fakefs only: on a passthrough mount the
-# host owns the setuid bit and will not let a guest set one.
-run "set-id exec" "$IUL" -f "$FAKEFS" /bin/sh -c 'rm -rf /tmp/setid; /tmp/setid_exec'
+# What execve does to the credentials, on both realfs and fakefs.
+run "set-id exec: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c 'rm -rf /tmp/setid; /tmp/setid_exec'
+run "set-id exec: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c 'rm -rf /tmp/setid; /tmp/setid_exec'
 
 # Who may chmod and chown. The last group runs the escalation this closes:
 # chown a binary to root, chmod it setuid, execute it.
-run "setattr permission" "$IUL" -f "$FAKEFS" /bin/sh -c 'rm -rf /tmp/setattr; /tmp/setattr_perm'
+run "setattr permission: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c 'rm -rf /tmp/setattr; /tmp/setattr_perm'
+run "setattr permission: fakefs" "$IUL" -f "$FAKEFS" /bin/sh -c 'rm -rf /tmp/setattr; /tmp/setattr_perm'
 
 # chroot, mount and umount2 need a capability, not a permission bit. The child
 # does chroot last: if it succeeds -- which was the defect -- every later path
 # resolves against a different root and the mount checks report the wrong errno.
 run "privileged operations" "$IUL" -r "$ROOTFS" /tmp/priv_ops
 # What mount(2) may be asked for -- not a host directory -- and what ro, nosuid,
-# nodev and noexec then refuse. On fakefs, which is the root an app ships: the
-# file a set-id test runs has to belong to another user.
-run "mount types and mount flags" "$IUL" -f "$FAKEFS" /tmp/mount_rules
+# nodev and noexec then refuse.
+run "mount types and mount flags: realfs" "$IUL" -r "$ROOTFS" /tmp/mount_rules
+run "mount types and mount flags: fakefs" "$IUL" -f "$FAKEFS" /tmp/mount_rules
 
 # setpriority has two different refusals with two different errnos: EPERM for
 # another user's process, EACCES for lowering a nice value.
@@ -593,14 +596,14 @@ run "capget across processes" "$IUL" -r "$ROOTFS" /tmp/cap_cross
 
 # The five capability sets: capset, the capability prctls, what a uid change
 # and an exec do to them, file capabilities, and one operation per capability
-# with that capability dropped -- on both mounts. A set-user-ID-root program
-# and chmod g+s need the mount to record the owner, which is fakefs.
+# with that capability dropped -- on both mounts. Both realfs and fakefs now
+# record guest ownership and set-id bits, so set-id exec and chmod g+s run on both.
 run "capabilities: realfs" "$IUL" -r "$ROOTFS" /tmp/caps_rules
 run "capabilities: fakefs" "$IUL" -f "$FAKEFS" /tmp/caps_rules
+run "capabilities and set-id files: realfs" "$IUL" -r "$ROOTFS" /tmp/caps_setid
 run "capabilities and set-id files: fakefs" "$IUL" -f "$FAKEFS" /tmp/caps_setid
 # A write removes set-id bits and the file capability (file_remove_privs).
-# fakefs: realfs cannot give a file to another user, and the host clears
-# set-id bits on its own writes.
+run "a write removes privileges: realfs" "$IUL" -r "$ROOTFS" /tmp/killpriv
 run "a write removes privileges: fakefs" "$IUL" -f "$FAKEFS" /tmp/killpriv
 # O_TMPFILE and linkat naming it, on each mount type. realfs names it by a
 # copy, so the inode is not asserted there.
@@ -1210,9 +1213,9 @@ run "a process that only waits is not killed for it" "$IUL" -r "$ROOTFS" /tmp/id
 # What a *file* is stamped with, which is the filesystem's answer rather than
 # the kernel's -- fakefs stamped the effective ids at all four of its creation
 # sites where tmpfs asked for the filesystem ones, so the two mounts answered
-# the same call differently. realfs is not asked: it reports the host's
-# ownership, so the only id it can give is the host user's, which is neither of
-# the two this is about.
+# Which id a newly created object is stamped with on each mount type.
+run "what a file is stamped with: realfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
+    'rm -rf /tmp/stamp-real; /tmp/fsuid_stamp /tmp/stamp-real'
 run "what a file is stamped with: fakefs" "$IUL" -f "$FAKEFS" /tmp/fsuid_stamp /tmp/stamp-fake
 run "what a file is stamped with: tmpfs" "$IUL" -r "$ROOTFS" /bin/sh -c \
     "mkdir -p /mnt/stamp && mount -t tmpfs none /mnt/stamp && /tmp/fsuid_stamp /mnt/stamp/d"

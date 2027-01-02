@@ -130,7 +130,26 @@ pub fn realfs_symlink(mount: &ffi::mount,
 ) -> c_int {
     // The target is stored verbatim, not resolved, so it is not a path to
     // fix up: it means whatever it means when the guest follows it.
-    status(root(mount).and_then(|root| rx(fs::symlinkat(target, root, at_path(link)))))
+    status((|| {
+        let root_fd = root(mount)?;
+        let owner = meta::is_realfs_mount(mount)
+            .then(|| meta::creation_attrs(root_fd, link, 0o777, false));
+        rx(fs::symlinkat(target, root_fd, at_path(link)))?;
+        if let Some((uid, gid, _)) = owner
+            && let Err(e) = meta::init_created_at(
+                root_fd,
+                link,
+                libc::S_IFLNK as u32,
+                uid,
+                gid,
+                0o777,
+            )
+        {
+            let _ = fs::unlinkat(root_fd, at_path(link), AtFlags::empty());
+            return Err(e);
+        }
+        Ok(())
+    })())
 }
 
 pub fn realfs_mknod(mount: &ffi::mount,
@@ -142,11 +161,54 @@ pub fn realfs_mknod(mount: &ffi::mount,
         Ok(root) => root,
         Err(e) => return e,
     };
-    if u32::from(mode) & libc::S_IFMT as u32 == libc::S_IFSOCK as u32 {
-        let perms = u32::from(mode) & !(libc::S_IFMT as u32);
-        return make_socket_node(mount, path, perms);
+    let use_meta = meta::is_realfs_mount(mount);
+    let fmt = u32::from(mode) & libc::S_IFMT as u32;
+    let raw_perms = u32::from(mode) & !(libc::S_IFMT as u32);
+    let (uid, gid, guest_perms, host_perms) = if use_meta {
+        let (u, g, gp) = meta::creation_attrs(root, path, raw_perms, false);
+        (u, g, gp, meta::host_mode_for(gp, false))
+    } else {
+        (0, 0, raw_perms, raw_perms)
+    };
+    if fmt == libc::S_IFSOCK as u32 {
+        let sock_meta = use_meta.then_some((uid, gid, guest_perms));
+        return make_socket_node(mount, path, host_perms, sock_meta);
     }
-    mknod_in(root, at_path(path), mode)
+    if !use_meta {
+        return mknod_in(root, at_path(path), mode);
+    }
+    match fmt {
+        x if x == libc::S_IFREG as u32 => status((|| {
+            let fd = rx(fs::openat(
+                root,
+                at_path(path),
+                OFlags::CREATE | OFlags::EXCL | OFlags::RDONLY | OFlags::CLOEXEC,
+                mode_of(host_perms),
+            ))?;
+            if let Err(e) = meta::init_created_fd(fd.as_fd(), uid, gid, guest_perms, false) {
+                drop(fd);
+                let _ = fs::unlinkat(root, at_path(path), AtFlags::empty());
+                return Err(e);
+            }
+            Ok(())
+        })()),
+        x if x == libc::S_IFIFO as u32 => status((|| {
+            make_fifo(root, at_path(path), host_perms as libc::mode_t, mkfifoat())?;
+            if let Err(e) = meta::init_created_at(
+                root,
+                path,
+                libc::S_IFIFO as u32,
+                uid,
+                gid,
+                guest_perms,
+            ) {
+                let _ = fs::unlinkat(root, at_path(path), AtFlags::empty());
+                return Err(e);
+            }
+            Ok(())
+        })()),
+        _ => errno::EPERM,
+    }
 }
 
 /// Create a regular file or FIFO at an absolute host path (for fakefs bind mounts).
@@ -163,7 +225,7 @@ fn mknod_in(dir: BorrowedFd<'_>, path: &CStr, mode: u16) -> c_int {
             rx(fs::openat(
                 dir,
                 path,
-                OFlags::CREATE | OFlags::EXCL | OFlags::RDONLY,
+                OFlags::CREATE | OFlags::EXCL | OFlags::RDONLY | OFlags::CLOEXEC,
                 mode_of(perms),
             ))
             .map(drop),
@@ -247,7 +309,12 @@ fn make_fifo(root: BorrowedFd<'_>, rel: &CStr, mode: libc::mode_t, at: Option<Mk
 /// cannot collide either.
 static NEXT_SOCK_NODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn make_socket_node(mount: &ffi::mount, path: &CStr, perms: u32) -> c_int {
+fn make_socket_node(
+    mount: &ffi::mount,
+    path: &CStr,
+    perms: u32,
+    sock_meta: Option<(u32, u32, u32)>,
+) -> c_int {
 
     /// Darwin's `sun_path`: `sockaddr_un` is a length byte, a family byte and
     /// this.
@@ -287,6 +354,9 @@ fn make_socket_node(mount: &ffi::mount, path: &CStr, perms: u32) -> c_int {
     if bind_at.len() >= SUN_PATH_LEN {
         return errno::ENAMETOOLONG;
     }
+    let Ok(bind_cstr) = std::ffi::CString::new(bind_at) else {
+        return errno::EINVAL;
+    };
 
     // Relative to the mount root, which is what the change of directory is
     // for. `std`'s bind also listens, which leaves the node exactly as a bare
@@ -311,35 +381,61 @@ fn make_socket_node(mount: &ffi::mount, path: &CStr, perms: u32) -> c_int {
         Ok(root) => root,
         Err(e) => return e,
     };
-    if via_rename {
-        let from = std::ffi::OsStr::from_bytes(bind_at);
-        if let Err(e) = rx(fs::renameat_with(
-            root,
-            from,
-            root,
-            at_path(path),
-            fs::RenameFlags::NOREPLACE,
-        )) {
-            // The node exists under the short name and nothing will ever look
-            // for it, so it has to go: leaving it turns a failed `bind` into
-            // a file in the guest's tree.
-            let _ = fs::unlinkat(root, from, AtFlags::empty());
-            return e;
-        }
-    }
 
-    // bind applies the umask; the guest asked for a particular mode and has
-    // already had its own umask taken off by the caller.
-    status(chmod_result(perms, |m| {
-        rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
-    }))
+    // Apply mode and guest metadata on the newly bound node BEFORE publishing
+    // it via `rename` (on the `via_rename` path) so no reader ever observes a
+    // partially-initialized socket inode.
+    let init_res = (|| -> Result<()> {
+        chmod_result(perms, |m| {
+            rx(fs::chmodat(root, bind_cstr.as_c_str(), m, AtFlags::SYMLINK_NOFOLLOW))
+        })?;
+        if let Some((uid, gid, guest_perms)) = sock_meta {
+            meta::init_created_sock_rel(root, bind_cstr.as_c_str(), uid, gid, guest_perms)?;
+        }
+        if via_rename {
+            rx(fs::renameat_with(
+                root,
+                bind_cstr.as_c_str(),
+                root,
+                at_path(path),
+                fs::RenameFlags::NOREPLACE,
+            ))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = init_res {
+        let _ = fs::unlinkat(root, bind_cstr.as_c_str(), AtFlags::empty());
+        return e;
+    }
+    0
 }
 
 pub fn realfs_mkdir(mount: &ffi::mount,
     path: &CStr,
     mode: u16,
 ) -> c_int {
-    status(root(mount).and_then(|root| rx(fs::mkdirat(root, at_path(path), mode_of(mode.into())))))
+    status((|| {
+        let root_fd = root(mount)?;
+        if meta::is_realfs_mount(mount) {
+            let (uid, gid, guest_mode) = meta::creation_attrs(root_fd, path, mode.into(), true);
+            let host_mode = meta::host_mode_for(guest_mode, true);
+            rx(fs::mkdirat(root_fd, at_path(path), mode_of(host_mode)))?;
+            if let Err(e) = meta::init_created_at(
+                root_fd,
+                path,
+                libc::S_IFDIR as u32,
+                uid,
+                gid,
+                guest_mode,
+            ) {
+                let _ = fs::unlinkat(root_fd, at_path(path), AtFlags::REMOVEDIR);
+                return Err(e);
+            }
+        } else {
+            rx(fs::mkdirat(root_fd, at_path(path), mode_of(mode.into())))?;
+        }
+        Ok(())
+    })())
 }
 
 // ---------------------------------------------------------------------------
@@ -406,10 +502,22 @@ pub(crate) fn realfs_truncate(mount: &ffi::mount,
     size: i64,
 ) -> c_int {
     status((|| {
+        let root_fd = root(mount)?;
+        let rel = at_path(path);
         // O_WRONLY, not O_RDWR: truncate(2) needs write permission and nothing
         // more, and asking for read as well made it fail with EACCES on a
         // write-only file that Linux truncates without complaint.
-        let fd = rx(fs::openat(root(mount)?, at_path(path), OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty()))?;
+        let open_w = || rx(fs::openat(root_fd, rel, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty()));
+        let fd = match open_w() {
+            Err(e)
+                if e == errno::EACCES
+                    && meta::is_realfs_mount(mount)
+                    && meta::promote_host_rw_at(mount, root_fd, path, ffi::AC_W) =>
+            {
+                open_w()?
+            }
+            other => other?,
+        };
         // Negative is `EINVAL`, which is what the host answered when it was
         // handed one; `rustix` takes a `u64`, so the refusal is here now.
         let size = u64::try_from(size).map_err(|_| errno::EINVAL)?;
@@ -478,8 +586,12 @@ pub fn realfs_setattr(mount: &ffi::mount,
     // It is a no-op for everything that is not a symlink, which is why one
     // flag serves both directions.
     const NOFOLLOW: AtFlags = AtFlags::SYMLINK_NOFOLLOW;
+    let use_meta = meta::is_realfs_mount(mount);
     match attr {
         ffi::Attr::Owner(to) => {
+            if use_meta {
+                return status(meta::apply_setattr_at(root, path, ffi::Attr::Owner(to)));
+            }
             if let Some(mode) = to.mode {
                 let err = status(chmod_result(mode.into(), |m| {
                     rx(fs::chmodat(root, at_path(path), m, NOFOLLOW))
@@ -490,9 +602,14 @@ pub fn realfs_setattr(mount: &ffi::mount,
             }
             host_chown(to, |uid, gid| rx(fs::chownat(root, at_path(path), uid, gid, NOFOLLOW)))
         }
-        ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| {
-            rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
-        })),
+        ffi::Attr::Mode(mode) => {
+            if use_meta {
+                return status(meta::apply_setattr_at(root, path, ffi::Attr::Mode(mode)));
+            }
+            status(chmod_result(mode.into(), |m| {
+                rx(fs::chmodat(root, at_path(path), m, AtFlags::empty()))
+            }))
+        }
         ffi::Attr::Size(size) => realfs_truncate(mount, path, size),
         // No default: the C's was a TODO(), which is die(), so an
         // attribute added to the enum and not to this switch killed the
@@ -505,8 +622,12 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
         Ok(host) => host,
         Err(e) => return e,
     };
+    let use_meta = fd.mount().is_some_and(meta::is_realfs_mount);
     match attr {
         ffi::Attr::Owner(to) => {
+            if use_meta {
+                return status(meta::apply_setattr_fd(host, ffi::Attr::Owner(to)));
+            }
             if let Some(mode) = to.mode {
                 let err = status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m))));
                 if err < 0 {
@@ -515,7 +636,12 @@ pub fn realfs_fsetattr(fd: &ffi::fd, attr: ffi::Attr) -> c_int {
             }
             host_chown(to, |uid, gid| rx(fs::fchown(host, uid, gid)))
         }
-        ffi::Attr::Mode(mode) => status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m)))),
+        ffi::Attr::Mode(mode) => {
+            if use_meta {
+                return status(meta::apply_setattr_fd(host, ffi::Attr::Mode(mode)));
+            }
+            status(chmod_result(mode.into(), |m| rx(fs::fchmod(host, m))))
+        }
         ffi::Attr::Size(size) => status(
             u64::try_from(size)
                 .map_err(|_| errno::EINVAL)
