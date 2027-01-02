@@ -27,7 +27,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use rustix::fs::{self as host_fs, AtFlags, Mode, OFlags, XattrFlags};
 
@@ -43,6 +43,26 @@ const SPECIAL_MASK: u32 = 0o7000;
 const RWX_MASK: u32 = 0o0777;
 const PERM_MASK: u32 = 0o7777;
 const S_ISGID: u32 = 0o2000;
+
+/// Coordinates path-based metadata updates on non-openable nodes (`S_IFIFO`
+/// and `S_IFSOCK`) against directory-entry mutations (`realfs_rename`,
+/// `realfs_unlink`, `realfs_rmdir`).
+///
+/// Renames, unlinks, and rmdirs take the shared read lock so normal directory
+/// mutations run concurrently without contention, while non-open metadata
+/// writes take the exclusive write lock so no concurrent guest thread can
+/// replace the directory entry between `statat` and `chmodat`/`setxattr`.
+///
+/// Lock ordering: `NAMESPACE_LOCK` -> `INODE_LOCKS` -> `util_fchdir::Chdir`.
+static NAMESPACE_LOCK: RwLock<()> = RwLock::new(());
+
+pub(crate) fn namespace_read_lock() -> RwLockReadGuard<'static, ()> {
+    NAMESPACE_LOCK.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn namespace_write_lock() -> RwLockWriteGuard<'static, ()> {
+    NAMESPACE_LOCK.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Striped per-inode mutex table serializing concurrent read-modify-write
 /// updates to `com.flul.meta` (e.g. racing `fchown(uid, -1)` + `fchown(-1, gid)`
@@ -208,7 +228,10 @@ pub(crate) fn apply_to_stat(stat: &mut ffi::statbuf, meta: Option<GuestMeta>) {
 /// (`0111`/`0311`) parent directories. Returns `(Some(parent_fd), leaf)` when
 /// `rel` has directory components, or `(None, leaf)` when `leaf` sits directly
 /// in `root` (zero extra syscalls).
-fn resolve_parent_nofollow(root: BorrowedFd<'_>, rel: &CStr) -> Result<(Option<OwnedFd>, CString)> {
+pub(crate) fn resolve_parent_nofollow(
+    root: BorrowedFd<'_>,
+    rel: &CStr,
+) -> Result<(Option<OwnedFd>, CString)> {
     let mut comps = Vec::new();
     for seg in rel.to_bytes().split(|&b| b == b'/') {
         if seg.is_empty() || seg == b"." {
@@ -242,7 +265,10 @@ fn resolve_parent_nofollow(root: BorrowedFd<'_>, rel: &CStr) -> Result<(Option<O
     Ok((cur, leaf))
 }
 
-fn parent_fd<'a>(root: BorrowedFd<'a>, owned: &'a Option<OwnedFd>) -> BorrowedFd<'a> {
+pub(crate) fn parent_fd<'a>(
+    root: BorrowedFd<'a>,
+    owned: &'a Option<OwnedFd>,
+) -> BorrowedFd<'a> {
     owned.as_ref().map_or(root, |fd| fd.as_fd())
 }
 
@@ -601,23 +627,20 @@ pub(crate) fn init_created_at(
     }
 
     if is_nonopen_fmt(expected_fmt) {
-        let actual_host = if need_widen {
-            let target = host_mode_for(guest_mode, false);
-            rx(host_fs::chmodat(
-                parent,
-                leaf_c,
-                Mode::from_raw_mode(target as libc::mode_t),
-                AtFlags::SYMLINK_NOFOLLOW,
-            ))?;
-            target
-        } else {
-            cur_host
+        let _ns = namespace_write_lock();
+        let st2 = match rx(host_fs::statat(parent, leaf_c, AtFlags::SYMLINK_NOFOLLOW)) {
+            Ok(s) => s,
+            Err(e) if e == crate::errno::ENOENT => return Ok(()),
+            Err(e) => return Err(e),
         };
-        let meta = meta_for_fields(uid, gid, guest_mode, def_uid, def_gid, actual_host, true);
-        if meta.needs_xattr(def_uid, def_gid, actual_host) {
-            write_path_xattr_at(parent, leaf_c, meta, def_uid, def_gid, actual_host)?;
+        if (st2.st_mode as u32 & (libc::S_IFMT as u32)) != expected_fmt
+            || st2.st_ino != st.st_ino
+            || st2.st_dev != st.st_dev
+        {
+            return Ok(());
         }
-        return Ok(());
+        let _inode = lock_inode(st2.st_dev as u64, st2.st_ino);
+        return init_nonopen_entry_locked(parent, leaf_c, &st2, uid, gid, guest_mode);
     }
 
     let fd = match open_leaf_meta_fd(parent, leaf_c) {
@@ -646,40 +669,54 @@ pub(crate) fn init_created_at(
     Ok(())
 }
 
-/// Persists guest ownership/mode on a newly created `S_IFSOCK` node relative to
-/// `root`. Rejects intermediate directory symlinks and validates `S_IFSOCK`
-/// before writing `com.flul.meta`.
-pub(crate) fn init_created_sock_rel(
-    root: BorrowedFd<'_>,
-    rel: &CStr,
+fn init_nonopen_entry_locked(
+    parent: BorrowedFd<'_>,
+    leaf: &CStr,
+    st: &rustix::fs::Stat,
     uid: u32,
     gid: u32,
     guest_mode: u32,
 ) -> Result<()> {
-    let (owned_parent, leaf) = match resolve_parent_nofollow(root, rel) {
-        Ok(pair) => pair,
-        Err(e) if e == crate::errno::ENOENT => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let parent = parent_fd(root, &owned_parent);
-    let leaf_c = leaf.as_c_str();
-
-    let st = match rx(host_fs::statat(parent, leaf_c, AtFlags::SYMLINK_NOFOLLOW)) {
-        Ok(st) => st,
-        Err(e) if e == crate::errno::ENOENT => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    if (st.st_mode as u32 & (libc::S_IFMT as u32)) != (libc::S_IFSOCK as u32) {
-        return Ok(());
-    }
     let (def_uid, def_gid) = default_guest_ids(st.st_uid, st.st_gid);
     let cur_host = st.st_mode as u32 & PERM_MASK;
-    let meta = meta_for_fields(uid, gid, guest_mode, def_uid, def_gid, cur_host, true);
-    if !meta.needs_xattr(def_uid, def_gid, cur_host) {
-        return Ok(());
+    let need_widen = (cur_host & 0o600) != 0o600 || (cur_host & SPECIAL_MASK) != 0;
+    let actual_host = if need_widen {
+        let target = host_mode_for(guest_mode, false);
+        rx(host_fs::chmodat(
+            parent,
+            leaf,
+            Mode::from_raw_mode(target as libc::mode_t),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ))?;
+        target
+    } else {
+        cur_host
+    };
+    let meta = meta_for_fields(uid, gid, guest_mode, def_uid, def_gid, actual_host, true);
+    if meta.needs_xattr(def_uid, def_gid, actual_host) {
+        write_path_xattr_at(parent, leaf, meta, def_uid, def_gid, actual_host)?;
     }
-    write_path_xattr_at(parent, leaf_c, meta, def_uid, def_gid, cur_host)?;
     Ok(())
+}
+
+/// Persists guest ownership/mode on a newly staged non-open node (`S_IFIFO` or
+/// `S_IFSOCK`) under `parent` while the caller holds [`NAMESPACE_LOCK`] for
+/// writing, before the node is atomically published via `renameat_with(NOREPLACE)`.
+pub(crate) fn init_staged_nonopen_locked(
+    parent: BorrowedFd<'_>,
+    leaf: &CStr,
+    expected_fmt: u32,
+    uid: u32,
+    gid: u32,
+    guest_mode: u32,
+    _ns: &RwLockWriteGuard<'static, ()>,
+) -> Result<()> {
+    let st = rx(host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
+    if (st.st_mode as u32 & (libc::S_IFMT as u32)) != expected_fmt {
+        return Err(crate::errno::EIO);
+    }
+    let _inode = lock_inode(st.st_dev as u64, st.st_ino);
+    init_nonopen_entry_locked(parent, leaf, &st, uid, gid, guest_mode)
 }
 
 /// Applies `Owner` or `Mode` changes onto an already-open descriptor.
@@ -689,12 +726,28 @@ pub(crate) fn apply_setattr_fd(fd: BorrowedFd<'_>, attr: ffi::Attr) -> Result<()
     apply_setattr_fd_locked(fd, attr, None, &guard)
 }
 
+/// Restores an open descriptor's original host mode on any early error return
+/// unless explicitly disarmed once metadata persistence succeeds.
+struct HostModeRollback<'a> {
+    fd: BorrowedFd<'a>,
+    restore_to: Option<u32>,
+}
+
+impl Drop for HostModeRollback<'_> {
+    fn drop(&mut self) {
+        if let Some(mode) = self.restore_to {
+            let _ = host_fs::fchmod(self.fd, Mode::from_raw_mode(mode as libc::mode_t));
+        }
+    }
+}
+
 fn apply_setattr_fd_locked(
     fd: BorrowedFd<'_>,
     attr: ffi::Attr,
     orig_host_mode: Option<u32>,
     _guard: &MutexGuard<'static, ()>,
 ) -> Result<()> {
+    let mut rollback = HostModeRollback { fd, restore_to: orig_host_mode };
     let st = rx(host_fs::fstat(fd))?;
     let fmt = st.st_mode as u32 & (libc::S_IFMT as u32);
     let is_dir = fmt == libc::S_IFDIR as u32;
@@ -704,11 +757,10 @@ fn apply_setattr_fd_locked(
     }
     let mut cur_host = st.st_mode as u32 & PERM_MASK;
     let base_host = orig_host_mode.unwrap_or(cur_host);
-    let mut pre_widened = orig_host_mode.is_some();
 
     // A write-only (`0200`) host file opened `O_WRONLY` cannot serve `fgetxattr`
     // until owner-read is enabled. Widen under the inode lock, reread metadata,
-    // and roll back to `base_host` if any later step fails.
+    // and rely on `rollback` to restore `base_host` if any later step fails.
     let current = match read_fd(fd) {
         Ok(m) => m,
         Err(e) if e == crate::errno::EACCES && !is_symlink && (cur_host & 0o400) == 0 => {
@@ -717,17 +769,9 @@ fn apply_setattr_fd_locked(
                 return Err(e);
             }
             rx(host_fs::fchmod(fd, Mode::from_raw_mode(widen as libc::mode_t)))?;
-            match read_fd(fd) {
-                Ok(m) => {
-                    cur_host = widen;
-                    pre_widened = true;
-                    m
-                }
-                Err(read_err) => {
-                    let _ = host_fs::fchmod(fd, Mode::from_raw_mode(base_host as libc::mode_t));
-                    return Err(read_err);
-                }
-            }
+            rollback.restore_to = Some(base_host);
+            cur_host = widen;
+            read_fd(fd)?
         }
         Err(e) => return Err(e),
     };
@@ -763,31 +807,19 @@ fn apply_setattr_fd_locked(
         host_mode_for(guest_mode, is_dir)
     };
     let need_host_chmod = !is_symlink && (mode_changed || target_host != cur_host);
-    if need_host_chmod
-        && let Err(e) = rx(host_fs::fchmod(fd, Mode::from_raw_mode(target_host as libc::mode_t)))
-    {
-        if pre_widened {
-            let _ = host_fs::fchmod(fd, Mode::from_raw_mode(base_host as libc::mode_t));
-        }
-        return Err(e);
+    if need_host_chmod {
+        rx(host_fs::fchmod(fd, Mode::from_raw_mode(target_host as libc::mode_t)))?;
+        rollback.restore_to = Some(base_host);
     }
 
     let meta = meta_for_fields(uid, gid, guest_mode, def_uid, def_gid, target_host, !is_symlink);
-    match write_fd(fd, meta, def_uid, def_gid, target_host) {
-        Err(e) => {
-            if need_host_chmod || pre_widened {
-                let _ = host_fs::fchmod(fd, Mode::from_raw_mode(base_host as libc::mode_t));
-            }
-            return Err(e);
-        }
-        Ok(mutated) => {
-            // POSIX requires `chown(-1, -1)` and `chmod` to update `st_ctime`
-            // even when the resulting owner/mode matches the default no-xattr state.
-            if !need_host_chmod && !mutated {
-                let _ = host_fs::fchmod(fd, Mode::from_raw_mode(target_host as libc::mode_t));
-            }
-        }
+    let mutated = write_fd(fd, meta, def_uid, def_gid, target_host)?;
+    // POSIX requires `chown(-1, -1)` and `chmod` to update `st_ctime`
+    // even when the resulting owner/mode matches the default no-xattr state.
+    if !need_host_chmod && !mutated {
+        let _ = host_fs::fchmod(fd, Mode::from_raw_mode(target_host as libc::mode_t));
     }
+    rollback.restore_to = None;
     Ok(())
 }
 
@@ -900,12 +932,10 @@ fn open_unreadable_for_meta(
         });
     }
 
+    let _ns = namespace_write_lock();
     let initial = rx(host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
     let guard = lock_inode(initial.st_dev as u64, initial.st_ino);
     let st = rx(host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
-    if st.st_ino != initial.st_ino || st.st_dev != initial.st_dev {
-        return Err(crate::errno::EACCES);
-    }
     let fmt = st.st_mode as u32 & (libc::S_IFMT as u32);
     if fmt != libc::S_IFREG as u32 && fmt != libc::S_IFDIR as u32 {
         return Err(crate::errno::EACCES);
@@ -942,7 +972,13 @@ fn open_unreadable_for_meta(
             return Err(e);
         }
     };
-    let fd_st = rx(host_fs::fstat(fd.as_fd()))?;
+    let fd_st = match rx(host_fs::fstat(fd.as_fd())) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = host_fs::fchmod(fd.as_fd(), Mode::from_raw_mode(cur_host as libc::mode_t));
+            return Err(e);
+        }
+    };
     if fd_st.st_ino != st.st_ino || fd_st.st_dev != st.st_dev {
         return Err(crate::errno::EACCES);
     }
@@ -966,9 +1002,9 @@ fn apply_setattr_unreadable(parent: BorrowedFd<'_>, leaf: &CStr, attr: ffi::Attr
 /// Applies `Owner` or `Mode` changes onto `S_IFSOCK` or `S_IFIFO` nodes via
 /// `XATTR_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW` without opening the node.
 fn apply_setattr_nonopen(parent: BorrowedFd<'_>, leaf: &CStr, attr: ffi::Attr) -> Result<()> {
+    let _ns = namespace_write_lock();
     let initial = rx(host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
     let _guard = lock_inode(initial.st_dev as u64, initial.st_ino);
-
     let st = rx(host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW))?;
     let fmt = st.st_mode as u32 & (libc::S_IFMT as u32);
     if !is_nonopen_fmt(fmt) {
@@ -1146,11 +1182,11 @@ pub(crate) fn promote_host_rw_at(
 }
 
 fn promote_fifo_at(parent: BorrowedFd<'_>, leaf: &CStr, want: u32) -> bool {
+    let _ns = namespace_write_lock();
     let Ok(initial) = host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
     let _guard = lock_inode(initial.st_dev as u64, initial.st_ino);
-
     let Ok(st) = host_fs::statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) else {
         return false;
     };
@@ -1724,6 +1760,117 @@ mod tests {
         assert_eq!(read_fd(file.as_fd()), Err(crate::errno::EIO));
         assert_eq!(stat_with_meta(root.as_fd(), c"/bad").err(), Some(crate::errno::EIO));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setattr_on_unreadable_file_with_malformed_xattr_restores_host_mode() {
+        let dir = scratch("malformed-zero");
+        let root = File::open(&dir).unwrap();
+        let file = File::create(dir.join("corrupt")).unwrap();
+        host_fs::fsetxattr(file.as_fd(), META_XATTR, &[1, 2, 3, 4, 5], XattrFlags::empty()).unwrap();
+        drop(file);
+        host_fs::chmodat(root.as_fd(), c"corrupt", Mode::from_raw_mode(0o000), AtFlags::empty())
+            .unwrap();
+
+        assert_eq!(
+            apply_setattr_at(root.as_fd(), c"/corrupt", ffi::Attr::Mode(0o644)),
+            Err(crate::errno::EIO),
+        );
+        let st_after_mode =
+            host_fs::statat(root.as_fd(), c"corrupt", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(st_after_mode.st_mode as u32 & PERM_MASK, 0o000);
+
+        assert_eq!(
+            apply_setattr_at(
+                root.as_fd(),
+                c"/corrupt",
+                ffi::Attr::Owner(ffi::Owner { uid: Some(42), gid: Some(42), mode: None }),
+            ),
+            Err(crate::errno::EIO),
+        );
+        let st_after_owner =
+            host_fs::statat(root.as_fd(), c"corrupt", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(st_after_owner.st_mode as u32 & PERM_MASK, 0o000);
+
+        host_fs::chmodat(root.as_fd(), c"corrupt", Mode::from_raw_mode(0o600), AtFlags::empty())
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_nonopen_mknod_racing_rename_never_clobbers_replacement_inode() {
+        let dir = scratch("nonopen-rename-race");
+        let root = File::open(&dir).unwrap();
+        let dir_c = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let mut mount = ffi::mount { source: dir_c, fs: Some(&crate::Realfs), ..Default::default() };
+        assert_eq!(crate::realfs_mount(&mut mount), 0);
+        let mount = Arc::new(mount);
+
+        for (label, fmt) in [("fifo", libc::S_IFIFO as u32), ("sock", libc::S_IFSOCK as u32)] {
+            for i in 0..32u32 {
+                let name = CString::new(format!("/race_{label}_{i}")).unwrap();
+                let repl_name = CString::new(format!("/repl_{label}_{i}")).unwrap();
+                let repl_rel = CString::new(format!("repl_{label}_{i}")).unwrap();
+
+                // Pre-create a distinct replacement file owned by guest 777:888 mode 0o640.
+                let repl_fd = host_fs::openat(
+                    root.as_fd(),
+                    repl_rel.as_c_str(),
+                    OFlags::CREATE | OFlags::EXCL | OFlags::RDWR,
+                    Mode::from_raw_mode(0o640),
+                )
+                .unwrap();
+                let repl_ino = host_fs::fstat(repl_fd.as_fd()).unwrap().st_ino;
+                init_created_fd(repl_fd.as_fd(), 777, 888, 0o640, false).unwrap();
+                drop(repl_fd);
+
+                let barrier = Arc::new(Barrier::new(2));
+                let b1 = Arc::clone(&barrier);
+                let b2 = Arc::clone(&barrier);
+                let m1 = Arc::clone(&mount);
+                let m2 = Arc::clone(&mount);
+                let name1 = name.clone();
+                let name2 = name.clone();
+                let repl2 = repl_name.clone();
+
+                let t_mknod = std::thread::spawn(move || {
+                    b1.wait();
+                    crate::realfs_mknod(&m1, name1.as_c_str(), (fmt | 0o600) as u16, 0)
+                });
+                let t_rename = std::thread::spawn(move || {
+                    b2.wait();
+                    crate::realfs_rename(&m2, repl2.as_c_str(), name2.as_c_str(), 0)
+                });
+
+                let rc_mknod = t_mknod.join().unwrap();
+                let rc_rename = t_rename.join().unwrap();
+                assert_eq!(rc_rename, 0, "{label} rename must succeed (iteration {i})");
+                assert!(
+                    rc_mknod == 0 || rc_mknod == crate::errno::EEXIST,
+                    "{label} mknod must either win or fail with EEXIST, got {rc_mknod}",
+                );
+
+                // Whichever won, the final inode at `name` MUST be `repl_ino` with
+                // its own untouched metadata (777:888, 0o640) — never the staged node's.
+                let (st, meta) = stat_with_meta(root.as_fd(), name.as_c_str()).unwrap();
+                assert_eq!(st.st_ino, repl_ino, "{label} iteration {i}");
+                let mut guest_st = crate::stat::convert(&st);
+                apply_to_stat(&mut guest_st, meta);
+                assert_eq!(
+                    (guest_st.uid, guest_st.gid, guest_st.mode & PERM_MASK),
+                    (777, 888, 0o640),
+                    "{label} replacement inode must never inherit staged metadata (iteration {i})",
+                );
+            }
+        }
+
+        // No staged temp files should leak in the directory.
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let fname = entry.unwrap().file_name();
+            let s = fname.to_string_lossy();
+            assert!(!s.starts_with(".iul-"), "leaked staged node: {s}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

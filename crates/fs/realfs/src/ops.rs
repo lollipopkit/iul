@@ -31,6 +31,7 @@ pub fn realfs_unlink(mount: &ffi::mount, path: &CStr) -> c_int {
         Ok(root) => root,
         Err(e) => return e,
     };
+    let _ns = meta::is_realfs_mount(mount).then(meta::namespace_read_lock);
     {
         if let Err(e) = rx(fs::unlinkat(root, at_path(path), AtFlags::empty())) {
             // Linux answers EISDIR for unlink of a directory; Darwin answers
@@ -57,6 +58,7 @@ fn is_dir(root: BorrowedFd<'_>, path: &CStr) -> bool {
 
 pub fn realfs_rmdir(mount: &ffi::mount, path: &CStr) -> c_int {
     status((|| {
+        let _ns = meta::is_realfs_mount(mount).then(meta::namespace_read_lock);
         rx(fs::unlinkat(root(mount)?, at_path(path), AtFlags::REMOVEDIR))?;
         record(path, ffi::FAKEFS_CHANGE_OP_UNLINK);
         Ok(())
@@ -111,6 +113,7 @@ pub fn realfs_rename(mount: &ffi::mount,
     status((|| {
         let root = root(mount)?;
         let host_flags = rename_flags(flags).ok_or(errno::EINVAL)?;
+        let _ns = meta::is_realfs_mount(mount).then(meta::namespace_read_lock);
         rx(if host_flags.is_empty() {
             fs::renameat(root, at_path(src), root, at_path(dst))
         } else {
@@ -192,21 +195,13 @@ pub fn realfs_mknod(mount: &ffi::mount,
             }
             Ok(())
         })()),
-        x if x == libc::S_IFIFO as u32 => status((|| {
-            make_fifo(root, at_path(path), host_perms as libc::mode_t, mkfifoat())?;
-            if let Err(e) = meta::init_created_at(
-                root,
-                path,
-                libc::S_IFIFO as u32,
-                uid,
-                gid,
-                guest_perms,
-            ) {
-                let _ = fs::unlinkat(root, at_path(path), AtFlags::empty());
-                return Err(e);
-            }
-            Ok(())
-        })()),
+        x if x == libc::S_IFIFO as u32 => status(publish_staged_nonopen(
+            root,
+            path,
+            StagedNode { kind: "mkfifo", fmt: libc::S_IFIFO as u32, uid, gid, guest_perms },
+            |parent, tmp| make_fifo(parent, tmp, host_perms as libc::mode_t, mkfifoat()),
+            |_, _| Ok(()),
+        )),
         _ => errno::EPERM,
     }
 }
@@ -304,10 +299,88 @@ fn make_fifo(root: BorrowedFd<'_>, rel: &CStr, mode: libc::mode_t, at: Option<Mk
 ///
 /// # Safety
 /// `mount` must be live and `path` a valid NUL-terminated string.
-/// Distinguishes the short names [`make_socket_node`] binds at before renaming.
-/// Per process, and the pid is in the name too, so two guests sharing a mount
-/// cannot collide either.
-static NEXT_SOCK_NODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Distinguishes the short names staged before atomic `renameat_with(NOREPLACE)`
+/// publication for FIFOs and sockets. Per process, and the pid is in the name
+/// too, so two guests sharing a mount cannot collide either.
+static NEXT_STAGED_NODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn next_staged_name(kind: &str) -> String {
+    format!(
+        ".iul-{kind}.{}.{:x}",
+        std::process::id(),
+        NEXT_STAGED_NODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+struct StagedNode {
+    kind: &'static str,
+    fmt: u32,
+    uid: u32,
+    gid: u32,
+    guest_perms: u32,
+}
+
+/// Stages a newly created non-open node (`S_IFIFO` or `S_IFSOCK`) under a
+/// private temporary name in `path`'s parent directory, applies host mode and
+/// `com.flul.meta` under [`meta::namespace_write_lock`], and atomically
+/// publishes it at the final leaf via `renameat_with(NOREPLACE)`.
+///
+/// Retries temporary-name collisions (`EEXIST` / `EADDRINUSE`) with a fresh
+/// staged name without touching the colliding entry; publication collisions on
+/// the requested destination still surface `EEXIST`.
+fn publish_staged_nonopen(
+    root: BorrowedFd<'_>,
+    path: &CStr,
+    spec: StagedNode,
+    mut create: impl FnMut(BorrowedFd<'_>, &CStr) -> Result<()>,
+    after_create: impl FnOnce(BorrowedFd<'_>, &CStr) -> Result<()>,
+) -> Result<()> {
+    let (owned_parent, leaf) = meta::resolve_parent_nofollow(root, at_path(path))?;
+    let parent = meta::parent_fd(root, &owned_parent);
+    let leaf_c = leaf.as_c_str();
+    if leaf_c == c"." {
+        return Err(errno::EEXIST);
+    }
+    let ns = meta::namespace_write_lock();
+    let mut tmp_c = None;
+    for _ in 0..64 {
+        let candidate =
+            std::ffi::CString::new(next_staged_name(spec.kind)).map_err(|_| errno::EINVAL)?;
+        match create(parent, candidate.as_c_str()) {
+            Ok(()) => {
+                tmp_c = Some(candidate);
+                break;
+            }
+            Err(e) if e == errno::EEXIST || e == errno::EADDRINUSE => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp_c = tmp_c.ok_or(errno::EEXIST)?;
+    let publish = (|| -> Result<()> {
+        after_create(parent, tmp_c.as_c_str())?;
+        meta::init_staged_nonopen_locked(
+            parent,
+            tmp_c.as_c_str(),
+            spec.fmt,
+            spec.uid,
+            spec.gid,
+            spec.guest_perms,
+            &ns,
+        )?;
+        rx(fs::renameat_with(
+            parent,
+            tmp_c.as_c_str(),
+            parent,
+            leaf_c,
+            fs::RenameFlags::NOREPLACE,
+        ))
+    })();
+    if let Err(e) = publish {
+        let _ = fs::unlinkat(parent, tmp_c.as_c_str(), AtFlags::empty());
+        return Err(e);
+    }
+    Ok(())
+}
 
 fn make_socket_node(
     mount: &ffi::mount,
@@ -315,6 +388,28 @@ fn make_socket_node(
     perms: u32,
     sock_meta: Option<(u32, u32, u32)>,
 ) -> c_int {
+    if let Some((uid, gid, guest_perms)) = sock_meta {
+        return status((|| {
+            let root = root(mount)?;
+            publish_staged_nonopen(
+                root,
+                path,
+                StagedNode { kind: "mksock", fmt: libc::S_IFSOCK as u32, uid, gid, guest_perms },
+                |parent, tmp| {
+                    let _at = util_fchdir::Chdir::to(parent).map_err(errno::io_err)?;
+                    errno::io(std::os::unix::net::UnixListener::bind(
+                        std::ffi::OsStr::from_bytes(tmp.to_bytes()),
+                    ))?;
+                    Ok(())
+                },
+                |parent, tmp| {
+                    chmod_result(perms, |m| {
+                        rx(fs::chmodat(parent, tmp, m, AtFlags::SYMLINK_NOFOLLOW))
+                    })
+                },
+            )
+        })());
+    }
 
     /// Darwin's `sun_path`: `sockaddr_un` is a length byte, a family byte and
     /// this.
@@ -342,11 +437,7 @@ fn make_socket_node(
     let via_rename = relative.len() >= SUN_PATH_LEN;
     let short_name;
     let bind_at: &[u8] = if via_rename {
-        short_name = format!(
-            ".iul-mksock.{}.{:x}",
-            std::process::id(),
-            NEXT_SOCK_NODE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        short_name = next_staged_name("mksock");
         short_name.as_bytes()
     } else {
         relative
@@ -382,16 +473,10 @@ fn make_socket_node(
         Err(e) => return e,
     };
 
-    // Apply mode and guest metadata on the newly bound node BEFORE publishing
-    // it via `rename` (on the `via_rename` path) so no reader ever observes a
-    // partially-initialized socket inode.
     let init_res = (|| -> Result<()> {
         chmod_result(perms, |m| {
             rx(fs::chmodat(root, bind_cstr.as_c_str(), m, AtFlags::SYMLINK_NOFOLLOW))
         })?;
-        if let Some((uid, gid, guest_perms)) = sock_meta {
-            meta::init_created_sock_rel(root, bind_cstr.as_c_str(), uid, gid, guest_perms)?;
-        }
         if via_rename {
             rx(fs::renameat_with(
                 root,
@@ -839,6 +924,49 @@ mod tests {
             Err(guest_errno::c_int_::EEXIST),
             "the fallback reports the host's error"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn staged_mknod_retries_colliding_temp_name_without_touching_it() {
+        let dir = scratch("staged-collision");
+        let dir_c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let mut mount = ffi::mount { source: dir_c, fs: Some(&crate::Realfs), ..Default::default() };
+        assert_eq!(realfs_mount(&mut mount), 0);
+
+        // Pre-populate several upcoming staged names for both FIFO and socket
+        // creation; concurrent tests may advance NEXT_STAGED_NODE slightly, so
+        // pre-creating a window guarantees a collision is hit and retried.
+        let base = NEXT_STAGED_NODE.load(std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut sentinels = Vec::new();
+        for offset in 0..8u32 {
+            let seq = base.wrapping_add(offset);
+            for kind in ["mkfifo", "mksock"] {
+                let p = dir.join(format!(".iul-{kind}.{pid}.{seq:x}"));
+                let marker = format!("keep-{kind}-{seq}");
+                std::fs::write(&p, &marker).unwrap();
+                sentinels.push((p, marker));
+            }
+        }
+
+        assert_eq!(realfs_mknod(&mount, c"/pipe", libc::S_IFIFO | 0o640, 0), 0);
+        assert_eq!(realfs_mknod(&mount, c"/sock", libc::S_IFSOCK | 0o640, 0), 0);
+        assert!(std::fs::symlink_metadata(dir.join("pipe")).unwrap().file_type().is_fifo());
+        assert!(std::fs::symlink_metadata(dir.join("sock")).unwrap().file_type().is_socket());
+        // Destination collision still returns EEXIST.
+        assert_eq!(
+            realfs_mknod(&mount, c"/pipe", libc::S_IFIFO | 0o640, 0),
+            errno::EEXIST,
+        );
+        assert_eq!(
+            realfs_mknod(&mount, c"/sock", libc::S_IFSOCK | 0o640, 0),
+            errno::EEXIST,
+        );
+        for (p, marker) in sentinels {
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), marker);
+        }
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
